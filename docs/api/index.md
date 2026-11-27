@@ -379,6 +379,17 @@ See {doc}`libtecio` for the full module page, and {doc}`libtecio_szl_read`,
 {doc}`libtecio_szl_write`, {doc}`libtecio_classic` for each function's full
 signature and documentation.
 
+**In memory**
+
+| Class | Description |
+|---|---|
+| {class}`~tecio.Dataset` | A whole dataset in memory, read from files or built from arrays, and written to any format |
+| {class}`~tecio.Zone` | One zone of a dataset: metadata, variables, and connectivity of any zone type |
+| {class}`~tecio.Variable` | One variable's data within a zone |
+| {class}`~tecio.AuxData` | Mutable, dict-like auxiliary data of a dataset, zone, or variable |
+
+See {doc}`dataset`.
+
 ---
 
 ## Append Handles
@@ -396,6 +407,7 @@ Returned by {func}`tecio.open` when using `'a'` or `'a+'` mode.
 open
 readers
 writers
+dataset
 constants
 libtecio
 legacy_plt_versions
