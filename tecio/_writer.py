@@ -485,6 +485,65 @@ def _normalize_passive_and_sharing(
     return passive, sharing
 
 
+# Integers a file type holds exactly: its own range, or what a float represents
+_INT_RANGE: dict[DataType, tuple[int, int]] = {
+    DataType.INT32: (-(2**31), 2**31 - 1),
+    DataType.INT16: (-(2**15), 2**15 - 1),
+    DataType.BYTE: (0, 2**8 - 1),
+    DataType.FLOAT: (-(2**24), 2**24),
+    DataType.DOUBLE: (-(2**53), 2**53),
+}
+
+
+def integer_range_problem(
+    arr: npt.NDArray, data_type: DataType, name: str
+) -> str | None:
+    """Return what is wrong with writing integer *arr* as *data_type*, if anything.
+
+    A cast to a narrower integer type wraps around silently, and a float holds only
+    the integers up to ``2**24`` (FLOAT) or ``2**53`` (DOUBLE) exactly, as in PLT
+    files, which store every variable as a float. The check is one pass over an
+    array whose own type is wider than that.
+    """
+    limits = _INT_RANGE.get(data_type)
+    if limits is None or arr.dtype.kind not in "iu" or arr.size == 0:
+        return None
+    low, high = limits
+    info = np.iinfo(arr.dtype)
+    if info.min >= low and info.max <= high:
+        return None
+    first, last = int(arr.min()), int(arr.max())
+    if first >= low and last <= high:
+        return None
+    return (
+        f"Variable {name!r} holds integers from {first} to {last}, outside the range "
+        f"{low} to {high} that {data_type.name} holds exactly, so they would not be "
+        "stored as they are. Use a smaller range, or convert the data to float64 "
+        "(exact up to 2**53) with astype or dtype='float64'."
+    )
+
+
+def check_integer_ranges(
+    arrays: Sequence[npt.NDArray],
+    variable_types: Sequence[DataType],
+    names: Sequence[str],
+) -> None:
+    """Check that integer arrays are written exactly.
+
+    Args:
+        arrays: Data of the active variables.
+        variable_types: The data type each array is written as.
+        names: The name of each variable, for the message.
+
+    Raises:
+        ValueError: If an integer array has a value its type cannot hold exactly.
+    """
+    for arr, data_type, name in zip(arrays, variable_types, names, strict=True):
+        problem = integer_range_problem(arr, data_type, name)
+        if problem is not None:
+            raise ValueError(problem)
+
+
 @dataclass
 class PreparedOrderedZone:
     """Validated, normalized inputs for writing one ordered (IJK) zone.
@@ -694,6 +753,9 @@ def prepare_ordered_zone(
                     f"expected {cell_shape}."
                 )
 
+        check_integer_ranges(
+            arrays, variable_types, [dataset_variables[i] for i in active_var_idx]
+        )
         variable_types_global = [DataType.DOUBLE] * len(dataset_variables)
         value_locations_global = [ValueLocation.NODAL] * len(dataset_variables)
         for local_idx, var_idx in enumerate(active_var_idx):
@@ -839,6 +901,9 @@ def _prepare_zone_variables(
                 f"values, expected {num_cells}."
             )
 
+    check_integer_ranges(
+        arrays, variable_types, [dataset_variables[i] for i in active_var_idx]
+    )
     variable_types_global = [DataType.DOUBLE] * len(dataset_variables)
     value_locations_global = [ValueLocation.NODAL] * len(dataset_variables)
     for local_idx, var_idx in enumerate(active_var_idx):

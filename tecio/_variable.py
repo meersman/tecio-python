@@ -13,11 +13,14 @@ Parent-child relationships::
 
 Passive and shared variables:
 
-    * A variable with no data in its zone is passive, ``values`` is ``None``.
+    * A variable with no data in its zone is passive, ``values`` is ``None``. Only
+      :meth:`Variable.set_passive` makes an active variable passive, ``None`` is not
+      accepted as data.
     * Variables share data by holding the same array object. Assigning the array of
       one zone to another shares it, assigning a new array or calling
       :meth:`Variable.branch` ends the sharing. Nothing else is tracked, so removing
-      or reordering zones never leaves a dangling reference.
+      or reordering zones never leaves a dangling reference. :attr:`Variable.sharing`
+      works out who shares with whom on demand.
 """
 
 from __future__ import annotations
@@ -30,50 +33,99 @@ import numpy.typing as npt
 
 from ._auxdata import AuxData
 from ._constants import DataType, ValueLocation
+from ._containers import ZoneList
+from ._located import PassiveVariable
 from ._szl_write import _infer_data_type
 from ._utils import public_dir
+from ._validate import check_format, check_precision, finish
+from ._writer import integer_range_problem
 
 if TYPE_CHECKING:
     from ._dataset import Dataset
     from ._zone import Zone
 
-__all__ = ["Variable"]
+__all__ = ["Sharing", "Variable"]
+
+NONE_MESSAGE = (
+    "None is not accepted as data. Use set_passive() to make a variable passive."
+)
 
 
-def as_values(values: npt.ArrayLike) -> npt.NDArray[Any]:
+def _cast(arr: npt.NDArray[Any], dtype: np.dtype[Any]) -> npt.NDArray[Any]:
+    """Return *arr* as *dtype*, refusing an integer value that would wrap around.
+
+    Raises:
+        ValueError: If an integer array holds a value that *dtype* cannot hold.
+    """
+    if arr.dtype.kind in "iu" and dtype.kind in "iu" and arr.size:
+        info = np.iinfo(dtype)
+        if not np.can_cast(arr.dtype, dtype, "safe"):
+            low, high = int(arr.min()), int(arr.max())
+            if low < info.min or high > info.max:
+                raise ValueError(
+                    f"Integers from {low} to {high} do not fit {dtype.name} "
+                    f"({info.min} to {info.max}) and would be stored as other "
+                    "numbers. Use a smaller range, or float64 (exact up to 2**53)."
+                )
+    return arr.astype(dtype)
+
+
+def as_values(
+    values: npt.ArrayLike, dtype: npt.DTypeLike | None = None
+) -> npt.NDArray[Any]:
     """Return *values* as an array of a type Tecplot can store.
 
     A supported array is returned as is, so the identity that marks shared data is
     kept. Booleans become ``uint8`` and wider unsigned integers ``int32``, the
-    closest types the file formats hold.
+    closest types the file formats hold. An integer cast, to *dtype* or from
+    unsigned, is refused if a value would wrap around. A Python number becomes ``float32``, or
+    *dtype* if given, and *dtype* casts other values too.
 
     Raises:
         TypeError: If *values* is not numeric.
+        ValueError: If an integer value does not fit the integer type it becomes.
     """
+    if isinstance(values, (int, float)) and not isinstance(values, bool):
+        return _cast(
+            np.asarray(values), np.dtype(np.float32 if dtype is None else dtype)
+        )
     arr = np.asarray(values)
+    if dtype is not None and arr.dtype != np.dtype(dtype):
+        arr = _cast(arr, np.dtype(dtype))
     kind = arr.dtype.kind
     if kind == "b":
         return arr.astype(np.uint8)
     if kind == "u" and arr.dtype.itemsize > 1:
-        return arr.astype(np.int32)
+        return _cast(arr, np.dtype(np.int32))
     if kind not in "fiu":
         raise TypeError(f"Variable values must be numeric, got dtype {arr.dtype}.")
     return arr
 
 
+_LOCATION_ALIASES = {
+    "NODE": "NODAL",
+    "CELL": "CELL_CENTERED",
+    "CELLCENTERED": "CELL_CENTERED",
+    "CELL CENTERED": "CELL_CENTERED",
+}
+
+
 def as_value_location(location: ValueLocation | str) -> ValueLocation:
     """Return *location* as a :class:`~tecio.ValueLocation`, from a member or name.
+
+    The names ``"node"`` and ``"cell"`` are accepted too, in any case.
 
     Raises:
         ValueError: If *location* is not a member or name of the enum.
     """
     if isinstance(location, ValueLocation):
         return location
+    name = str(location).upper()
     try:
-        return ValueLocation[str(location).upper()]
+        return ValueLocation[_LOCATION_ALIASES.get(name, name)]
     except KeyError:
         raise ValueError(
-            f"Unknown value location {location!r}; use 'NODAL' or 'CELL_CENTERED'."
+            f"Unknown value location {location!r}; use 'nodal' or 'cell'."
         ) from None
 
 
@@ -182,9 +234,14 @@ class Variable:
         if values is None:
             parts.append("passive")
         else:
-            shared = self.shared_zone
-            if shared is not None:
-                parts.append(f"shared(zone={shared})")
+            members = self._sharing_zones()
+            if members:
+                shared = self.shared_zone
+                if shared is not None:
+                    parts.append(f"shared(source zone {shared})")
+                else:
+                    others = [str(z.zone_index) for z in members[1:]]
+                    parts.append(f"shared(also zones {', '.join(others)})")
             parts.append(f"dtype={self.data_type.name}")
             parts.append(f"shape={values.shape}")
             if self._location is ValueLocation.CELL_CENTERED:
@@ -273,28 +330,47 @@ class Variable:
     def values(self) -> npt.NDArray[Any] | None:
         """Data array, or ``None`` if passive.
 
-        Assigning ``None`` makes the variable passive. Assigning an array checks it
-        against the zone and sets the value location from its size. Assigning the
-        array of another zone shares it.
+        Assigning an array checks it against the zone and sets the value location
+        from its size. Assigning the array of another zone shares it, and replacing
+        shared data ends the sharing of this zone. ``None`` is not accepted, use
+        :meth:`set_passive`. The array has the shape the zone gives it, see
+        :attr:`Zone.shape`. Changing its shape or type in place is not supported,
+        :meth:`validate` finds it.
+
+        Raises:
+            RuntimeError: If the zone is not initialized.
         """
+        self._check_access()
         return self._values
 
+    def _check_access(self) -> None:
+        """Raise if this variable holds data that its zone cannot shape yet."""
+        zone = self.zone
+        if zone is not None and self._values is not None:
+            zone._require_initialized()
+
     @values.setter
-    def values(self, values: npt.ArrayLike | Variable | None) -> None:
+    def values(self, values: npt.ArrayLike | Variable) -> None:
         self.set_values(values)
 
     def set_values(
         self,
-        values: npt.ArrayLike | Variable | None,
+        values: npt.ArrayLike | Variable,
         value_location: ValueLocation | str | None = None,
     ) -> None:
         """Assign the data array, see :attr:`values`.
 
         Args:
-            values: Data array, a variable to share data with, or ``None`` for passive.
+            values: Data array, or a variable to share data with.
             value_location: NODAL or CELL_CENTERED, needed only when the zone has as
                 many nodes as cells.
+
+        Raises:
+            TypeError: If *values* is ``None``, use :meth:`set_passive`.
+            ValueError: If *values* is passive and the variable has data.
         """
+        if values is None:
+            raise TypeError(NONE_MESSAGE)
         location = None if value_location is None else as_value_location(value_location)
         zone = self.zone
         if zone is not None:
@@ -303,9 +379,21 @@ class Variable:
         if isinstance(values, Variable):
             location = location or values._location
             values = values._values
-        self._values = None if values is None else as_values(values)
+        if isinstance(values, PassiveVariable) or values is None:
+            if self._values is not None:
+                raise ValueError("Use set_passive() to make a variable passive.")
+            return
+        self._values = as_values(values)
         if location is not None:
             self._location = location
+
+    def set_passive(self) -> None:
+        """Make this variable passive: it has no data in its zone from now on.
+
+        Zones that share the data keep it. A variable that is passive already is
+        left as it is.
+        """
+        self._values = None
 
     def get_values(
         self, value_range: tuple[int | None, int | None] = (None, None)
@@ -322,7 +410,9 @@ class Variable:
         Raises:
             ValueError: If only one of ``start``/``end`` is given, or the range is
                 not within the stored values.
+            RuntimeError: If the zone is not initialized.
         """
+        self._check_access()
         values = self._values
         if values is None or value_range == (None, None):
             return values
@@ -366,6 +456,85 @@ class Variable:
         position = zone._position(self)
         return [(i, z._vars[position]) for i, z in enumerate(dataset._zones)]
 
+    @property
+    def sharing(self) -> Sharing:
+        """The zones that hold the same data array as this variable.
+
+        Empty and false when the data is not shared. Worked out when asked, from
+        the arrays of the dataset's zones.
+        """
+        return Sharing(self._sharing_zones())
+
+    def _sharing_zones(self) -> list[Zone]:
+        """Return the zones holding this variable's array, in order, if it is shared."""
+        values = self._values
+        zone = self.zone
+        dataset = zone.dataset if zone is not None else None
+        if values is None or zone is None or dataset is None:
+            return []
+        position = zone._position(self)
+        members = [z for z in dataset._zones if z._vars[position]._values is values]
+        return members if len(members) > 1 else []
+
+    def validate(
+        self,
+        raise_errors: bool = True,
+        *,
+        format: str | None = None,  # noqa: A002
+        precision: DataType | str = DataType.DOUBLE,
+    ) -> list[str]:
+        """Check that the data of this variable is consistent with its zone.
+
+        The array must have the shape that the zone gives to its value location, and
+        a numeric type. Arrays can change behind the zone's back, for instance by an
+        in-place ``resize``, this finds it. A variable in a zone that is not
+        initialized is left to the zone, and a passive one has nothing to check.
+
+        Args:
+            raise_errors: Raise one ``ValueError`` that lists every problem. If
+                false, return the problems instead.
+            format: ``"plt"``, ``"szplt"`` or ``"dat"``, to also check that the data
+                can be stored exactly in that format. Integers outside the range of
+                their stored type are a problem.
+            precision: Storage precision of PLT files, ``"single"`` or ``"double"``.
+
+        Returns:
+            The problems found, an empty list if there are none.
+
+        Raises:
+            ValueError: If there are problems and *raise_errors* is true, or *format*
+                is not a Tecplot format.
+        """
+        fmt, kind = check_format(format), check_precision(precision)
+        return finish(self._problems(fmt, kind), raise_errors)
+
+    def _problems(self, fmt: str | None, precision: DataType) -> list[str]:
+        """Return what is wrong with the data of this variable."""
+        values = self._values
+        zone = self.zone
+        if values is None or (zone is not None and not zone.is_initialized):
+            return []
+        where = f"Variable {self._name!r}"
+        if zone is not None:
+            where += f" of zone {zone._title!r}"
+        if not isinstance(values, np.ndarray) or values.dtype.kind not in "biuf":
+            return [f"{where} holds {type(values).__name__} data that is not numeric."]
+        problems = []
+        if zone is not None:
+            expected = zone._expected_shape(self._location)
+            if values.shape != expected:
+                problems.append(
+                    f"{where} holds {self._location.name} data of shape "
+                    f"{values.shape}, the zone needs {expected}. The array was "
+                    "changed after it was assigned, assign it again."
+                )
+        if fmt is not None:
+            stored = precision if fmt == "plt" else self.data_type
+            problem = integer_range_problem(values, stored, self._name)
+            if problem is not None:
+                problems.append(problem)
+        return problems
+
     def share(self, source: Variable | Zone | int) -> None:
         """Share the data of this variable in another zone.
 
@@ -374,8 +543,9 @@ class Variable:
                 of that zone in the dataset.
 
         Raises:
-            ValueError: If the source is passive, an index is given without a
-                dataset, or the data does not fit this zone.
+            ValueError: If the source is passive or in a zone that is not
+                initialized, an index is given without a dataset, or the data does
+                not fit this zone. Zones sharing a variable need the same dimensions.
         """
         if isinstance(source, Variable):
             other = source
@@ -390,6 +560,13 @@ class Variable:
             other = source.variables[self._name]
         if other._values is None:
             raise ValueError(f"Variable {self._name!r} is passive in the source zone.")
+        origin = other.zone
+        if origin is not None and not origin.is_initialized:
+            raise ValueError(
+                f"Variable {self._name!r} cannot be shared from zone "
+                f"{origin.title!r}: it is not initialized, so its dimensions are "
+                "unknown."
+            )
         self.set_values(other)
 
     def branch(self) -> None:
@@ -397,3 +574,45 @@ class Variable:
         if self.is_shared():
             assert self._values is not None  # narrowed: passive data is never shared
             self._values = self._values.copy()
+
+
+class Sharing:
+    """The zones that share one array of data or connectivity.
+
+    Read from :attr:`Variable.sharing` and :attr:`~tecio.Zone.connectivity_sharing`. It
+    is empty, and false, when nothing is shared.
+
+    Example:
+        >>> sharing = ds.zones[1].variables["x"].sharing
+        >>> sharing.source.title
+        'wing'
+        >>> [zone.title for zone in sharing.zones]
+        ['wing', 'tail', 'fin']
+    """
+
+    __slots__ = ("_zones",)
+
+    def __init__(self, zones: list[Zone]) -> None:
+        self._zones = zones
+
+    @property
+    def source(self) -> Zone | None:
+        """The first zone holding the array, which owns it, ``None`` if not shared."""
+        return self._zones[0] if self._zones else None
+
+    @property
+    def zones(self) -> ZoneList[Zone]:
+        """Every zone holding the array, the source first, empty if not shared."""
+        return ZoneList(self._zones)
+
+    def __bool__(self) -> bool:
+        return bool(self._zones)
+
+    def __len__(self) -> int:
+        return len(self._zones)
+
+    def __repr__(self) -> str:
+        if not self._zones:
+            return "Sharing(not shared)"
+        titles = [repr(z.title) for z in self._zones]
+        return f"Sharing(source {titles[0]}, also {', '.join(titles[1:])})"

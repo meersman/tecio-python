@@ -429,11 +429,20 @@ class TecplotSzlWriter(TecplotWriter):
         )
         self.current_var = -1
         self.handle: ctypes.c_void_p | None = None
+        self._grid_file: TecplotSzlWriter | None = None
         super().__init__(path, title, variables, file_type)
 
     @property
     def _file_format(self) -> str:
         return "szplt"
+
+    def _link_grid_file(self, grid_file: TecplotSzlWriter) -> None:
+        """Link this SOLUTION file to the open writer of its GRID file.
+
+        Only ``Dataset.write`` does this, before the file is opened. The GRID writer
+        must stay open until this file is closed.
+        """
+        self._grid_file = grid_file
 
     # -- Validation checks and errror handling -----------------------------------------
 
@@ -462,6 +471,9 @@ class TecplotSzlWriter(TecplotWriter):
             title=self.title,
             file_type=self.file_type,
             use_szl=1,
+            grid_file_handle=(
+                None if self._grid_file is None else self._grid_file._check_handle()
+            ),
         )
         self._meta.set_variables(self.variables)
 

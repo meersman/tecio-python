@@ -245,11 +245,16 @@ def _stage_float_array(buf: io.StringIO, arr: npt.NDArray, fmt: str) -> None:
     """
     flat = np.asarray(arr).ravel()
     vpl = _VALUES_PER_LINE
+    # Integers keep every digit, scientific notation would round a large one
+    text = str if flat.dtype.kind in "iu" else None
     for start in range(0, flat.size, vpl):
         chunk = flat[start : start + vpl]
-        buf.write(
-            _DATA_INDENT + _VALUE_SEP.join(format(float(v), fmt) for v in chunk) + "\n"
+        values = (
+            [text(int(v)) for v in chunk]
+            if text is not None
+            else [format(float(v), fmt) for v in chunk]
         )
+        buf.write(_DATA_INDENT + _VALUE_SEP.join(values) + "\n")
 
 
 def _stage_point_rows(
@@ -269,11 +274,18 @@ def _stage_point_rows(
     """
     if not cols:
         return
-    # Stack into a (n_points, n_vars) matrix then write row by row.
+    # Stack into a (n_points, n_vars) matrix then write row by row. Integer columns
+    # keep every digit, scientific notation would round a large one.
+    is_int = [col.dtype.kind in "iu" for col in cols]
     matrix = np.column_stack(cols) if len(cols) > 1 else cols[0].reshape(-1, 1)
     for row in matrix:
         buf.write(
-            _DATA_INDENT + _VALUE_SEP.join(format(float(v), fmt) for v in row) + "\n"
+            _DATA_INDENT
+            + _VALUE_SEP.join(
+                str(int(v)) if integer else format(float(v), fmt)
+                for v, integer in zip(row, is_int, strict=True)
+            )
+            + "\n"
         )
 
 

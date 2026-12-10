@@ -86,7 +86,7 @@ class TestBuild:
         """Two time steps of an ordered zone that share their grid.
 
         Demonstrates:
-        - ``Dataset()`` and ``create_zone`` with ``{name: values}``
+        - ``Dataset()`` and ``create_ordered_zone`` with ``{name: values}``
         - Sharing by assigning the array of another zone
         - A variable created in one zone is passive in the others
         - Value location inferred from the array shape
@@ -95,16 +95,18 @@ class TestBuild:
         """
         x, y = _plate()
         ds = Dataset(title="plate")
-        first = ds.create_zone("t=0", data={"x": x, "y": y, "p": x * y}, strand_id=1)
-        second = ds.create_zone(
-            "t=1",
+        first = ds.create_ordered_zone(
+            title="t=0", data={"x": x, "y": y, "p": x * y}, strand_id=1
+        )
+        second = ds.create_ordered_zone(
+            title="t=1",
             data={"x": first["x"], "y": first["y"], "p": x + y},
             strand_id=1,
             solution_time=1.0,
         )
         second["q"] = np.arange(12.0).reshape(4, 3)  # one value per cell
 
-        assert ds.variables == ["x", "y", "p", "q"]
+        assert ds.variable_names == ["x", "y", "p", "q"]
         assert first.dataset is ds and first.variables["p"].zone is first
         assert first.variables["q"].is_passive()
         assert second.variables["q"].value_location is ValueLocation.CELL_CENTERED
@@ -151,9 +153,9 @@ class TestBuild:
         # Reading the file back gives the same structure
         back = Dataset(path)
         assert back.grid == ("x", "y") and back.dimension == 2
-        assert back.zones[1]["x"] is back.zones[0]["x"]
+        assert back.zones[1].get_array("x") is back.zones[0].get_array("x")
         assert back.zones[0].dimensions == (5, 4, 1)
-        assert back.reference_constants == {"gamma": 1.4}
+        assert back.reference.constant == {"gamma": 1.4}
         assert dict(back.auxdata) == {"solver": "demo"} and back.zones[1].auxdata == {}
 
     def test_reference_variables_and_constants(
@@ -173,19 +175,15 @@ class TestBuild:
         ds = Dataset({"X": x, "P": x + 1, "U": 2 * x, "V": -x})
         ds.set_grid(x="X")
         ds.set_reference_variable(pressure="P", u=2, v="V")
-        ds.set_reference_constant(
-            gamma=1.4, reference_pressure=101325, vector_vars_are_velocity=True
-        )
+        ds.set_reference_constant(gamma=1.4, pressure=101325)
+        ds.set_reference_property(vector_vars_are_velocity=True)
         ds.auxdata["solver"] = "demo"
         ds.zones[0].auxdata["step"] = 3
 
         # 0-based indices went in, names come out
-        assert ds.reference_variables == {"u": "U", "v": "V", "pressure": "P"}
-        assert ds.reference_constants == {
-            "gamma": 1.4,
-            "vector_vars_are_velocity": True,
-            "reference_pressure": 101325.0,
-        }
+        assert ds.reference.variable == {"u": "U", "v": "V", "pressure": "P"}
+        assert ds.reference.constant == {"gamma": 1.4, "pressure": 101325.0}
+        assert ds.reference.property == {"vector_vars_are_velocity": True}
         assert dict(ds.auxdata) == {"solver": "demo"}
 
         path = output_path(f"reference.{ext}")
@@ -204,17 +202,19 @@ class TestBuild:
 
         back = Dataset(path)
         assert back.grid == ("X",) and dict(back.auxdata) == {"solver": "demo"}
-        assert back.reference_variables == ds.reference_variables
-        assert back.reference_constants == ds.reference_constants
+        assert dict(back.reference.variable) == dict(ds.reference.variable)
+        assert dict(back.reference.constant) == dict(ds.reference.constant)
+        assert dict(back.reference.property) == dict(ds.reference.property)
 
         # Without the reference values a dataset reads only the other aux data
         plain = Dataset(path, reference=False)
-        assert plain.grid == () and plain.reference_variables == {}
-        assert plain.reference_constants == {} and dict(plain.auxdata) == ds.auxdata
+        assert plain.grid == () and plain.reference.variable == {}
+        assert plain.reference.constant == {} and plain.reference.property == {}
+        assert dict(plain.auxdata) == ds.auxdata
 
         # A subset keeps the references to the variables it has, renumbered
         part = Dataset(path, variables=["V", "X"])
-        assert part.grid == ("X",) and part.reference_variables == {"v": "V"}
+        assert part.grid == ("X",) and part.reference.variable == {"v": "V"}
         path = output_path(f"part.{ext}")
         part.write(path, aux=False)
         with tecio.open(str(path)) as r:
@@ -228,10 +228,11 @@ class TestBuild:
 
         # None unsets, and a boolean is read from the strings Tecplot 360 accepts
         ds.set_reference_variable(u=None, v=None)
-        ds.set_reference_constant(gamma=None, incompressible="Yes")
-        assert ds.reference_variables == {"pressure": "P"}
-        assert ds.reference_constants["incompressible"] is True
-        assert "gamma" not in ds.reference_constants
+        ds.set_reference_constant(gamma=None)
+        ds.set_reference_property(incompressible="Yes")
+        assert ds.reference.variable == {"pressure": "P"}
+        assert ds.reference.property["incompressible"] is True
+        assert "gamma" not in ds.reference.constant
 
         # Items that do not parse are left in the aux data as they are
         path = output_path(f"odd.{ext}")
@@ -243,7 +244,7 @@ class TestBuild:
             })
             w.write_ordered_zone(data=[x, x])
         odd = Dataset(path)
-        assert odd.grid == ("b",) and odd.reference_constants == {}
+        assert odd.grid == ("b",) and odd.reference.constant == {}
         assert dict(odd.auxdata) == {"Common.XVar": "7", "Common.Gamma": "high"}
 
     def test_from_dict_and_dataframe(self, output_path: Callable) -> None:
@@ -270,7 +271,7 @@ class TestBuild:
         })
         with pytest.warns(UserWarning, match="label"):
             ds = Dataset.from_dataframe(frame, zone_title="rows")
-        assert ds.variables == ["x", "count", "flag"]
+        assert ds.variable_names == ["x", "count", "flag"]
 
         path = output_path("frame.szplt")
         ds.write(path)
@@ -282,11 +283,12 @@ class TestBuild:
             np.testing.assert_array_equal(zone.get_array("count").ravel(), [1, 2, 3])
 
     def test_what_is_written(self, output_path: Callable) -> None:
-        """An empty dataset is not written, zones without own data are skipped.
+        """An empty dataset is not written, zones without own data raise or are skipped.
 
         Demonstrates:
         - ``ValueError`` for a dataset without variables or without data
-        - ``EmptyZoneWarning`` for a zone that is all passive or all shared
+        - ``ValueError`` for a zone that is all passive or all shared
+        - ``skip_empty_zones=True`` skips them with an ``EmptyZoneWarning``
         - A failed write leaves an existing file as it was
         """
         path = output_path("skipped.szplt")
@@ -294,11 +296,13 @@ class TestBuild:
         with pytest.raises(ValueError, match="without variables"):
             ds.write(path)
 
-        ds.create_zone("data", data={"a": np.arange(3.0)})
-        ds.create_zone("passive", dimensions=(3,))
-        ds.create_zone("shared", data={"a": ds.zones[0]["a"]})
-        with pytest.warns(EmptyZoneWarning) as caught:
+        ds.create_ordered_zone(title="data", data={"a": np.arange(3.0)})
+        ds.create_ordered_zone(title="passive", dimensions=(3,))
+        ds.create_ordered_zone(title="shared", data={"a": ds.zones[0]["a"]})
+        with pytest.raises(ValueError, match="'passive', 'shared'"):
             ds.write(path)
+        with pytest.warns(EmptyZoneWarning) as caught:
+            ds.write(path, skip_empty_zones=True)
         assert len(caught) == 2
         with tecio.open(str(path)) as r:
             assert [zone.title for zone in r.zones] == ["data"]
@@ -306,7 +310,7 @@ class TestBuild:
         # Without the zone it shared from, "shared" writes the data itself
         ds.delete_zones("data")
         with pytest.warns(EmptyZoneWarning):
-            ds.write(path)
+            ds.write(path, skip_empty_zones=True)
         with tecio.open(str(path)) as r:
             assert [zone.title for zone in r.zones] == ["shared"]
 
@@ -315,7 +319,7 @@ class TestBuild:
             pytest.warns(EmptyZoneWarning),
             pytest.raises(ValueError, match="without data"),
         ):
-            ds.write(path)
+            ds.write(path, skip_empty_zones=True)
         with tecio.open(str(path)) as r:
             assert [zone.title for zone in r.zones] == ["shared"]
         assert [p.name for p in Path(path).parent.iterdir()] == ["skipped.szplt"]
@@ -334,14 +338,14 @@ class TestBuild:
         with pytest.raises(ValueError, match="do not fit"):
             zone["p"] = np.zeros(7)
         with pytest.raises(ValueError, match="as CELL_CENTERED"):
-            zone.add_variable("p", x, value_location="CELL_CENTERED")
+            zone.add_variable("p", x, location="CELL_CENTERED")
         with pytest.raises(TypeError, match="numeric"):
             zone["p"] = np.array(["a"] * 5)
         with pytest.raises(ValueError, match="already exists"):
             zone.add_variable("x")
         with pytest.raises(ValueError, match="already exists"):
             ds.rename_variable("x", "y")
-        assert ds.variables == ["x", "y"]
+        assert ds.variable_names == ["x", "y"]
 
         with pytest.raises(TypeError, match="node_map"):
             Zone("z", "ORDERED", node_map=[[0, 1, 2]])
@@ -356,7 +360,7 @@ class TestBuild:
         with pytest.raises(TypeError, match="set_grid"):
             ds.set_reference_variable(x="x")
         with pytest.raises(TypeError, match="Unknown reference constants"):
-            ds.set_reference_constant(pressure=1.0)
+            ds.set_reference_constant(reference_pressure=1.0)
         with pytest.raises(TypeError, match="must be a float"):
             ds.set_reference_constant(gamma="high")
         with pytest.raises(ValueError, match="join"):
@@ -395,16 +399,16 @@ class TestSharing:
         xy = np.array([[0, 0], [1, 0], [1, 1], [0, 1], [2, 0], [2, 1]], dtype=float)
         quads = np.array([[0, 1, 2, 3], [1, 4, 5, 2]])
         ds = Dataset()
-        first = ds.create_zone(
-            "mesh",
-            ZoneType.FEQUADRILATERAL,
-            {"x": xy[:, 0], "y": xy[:, 1], "p": np.arange(6.0)},
+        first = ds.create_fe_zone(
+            title="mesh",
+            zone_type=ZoneType.FEQUADRILATERAL,
+            data={"x": xy[:, 0], "y": xy[:, 1], "p": np.arange(6.0)},
             node_map=quads,
         )
-        second = ds.create_zone(
-            "mesh",
-            "FEQUADRILATERAL",
-            {"x": xy[:, 0] + 0.1, "y": first["y"], "p": np.arange(6.0) * 2},
+        second = ds.create_fe_zone(
+            title="mesh",
+            zone_type="FEQUADRILATERAL",
+            data={"x": xy[:, 0] + 0.1, "y": first["y"], "p": np.arange(6.0) * 2},
             node_map=quads,
             solution_time=1.0,
         )
@@ -413,7 +417,7 @@ class TestSharing:
         assert not hasattr(first, "dimensions")  # ordered zones only
         with pytest.raises(ValueError, match="do not fit"):
             second["bad"] = np.zeros(5)
-        assert "bad" not in ds.variables
+        assert "bad" not in ds.variable_names
 
         path = output_path(f"quads.{ext}")
         ds.write(path)
@@ -424,19 +428,21 @@ class TestSharing:
             assert zone.variables["x"].shared_zone is None
             np.testing.assert_array_equal(zone.node_map, quads)
         back = Dataset(path)
-        assert back.zones[1].node_map is back.zones[0].node_map
+        assert back.zones[1].connectivity_sharing.source is back.zones[0]
 
         # Split all sharing, then find it again from the values
         ds.branch_connectivity()
         ds.branch_sharing()
-        assert second.shared_connectivity is None and second["y"] is not first["y"]
+        assert second.shared_connectivity is None and second.get_array(
+            "y"
+        ) is not first.get_array("y")
         ds.write(path)
         with tecio.open(str(path)) as r:
             assert r.zones[1].shared_connectivity is None
             assert r.zones[1].variables["y"].shared_zone is None
         assert ds.merge_connectivity() == 1 and second.shared_connectivity == 0
         ds.share_variables("y", source=0)
-        assert second["y"] is first["y"]
+        assert second.get_array("y") is first.get_array("y")
 
         # The second zone writes what it shared once the first one is gone
         removed = ds.pop_zone(0)
@@ -467,12 +473,12 @@ class TestSharing:
 
         ds = Dataset(left)
         ds.merge(right, merge_grids=True)
-        assert ds.title == "left" and ds.variables == ["x", "u", "v"]
+        assert ds.title == "left" and ds.variable_names == ["x", "u", "v"]
         assert ds.zones["a"].variables["v"].is_passive()
         assert ds.zones["b"].variables["u"].is_passive()
-        assert ds.zones["b"]["x"] is ds.zones["a"]["x"]
+        assert ds.zones["b"].get_array("x") is ds.zones["a"].get_array("x")
         assert ds.grid == ("x",) and dict(ds.auxdata) == {"origin": "right"}
-        assert Dataset([left, right]).variables == ["x", "u", "v"]
+        assert Dataset([left, right]).variable_names == ["x", "u", "v"]
 
         subset = output_path("subset.dat")
         ds.write(subset, zones=["b"], variables=["v", "x"])
@@ -485,11 +491,11 @@ class TestSharing:
         # Zones of several datasets in a new one, by reference
         other = Dataset({"x": x * 2, "w": x**2})
         picked = Dataset([ds.zones["a"], other.zones[0]])
-        assert picked.variables == ["x", "u", "w"]
-        assert picked.zones[0]["u"] is ds.zones["a"]["u"]
+        assert picked.variable_names == ["x", "u", "w"]
+        assert picked.zones[0].get_array("u") is ds.zones["a"].get_array("u")
         assert ds.zones["a"].dataset is ds and picked.zones[0].dataset is picked
         deep = picked.copy(deep=True)
-        assert deep.zones[0]["u"] is not picked.zones[0]["u"]
+        assert deep.zones[0].get_array("u") is not picked.zones[0].get_array("u")
 
     def test_merge_combines_variables(
         self, tmp_path: Path, output_path: Callable
@@ -513,24 +519,26 @@ class TestSharing:
         # By name alone nothing matches
         ds = first.copy()
         ds.merge(second)
-        assert ds.variables == ["X", "P", "T", "x", "pres", "M"]
+        assert ds.variable_names == ["X", "P", "T", "x", "pres", "M"]
 
         ds = first.copy()
         ds.merge(second, variable_map={"x": "X", "pres": "P"})
-        assert ds.variables == ["X", "P", "T", "M"]
-        assert ds.zones["second"]["P"] is second.zones[0]["pres"]
+        assert ds.variable_names == ["X", "P", "T", "M"]
+        assert ds.zones["second"].get_array("P") is second.zones[0].get_array("pres")
         assert ds.zones["second"].variables["T"].is_passive()
         assert ds.zones["first"].variables["M"].is_passive()
-        assert second.variables == ["x", "pres", "M"]  # the source is left alone
+        assert second.variable_names == ["x", "pres", "M"]  # the source is left alone
 
         groups = [("X", "x"), ("P", "pres", "Pressure")]
         ds = first.copy()
         ds.merge(second, aliases=groups, join="inner")
-        assert ds.variables == ["X", "P"] and ds.num_zones == 2
+        assert ds.variable_names == ["X", "P"] and ds.num_zones == 2
         ds = first.copy()
         ds.merge(second, aliases=groups, join="left", copy=True)
-        assert ds.variables == ["X", "P", "T"]
-        assert ds.zones["second"]["P"] is not second.zones[0]["pres"]
+        assert ds.variable_names == ["X", "P", "T"]
+        assert ds.zones["second"].get_array("P") is not second.zones[0].get_array(
+            "pres"
+        )
         np.testing.assert_array_equal(ds.zones["second"]["P"], 2 * x)
         with pytest.raises(ValueError, match="same name"):
             first.copy().merge(second, variable_map={"x": "X", "pres": "X"})
@@ -540,13 +548,13 @@ class TestSharing:
         alias_file.write_text('# coordinates\n"X";x\nP;pres;Pressure\n')
         ds = first.copy()
         ds.merge(second, aliases=alias_file)
-        assert ds.variables == ["X", "P", "T", "M"]
+        assert ds.variable_names == ["X", "P", "T", "M"]
 
         # The file named tecplot.alias is found in the working directory
         (tmp_path / tecio.ALIAS_FILE_NAME).write_text(alias_file.read_text())
         ds = first.copy()
         ds.merge(second)
-        assert ds.variables == ["X", "P", "T", "M"]
+        assert ds.variable_names == ["X", "P", "T", "M"]
         ds = first.copy()
         ds.merge(second, aliases=False)
         assert ds.num_vars == 6
@@ -556,7 +564,7 @@ class TestSharing:
         first.write(paths[0])
         second.write(paths[1])
         ds = Dataset(paths, variables=["Pressure", "x"])
-        assert ds.variables == ["P", "X"] and ds.num_zones == 2
+        assert ds.variable_names == ["P", "X"] and ds.num_zones == 2
         np.testing.assert_allclose(ds.zones["second"]["P"].ravel(), 2 * x)
 
     def test_merge_grids_of_reordered_zones(
@@ -595,7 +603,7 @@ class TestSharing:
                     "p": p[nodes] + time,
                     "q": q[order] + time,
                 },
-                value_locations={"q": ValueLocation.CELL_CENTERED},
+                locations={"q": ValueLocation.CELL_CENTERED},
                 # Each cell also starts at another corner
                 node_map=np.roll(position[cells][order], 1, axis=1),
                 solution_time=time,
@@ -603,11 +611,11 @@ class TestSharing:
             )
 
         ds = Dataset()
-        ds.create_zone(
-            "t0",
-            "FEQUADRILATERAL",
-            {"x": x, "y": y, "p": p, "q": q},
-            value_locations={"q": ValueLocation.CELL_CENTERED},
+        ds.create_fe_zone(
+            title="t0",
+            zone_type="FEQUADRILATERAL",
+            data={"x": x, "y": y, "p": p, "q": q},
+            locations={"q": ValueLocation.CELL_CENTERED},
             node_map=cells,
             strand_id=1,
         )
@@ -624,12 +632,18 @@ class TestSharing:
         assert ds.merge_grids(reorder=False) == 1  # twin has the arrays of t1
         assert ds.merge_grids() == 2
         first, second, twin, moved = ds.zones
-        assert second["x"] is first["x"] and second.shared_connectivity == 0
+        assert (
+            second.get_array("x") is first.get_array("x")
+            and second.shared_connectivity == 0
+        )
         np.testing.assert_array_equal(second["p"], p + 1)
         np.testing.assert_array_equal(second["q"], q + 1)
-        assert twin["p"] is second["p"]
+        assert twin.get_array("p") is second.get_array("p")
         np.testing.assert_array_equal(twin["q"], q + 2)
-        assert moved["x"] is not first["x"] and moved.shared_connectivity is None
+        assert (
+            moved.get_array("x") is not first.get_array("x")
+            and moved.shared_connectivity is None
+        )
 
         path = output_path(f"reordered.{ext}")
         ds.write(path)
@@ -657,13 +671,13 @@ class TestEdit:
 
         Demonstrates:
         - ``ds.zones`` as a list: index, title, slice, ``sort``, ``pop``, assignment
-        - ``rename_variable``, ``reorder_variables``, ``del ds.variables[...]``
+        - ``rename_variable``, ``reorder_variables``, ``del ds.variable_names[...]``
         - Variable assignments follow the variables, a removed one is forgotten
         - The grid and the reference variables follow the variables
         """
         ds = Dataset()
         for step in range(4):
-            ds.create_zone(
+            ds.create_ordered_zone(
                 data={"x": np.arange(3.0), "p": np.full(3, float(step))},
                 solution_time=3 - step,
             )
@@ -679,7 +693,7 @@ class TestEdit:
 
         # A zone built on its own brings its variables with it
         ds.zones.append(Zone("extra", data={"x": np.zeros(2), "T": np.ones(2)}))
-        assert ds.variables == ["x", "p", "T"]
+        assert ds.variable_names == ["x", "p", "T"]
         assert ds.zones[0].variables["T"].is_passive()
         assert ds.zones["extra"].variables["p"].is_passive()
 
@@ -687,18 +701,18 @@ class TestEdit:
         ds.set_reference_variable(pressure="p", temperature="T", c=1)
         ds.rename_variable("x", "X")
         ds.reorder_variables(["T", "p"])
-        assert ds.variables == ["T", "p", "X"] and ds.grid == ("X",)
-        assert ds.reference_variables == {"c": "p", "pressure": "p", "temperature": "T"}
+        assert ds.variable_names == ["T", "p", "X"] and ds.grid == ("X",)
+        assert ds.reference.variable == {"c": "p", "pressure": "p", "temperature": "T"}
 
-        del ds.variables["T"]
+        del ds.variable_names["T"]
         removed = ds.pop_variable("X")
         assert [var.name for var in removed] == ["X"] * 3 and removed[0].zone is None
-        assert ds.variables == ["p"] and ds.grid == ()
-        assert ds.reference_variables == {"c": "p", "pressure": "p"}
+        assert ds.variable_names == ["p"] and ds.grid == ()
+        assert ds.reference.variable == {"c": "p", "pressure": "p"}
 
         path = output_path("edited.plt")
         with pytest.warns(EmptyZoneWarning):  # "extra" has no "p"
-            ds.write(path)
+            ds.write(path, skip_empty_zones=True)
         with tecio.open(str(path)) as r:
             assert r.variables == ["p"] and r.num_zones == 2
             assert dict(r.auxdata) == {"Common.PressureVar": "1", "Common.CVar": "1"}
@@ -717,14 +731,17 @@ class TestEdit:
         """
         x, y = _plate(4, 3)
         zone = Zone(
-            "plate", data={"x": x, "y": y, "cc": np.zeros((3, 2))}, aux={"n": 1}
+            "plate",
+            data={"x": x, "y": y, "cc": np.zeros((3, 2))},
+            locations={"cc": "cell"},
+            aux={"n": 1},
         )
         assert zone.dataset is None and zone.zone_index is None
         assert (zone.I, zone.J, zone.K) == (4, 3, 1) and zone.num_elements == 6
         assert list(zone) == ["x", "y", "cc"] and "x" in zone
         zone["flat"] = np.arange(12.0)
         zone["one"] = 1.0
-        assert zone["flat"][1, 0, 0] == 1.0 and zone["one"].shape == (4, 3, 1)
+        assert zone["flat"][1, 0] == 1.0 and zone["one"].shape == (4, 3)
         zone.variables["x"].name = "X"
         zone.variables["X"].auxdata["units"] = "m"
         assert sorted(zone.to_dict()) == ["X", "cc", "flat", "one", "y"]
@@ -732,27 +749,35 @@ class TestEdit:
         first = Dataset()
         assert first.add_zone(zone) is zone and zone.dataset is first
         twin = first.add_zone(zone.copy())
-        assert twin["X"] is zone["X"] and twin.variables["X"].shared_zone == 0
+        assert (
+            twin.get_array("X") is zone.get_array("X")
+            and twin.variables["X"].shared_zone == 0
+        )
         twin.variables["X"].branch()
-        assert twin["X"] is not zone["X"] and not zone.variables["X"].is_shared()
+        assert (
+            twin.get_array("X") is not zone.get_array("X")
+            and not zone.variables["X"].is_shared()
+        )
         twin.variables["X"].share(zone)
-        assert twin["X"] is zone["X"]
+        assert twin.get_array("X") is zone.get_array("X")
         assert first.get_var_auxdata("X") is twin.variables["X"].auxdata
 
         moved = first.zones.pop(0)
         second = Dataset(title="second")
         second.zones.append(moved)
         assert moved is zone and zone.dataset is second and first.num_zones == 1
-        assert second.variables == ["X", "y", "cc", "flat", "one"]
+        assert second.variable_names == ["X", "y", "cc", "flat", "one"]
         assert (
             second.get_var_auxdata("X")["units"] == "m"
             and zone.auxdata.as_int("n") == 1
         )
 
         deep = copy.deepcopy(second)
-        assert deep.zones[0].dataset is deep and deep.zones[0]["X"] is not zone["X"]
-        assert second.copy().zones[0]["X"] is zone["X"]
-        assert zone.copy(deep=True)["X"] is not zone["X"]
+        assert deep.zones[0].dataset is deep and deep.zones[0].get_array(
+            "X"
+        ) is not zone.get_array("X")
+        assert second.copy().zones[0].get_array("X") is zone.get_array("X")
+        assert zone.copy(deep=True).get_array("X") is not zone.get_array("X")
 
     def test_load_a_subset(self, onera_path: Path) -> None:
         """Read some zones and variables of a file.
@@ -768,7 +793,7 @@ class TestEdit:
             variables=["Pressure", "x", "y", 2],
             grid=["x", "y", "z"],
         )
-        assert ds.variables == ["Pressure", "x", "y", "z"]
+        assert ds.variable_names == ["Pressure", "x", "y", "z"]
         assert ds.grid == ("x", "y", "z") and "Common.ZVar" not in ds.auxdata
         assert ds.num_zones == 1 and ds.num_vars == 4
 
@@ -777,13 +802,22 @@ class TestEdit:
             source = r.zones[1]
             assert (zone.title, zone.zone_type) == (source.title, source.zone_type)
             assert (zone.num_nodes, zone.num_elements) == (1453, 1408)
-            assert dict(zone.auxdata) == dict(source.auxdata)
+            # The boundary items of the file are typed zone state, not auxiliary data
+            assert dict(zone.auxdata) == {}
+            assert dict(source.auxdata) == {
+                "Common.IsBoundaryZone": "TRUE",
+                "Common.BoundaryCondition": "Wall",
+            }
+            assert zone.reference.property == {
+                "is_boundary": True,
+                "boundary_condition": "Wall",
+            }
             np.testing.assert_array_equal(
                 zone["Pressure"], source.get_array("Pressure")
             )
             np.testing.assert_array_equal(zone.node_map, source.node_map)
         x, y, z = zone.get_array(list(ds.grid))
-        assert x is zone["x"] and x.shape == y.shape == z.shape == (1453,)
+        assert x is zone.get_array("x") and x.shape == y.shape == z.shape == (1453,)
 
         with pytest.raises(KeyError, match="nope"):
             Dataset(onera_path, variables=["nope"])
@@ -812,18 +846,18 @@ class TestTopologies:
         fx, fy, ffaces, fleft, fright = create_poly_bconn_fine()
         cx, cy, cfaces, cleft, cright, counts, elems, zones = create_poly_bconn_coarse()
         ds = Dataset()
-        ds.create_zone(
-            "fine",
-            "FEPOLYGON",
-            {"x": fx, "y": fy},
+        ds.create_poly_zone(
+            title="fine",
+            zone_type="FEPOLYGON",
+            data={"x": fx, "y": fy},
             face_nodes=ffaces,
             face_left_elements=fleft,
             face_right_elements=fright,
         )
-        ds.create_zone(
-            "coarse",
-            "FEPOLYGON",
-            {"x": cx, "y": cy},
+        ds.create_poly_zone(
+            title="coarse",
+            zone_type="FEPOLYGON",
+            data={"x": cx, "y": cy},
             face_nodes=cfaces,
             face_left_elements=cleft,
             face_right_elements=cright,
@@ -866,10 +900,10 @@ class TestTopologies:
         """
         x, y, z, nodes, neighbors = create_fe_two_bricks()
         ds = Dataset()
-        zone = ds.create_zone(
-            "bricks",
-            "FEBRICK",
-            {"x": x, "y": y, "z": z},
+        zone = ds.create_fe_zone(
+            title="bricks",
+            zone_type="FEBRICK",
+            data={"x": x, "y": y, "z": z},
             node_map=nodes,
             face_neighbors=neighbors,
         )
@@ -890,18 +924,18 @@ class TestTopologies:
         data = {"x": x[:8], "y": y[:8], "z": z[:8]}
         mode = FaceNeighborMode.GLOBAL_ONE_TO_ONE
         ds = Dataset()
-        ds.create_zone(
-            "left",
-            "FEBRICK",
-            data,
+        ds.create_fe_zone(
+            title="left",
+            zone_type="FEBRICK",
+            data=data,
             node_map=brick,
             face_neighbors=[[0, 1, 1, 0]],
             face_neighbor_mode=mode,
         )
-        ds.create_zone(
-            "right",
-            "FEBRICK",
-            {**data, "x": x[:8] + 1},
+        ds.create_fe_zone(
+            title="right",
+            zone_type="FEBRICK",
+            data={**data, "x": x[:8] + 1},
             node_map=brick,
             face_neighbors=[[0, 0, 0, 0]],
             face_neighbor_mode=mode,
@@ -938,13 +972,19 @@ class TestTopologies:
         """
         x, y, z, nodes, _ = create_fe_two_bricks()
         ds = Dataset()
-        first = ds.create_zone(
-            "t0", "FEBRICK", {"x": x, "y": y, "z": z, "p": x}, node_map=nodes
+        first = ds.create_fe_zone(
+            title="t0",
+            zone_type="FEBRICK",
+            data={"x": x, "y": y, "z": z, "p": x},
+            node_map=nodes,
         )
-        second = ds.create_zone(
-            "t1", "FEBRICK", {"x": x, "y": y, "z": z, "p": x + 1}, node_map=nodes
+        second = ds.create_fe_zone(
+            title="t1",
+            zone_type="FEBRICK",
+            data={"x": x, "y": y, "z": z, "p": x + 1},
+            node_map=nodes,
         )
-        ds.create_zone("line", data={"x": x, "y": y, "z": z, "p": x})
+        ds.create_ordered_zone(title="line", data={"x": x, "y": y, "z": z, "p": x})
         assert first.num_face_connections is None
 
         assert ds.resolve_face_connections() == 2  # the ordered zone has none
@@ -994,10 +1034,9 @@ class TestTopologies:
         x, y, shapes, node_maps = create_femixed_surface()
         ds = Dataset()
         for step in range(2):
-            ds.create_zone(
-                "mixed",
-                "FEMIXED",
-                {"x": x, "y": y, "c": np.arange(3.0) + step},
+            ds.create_femixed_zone(
+                title="mixed",
+                data={"x": x, "y": y, "c": np.arange(3.0) + step},
                 cell_shapes=shapes,
                 node_maps=node_maps,
                 solution_time=step,
@@ -1015,7 +1054,7 @@ class TestTopologies:
             assert r.zones[0].section_shapes == tuple(shapes)
             np.testing.assert_allclose(r.zones[1].get_array("c"), [1.0, 2.0, 3.0])
         back = Dataset(path)
-        assert back.zones[1].node_maps[0] is back.zones[0].node_maps[0]
+        assert back.zones[1].connectivity_sharing.source is back.zones[0]
         with pytest.raises(NotImplementedError):
             ds.write(output_path("mixed.plt"))
 

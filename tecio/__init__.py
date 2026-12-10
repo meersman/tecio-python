@@ -11,7 +11,7 @@ from importlib import metadata
 try:
     __version__ = metadata.version("tecio")
 except metadata.PackageNotFoundError:
-    __version__ = "0.4.2"
+    __version__ = "0.4.3"
 
 from . import cli, libtecio
 from ._aliases import ALIAS_FILE_NAME, find_alias_file, read_alias_file
@@ -60,6 +60,13 @@ from ._io import (
     open,
     peek,
 )
+from ._load import load_tecplot
+from ._located import (
+    Located,
+    PassiveVariable,
+    SharingWarning,
+    ignore_divide_by_zero,
+)
 from ._plt_read import TecplotPltReader
 from ._plt_write import TecplotPltWriter
 from ._reader import (
@@ -72,9 +79,10 @@ from ._reader import (
     TecplotVariableReader,
     TecplotZoneReader,
 )
+from ._reference import ReferenceWarning
 from ._szl_read import TecplotSzlReader
 from ._szl_write import TecplotSzlWriter
-from ._variable import Variable
+from ._variable import Sharing, Variable
 from ._writer import EmptyZoneWarning, TecplotWriter
 from ._zone import Zone
 
@@ -89,6 +97,8 @@ for _func in (
     degenerate_edges,
     expand_cells,
     find_alias_file,
+    ignore_divide_by_zero,
+    load_tecplot,
     match_cells,
     match_nodes,
     read_alias_file,
@@ -122,6 +132,11 @@ for _cls in (
     TecplotPltWriter,
     TecplotDatWriter,
     EmptyZoneWarning,
+    SharingWarning,
+    ReferenceWarning,
+    Located,
+    PassiveVariable,
+    Sharing,
     Boolean,
     DataPacking,
     DataType,
@@ -174,6 +189,13 @@ __all__ = [
     "TecplotPltWriter",
     "TecplotDatWriter",
     "EmptyZoneWarning",
+    "SharingWarning",
+    "ReferenceWarning",
+    "Located",
+    "PassiveVariable",
+    "Sharing",
+    "ignore_divide_by_zero",
+    "load_tecplot",
     "ALIAS_FILE_NAME",
     "find_alias_file",
     "read_alias_file",
