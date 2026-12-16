@@ -1,120 +1,98 @@
 (installation)=
 # Installation
 
-The {mod}`tecio` package was written and tested for Linux and maxOS operating
-systems. In principle, any system that is capable of running Tecplot with a
-modern Python install should be able to run {mod}`tecio`. 
+## Install with pip
 
-The recommended installation method is via PyPI:
+Install the package from [PyPI](https://pypi.org/project/tecio-python/)
+into your Python environment:
 
 ```bash
 pip install tecio-python
 ```
 
-This will also install or upgrade the required Python dependency,
-[NumPy](https://numpy.org).
+This installs both the Python API and the console scripts.
 
-:::{note}
-On systems where you do not have elevated privileges add the `--user` flag so
-the package is installed into your home directory instead of the system-wide
-site-packages:
+## Install the console scripts with pipx
 
-    pip install --user tecio-python
-
-The installed scripts (`tecdump`, `tecstats`, etc.) will be placed in
-`~/.local/bin` on Linux and macOS. Make sure that directory is on your `PATH`.
-:::
-
-Alternatively, install a specific version directly from the wheel distributed
-with each [GitHub release](https://github.com/meersman/tecio/releases):
+If you only require the command-line tools,
+[pipx](https://pipx.pypa.io/) installs them in an isolated environment
+and makes them available on your shell's `PATH`.
 
 ```bash
-pip install tecio-<version>-py3-none-any.whl
+pipx install tecio-python
 ```
 
-If you have cloned the repository and prefer to install from source:
-
-```bash
-# From the repository root
-pip install .
-```
-
-For development (editable install with all optional tooling):
-
-```bash
-pip install -e ".[dev]"
-```
-
----
+See {doc}`api/cli` for the available commands.
 
 (dependencies)=
-## Software Dependencies
+## Dependencies
 
-### Required
+| Dependency | Version | Purpose |
+|---|---|---|
+| Python | 3.10+ | Python runtime |
+| [NumPy](https://numpy.org/) | 2.0+ | Numerical arrays and operations |
+| [SciPy](https://scipy.org/) (optional) | — | Export to MATLAB `.mat` files |
 
-- **Python** 3.10 or later
-- **NumPy** — installed automatically by `pip`
-- **Tecplot 360 EX** (2024 R1 or newer) — provides the TecIO shared library
-  (`libtecio.so` on Linux, `libtecio.dylib` on macOS, `tecio.dll` on
-  Windows). An active Tecplot *license* is **not** required at runtime;
-  only the installed software distribution is needed.
-
-:::{note}
-The `FEMIXED` zone type was added to TecIO released with Tecplot 360 EX 2024
-R1. {mod}`tecio` is compatible with older versions of TecIO, but `FEMIXED`
-zones are not supported if an older version of the TecIO shared object binary
-is used.
-:::
-
-### Optional
-
-The demos under `demos/` use additional packages that are not installed
-automatically:
-
-- [SciPy](https://scipy.org/) — spectral solver and interpolation demos
-- [tqdm](https://tqdm.github.io/) — progress bars during long time loops
-
-Install them together with:
+NumPy is installed automatically. To install the optional SciPy dependency
+for `tec2mat`, use the `mat` extra:
 
 ```bash
-pip install scipy tqdm
+pip install "tecio-python[mat]"
 ```
 
-The [IPython](https://ipython.org/) interactive shell is recommended for users
-who want to use the API to read or write Tecplot data interactively.
-
----
+For a pipx installation, use `pipx install "tecio-python[mat]"`, or add
+SciPy to an existing installation with `pipx inject tecio-python scipy`.
 
 (locating-tecio)=
-## Locating the TecIO Shared Library
+## TecIO shared library
 
-On import, `tecio` searches for the TecIO shared library by locating the
-Tecplot 360 executable on `PATH` and resolving the library path relative to
-it.  This works automatically for standard Tecplot installations.
+Binary operations that use TecIO require its native shared library,
+which is not bundled with the Python package. Obtain it from a Tecplot
+360 installation or the standalone [TecIO distribution](https://tecplot.com/products/tecio-library/).
+No active Tecplot license is required. The in-memory data model and
+ASCII DAT file handling work without the shared library.
 
-If the automatic search fails — for example, because Tecplot is not on `PATH`,
-multiple versions are installed, or you are working on an HPC system where
-Tecplot is loaded as a module — set the `TECIO_LIB` environment variable to
-the full path of the library:
+The package can locate the library automatically in a standard
+Tecplot installation. To select it explicitly, set the environment
+variable `TECIO_LIB` to the **full path of the shared library** before
+importing `tecio` or running a console script.
+
+Linux:
 
 ```bash
-# Linux
-export TECIO_LIB=/opt/tecplot/360ex_2025r1/bin/libtecio.so
-
-# macOS
-export TECIO_LIB="/Applications/Tecplot 360 EX 2025 R1.app/Contents/Frameworks/libtecio.dylib"
-
-# Windows (PowerShell)
-$env:TECIO_LIB = "C:\Program Files\Tecplot\Tec360EX 2025 R1\bin\tecio.dll"
+export TECIO_LIB=/path/to/libtecio.so
 ```
 
-Add the export to your shell profile (`~/.bashrc`, `~/.zshrc`, etc.) or to
-your project's `.env` file to make the setting permanent.
+macOS:
 
-To verify which library `tecio` has resolved at runtime:
+```bash
+export TECIO_LIB=/path/to/libtecio.dylib
+```
+
+The package is tested on Linux and macOS. Use a library built for your
+operating system and Python process architecture. To retain the setting between shell sessions, add the
+corresponding command to your shell startup file (e.g. `~/.bashrc`
+or `~/.zshrc`).
+
+Verify the library was located and loaded:
 
 ```python
-from tecio import utils
+from tecio import libtecio
 
-print(utils.get_tecio_lib())
+print(libtecio.LIBRARY_PATH)
+print(libtecio.LIBRARY_LOAD_ERROR)
+```
+
+On success, `LIBRARY_PATH` is the loaded library's path and
+`LIBRARY_LOAD_ERROR` is `None`. A TecIO library from Tecplot 360
+EX 2024 R1 or later is recommended for FEMIXED support. Missing
+library symbols affect only the corresponding operations; see
+{doc}`api/libtecio` for details.
+
+## Install from source
+
+To install a local checkout, run the following from the repository root:
+
+```bash
+pip install .
 ```

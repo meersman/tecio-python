@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="340" viewBox="0 0 940 340" role="img">
+<title>A collection of zones</title><desc>Volumes, boundary surfaces, profiles, and times coexist in one dataset.</desc>
+<style>
+    /* Textbook-style notation and linework in the documentation theme font. */
+    text { font-family: system-ui, sans-serif; font-size: 17px; fill: #172637; }
+    .head, .heading { font-size: 23px; font-weight: 700; }
+    .sub, .note { font-size: 17px; fill: #465b70; }
+    .mono { font-size: 19px; }
+    .variable { font-size: 19px; font-style: italic; }
+    .math { font-style: italic; }
+    .label { font-size: 18px; font-weight: 600; }
+    .small { font-size: 16px; }
+    .frame { fill: #fbfcfd; stroke: #9aaebe; stroke-width: 1.2; }
+    .active { fill: #e9f2fa; stroke: #a1bad4; stroke-width: 1; }
+    .passive { fill: #f2f4f6; stroke: #9aa8b5; stroke-width: 1; stroke-dasharray: 5 3; }
+    .field { fill: #fbf2e2; stroke: #d6b27b; stroke-width: 1; }
+    .edge { stroke: #77899b; stroke-width: 1.4; fill: none; }
+    .node { fill: #2364a7; stroke: #fbfcfd; stroke-width: 1.2; }
+    .cell { fill: #b46c13; stroke: #fbfcfd; stroke-width: 1; }
+    .arrow-head { fill: #60778d; }
+    .shared-arrow-head { fill: #35679d; }
+    .line { stroke: #60778d; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+    .shared-line { stroke: #35679d; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+
+    /* An embedded SVG inherits the embedding element's color-scheme.
+       The diagram canvas itself remains transparent in either theme. */
+    @media (prefers-color-scheme: dark) {
+      text { fill: #e8eef5; }
+      .sub, .note { fill: #b6c5d5; }
+      .frame { fill: #202a35; stroke: #63768a; }
+      .active { fill: #253d55; stroke: #6086ac; }
+      .passive { fill: #303842; stroke: #7e90a3; }
+      .field { fill: #473b28; stroke: #a5834e; }
+      .edge { stroke: #849aaf; }
+      .node { fill: #9bcbfa; stroke: #202a35; }
+      .cell { fill: #f3bd69; stroke: #202a35; }
+      .arrow-head { fill: #a0b3c7; }
+      .shared-arrow-head { fill: #9ac5ee; }
+      .line { stroke: #a0b3c7; }
+      .shared-line { stroke: #9ac5ee; }
+    }
+  </style>
+<defs><marker id="arrow" markerWidth="7" markerHeight="6" refX="6" refY="3" orient="auto"><path d="M0 0L7 3L0 6Z" class="arrow-head"/></marker></defs>
+<rect x="15" y="18" width="910" height="60" rx="3" class="frame"/><text x="470" y="43" class="heading" text-anchor="middle">Dataset</text><text x="470" y="67" class="note" text-anchor="middle">Common variable names: x, y, z, p, qdot</text><rect x="15" y="112" width="214" height="211" rx="3" class="frame"/><text x="122" y="142" class="heading" text-anchor="middle">Volume</text><text x="122" y="308" class="note" text-anchor="middle">Ordered 3-D</text><path d="M122 78V106" class="line"/><path d="M59 193l70 -25 60 35 -70 25Z M59 193v59l60 35 70 -25v-59 M119 228v59 M129 168v59 M59 222l60 35 70 -25 M94 180l60 35v59" class="edge"/><rect x="247" y="112" width="214" height="211" rx="3" class="frame"/><text x="354" y="142" class="heading" text-anchor="middle">Wall</text><text x="354" y="308" class="note" text-anchor="middle">Triangular surface</text><path d="M354 78V106" class="line"/><path d="M284 182L411 168L419 257L298 273Z M284 182L419 257 M411 168L298 273" class="edge"/><rect x="479" y="112" width="214" height="211" rx="3" class="frame"/><text x="586" y="142" class="heading" text-anchor="middle">Profile</text><text x="586" y="308" class="note" text-anchor="middle">Ordered line</text><path d="M586 78V106" class="line"/><path d="M511 257Q556 170 587 221T661 186" class="edge"/><circle cx="511" cy="257" r="5" class="node"/><circle cx="547" cy="211" r="5" class="node"/><circle cx="587" cy="221" r="5" class="node"/><circle cx="624" cy="226" r="5" class="node"/><circle cx="661" cy="186" r="5" class="node"/><rect x="711" y="112" width="214" height="211" rx="3" class="frame"/><text x="818" y="142" class="heading" text-anchor="middle">Later volume</text><text x="818" y="308" class="note" text-anchor="middle">Time step</text><path d="M818 78V106" class="line"/><path d="M755 193l70 -25 60 35 -70 25Z M755 193v59l60 35 70 -25v-59 M815 228v59 M825 168v59 M755 222l60 35 70 -25 M790 180l60 35v59" class="edge"/>
+</svg>

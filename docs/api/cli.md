@@ -1,8 +1,15 @@
-# Console Scripts
+# Console scripts
 
 ```{eval-rst}
-.. automodule:: tecio.cli
+.. py:module:: tecio.cli
 ```
+
+The console scripts provide standalone commands for common Tecplot file
+operations. All commands accept `--help` for their arguments and usage.
+
+See {doc}`../installation` to install the tools with pip or pipx.
+
+## Inspection and metadata
 
 ```{eval-rst}
 .. currentmodule:: tecio.cli
@@ -11,15 +18,35 @@
    :toctree: cli
 
    tecdump
-   tecelretyp
-   tecextract
-   tecfix
-   tecmerge
+   tecstats
+   tecaux
+```
+
+## Format conversion and export
+
+```{eval-rst}
+.. currentmodule:: tecio.cli
+
+.. autosummary::
+   :toctree: cli
+
    teconvert
    tec2mat
-   tecscale
-   tecslice
-   tecstats
    tectable
-   tecaux
+```
+
+## Data selection and modification
+
+```{eval-rst}
+.. currentmodule:: tecio.cli
+
+.. autosummary::
+   :toctree: cli
+
+   tecextract
+   tecslice
+   tecmerge
+   tecscale
+   tecfix
+   tecelretyp
 ```

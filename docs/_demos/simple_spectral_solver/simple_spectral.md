@@ -1,3 +1,7 @@
+---
+orphan: true
+---
+
 # Spectral 2-D Navier–Stokes solver — Kelvin–Helmholtz Instability
 
 This demo solves the incompressible 2-D Navier–Stokes equations on a

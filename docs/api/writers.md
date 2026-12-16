@@ -4,18 +4,15 @@
 {class}`~tecio.TecplotPltWriter`, or {class}`~tecio.TecplotDatWriter` for
 modes ``'w'``/``'x'``, based on the output file extension, or an
 {class}`~tecio.AppendWrite`/{class}`~tecio.AppendReadWrite` for modes
-``'a'``/``'a+'``. All three concrete writers share the same five-method
-lifecycle:
+``'a'``/``'a+'``. All three concrete writers follow the same pattern:
 
 ```python
-with tecio.open("out.szplt", "w", variables=["x", "y", "p"]) as w:    # 1. open
-    w.add_auxdataset_dict({"Solver": "SU2"})                          # 2. stage dataset level aux data
-    w.write_ordered_zone(data=[x, y, p], title="Zone 1")              # 3. write structured zones
-    w.write_fe_zone(data=[...], zone_type=ZoneType.FETRIANGLE, ...)   # 4. write unstructured zones
-    w.write_femixed_zone(data=[...], cell_shapes=[...], node_maps=[...])  # SZL only
-    w.write_poly_zone(data=[...], zone_type=ZoneType.FEPOLYGON, ...)  # PLT and DAT only
-    # 5. close happens automatically on context-manager exit
+with tecio.open("out.szplt", "w", variables=["x", "y"]) as writer:
+    writer.write_ordered_zone(data=[x, y])
 ```
+
+For complete examples with other topologies, auxiliary data, or sharing, see
+{doc}`writer-examples`.
 
 Opening with an explicit `variables` list opens the file immediately
 (*eager* open); omitting it defers file creation until the first zone write,
@@ -47,7 +44,7 @@ already committed.
 |---|---|---|
 | `path` | `str` | Output file path |
 | `title` | `str` | Dataset title |
-| `variables` | `list[str] \| None` | Variable name list, `None` before the file is opened (lazy-open) |
+| `variable_names` | `list[str] \| None` | Variable name list, `None` before the file is opened (lazy-open) |
 | `file_type` | `FileType` | `FULL`, `GRID`, or `SOLUTION` |
 | `current_zone` | `int` | 0-based index of the most recently written zone, `-1` before any zone is written |
 
@@ -75,7 +72,7 @@ dimensions default to `1`).
 |---|---|---|---|---|---|
 | `data` | `Sequence[ArrayLike]` | required | ✓ | ✓ | ✓ |
 | `title` | `str \| None` | `None` | ✓ | ✓ | ✓ |
-| `variables` | `list[str] \| None` | `None` | ✓ | ✓ | ✓ |
+| `variable_names` | `list[str] \| None` | `None` | ✓ | ✓ | ✓ |
 | `value_locations` | `Sequence[ValueLocation] \| None` | `None` | ✓ | ✓ | ✓ |
 | `passive_vars` | `Collection[int \| str] \| None` | `None` | ✓ | ✓ | ✓ |
 | `var_sharing` | `Mapping[int \| str, int] \| None` | `None` | ✓ | ✓ | ✓ |

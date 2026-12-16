@@ -1,0 +1,117 @@
+/* Embedded SVGs choose their own colors. Disable the theme's raster-image
+   background/filter and explicitly pass its selected color scheme to them. */
+img.tecio-diagram,
+figure.tecio-diagram img {
+    background: transparent !important;
+    filter: none !important;
+}
+html[data-theme="light"] img.tecio-diagram,
+html[data-theme="light"] figure.tecio-diagram img {
+    color-scheme: light;
+}
+html[data-theme="dark"] img.tecio-diagram,
+html[data-theme="dark"] figure.tecio-diagram img {
+    color-scheme: dark;
+}
+
+/* Compact landing-page navigation without an extra Sphinx extension. */
+.tecio-home-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+    gap: 1rem;
+    margin: 1.5rem 0 2rem;
+}
+.tecio-home-grid .tecio-home-card {
+    padding: 1rem 1.1rem !important;
+    border: 1px solid var(--pst-color-border);
+    border-radius: 0.35rem;
+    background: var(--pst-color-surface);
+    display: flex;
+    flex-direction: column;
+}
+.tecio-home-card > p:first-child {
+    margin: 0 0 0.5rem;
+    font-weight: 600;
+    font-size: 1.15rem;
+}
+.tecio-home-card > p:last-child {
+    margin-bottom: 0;
+}
+.tecio-home-card:focus-within,
+.tecio-home-card:hover {
+    border-color: var(--pst-color-primary);
+}
+
+/* The theme-aware, body-fitted mesh mark pairs with the landing-page introduction. */
+.tecio-home-intro {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 1rem;
+    align-items: center;
+    margin: 0.75rem 0 1.7rem;
+}
+.tecio-home-intro img.tecio-home-logo {
+    width: 160px;
+    max-width: 100%;
+    height: auto;
+    margin: 0 !important;
+}
+.tecio-home-lead > p:first-child {
+    font-size: 1.25rem;
+    font-weight: 600;
+    line-height: 1.35;
+    margin-bottom: 0.4rem;
+}
+.tecio-home-lead > p:last-child {
+    margin-bottom: 0;
+}
+@media (max-width: 480px) {
+    .tecio-home-intro {
+        grid-template-columns: 1fr;
+    }
+}
+
+/* GitHub Dark is the base for all languages. These small overrides distinguish
+   the Python identifier roles emitted by tecio_highlight while retaining
+   readable contrast and a neutral code background. */
+html[data-theme="dark"] div.highlight,
+html[data-theme="dark"] div.highlight pre {
+    background: #161b22;
+}
+html[data-theme="dark"] div.highlight pre {
+    border-color: #39434e;
+}
+html[data-theme="dark"] div.highlight .o {
+    color: #c9d1d9; /* punctuation-like operators stay neutral */
+}
+
+html[data-theme="dark"] div.highlight .nf,
+html[data-theme="dark"] div.highlight .fm {
+    color: #d2a8ff; /* functions and method calls */
+    font-weight: normal;
+}
+html[data-theme="dark"] div.highlight .nc {
+    color: #ffa657; /* class-like names */
+    font-weight: normal;
+}
+html[data-theme="dark"] div.highlight .no {
+    color: #79c0ff; /* constants and enum members */
+    font-weight: normal;
+}
+html[data-theme="dark"] div.highlight .nn {
+    color: #7dd3c7; /* import namespaces */
+}
+html[data-theme="dark"] div.highlight .nv {
+    color: #7dd3c7; /* named arguments */
+}
+html[data-theme="dark"] div.highlight .na {
+    color: #a5d6ff; /* member access */
+}
+html[data-theme="dark"] div.highlight .m,
+html[data-theme="dark"] div.highlight .mi,
+html[data-theme="dark"] div.highlight .mf,
+html[data-theme="dark"] div.highlight .mh,
+html[data-theme="dark"] div.highlight .mb,
+html[data-theme="dark"] div.highlight .mo {
+    color: #79c0ff; /* numeric literals */
+}

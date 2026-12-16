@@ -1,90 +1,93 @@
-# tecio-python
+# tecio
 
-A Python interface for reading and writing Tecplot data files.
+```{eval-rst}
+.. container:: tecio-home-intro
 
-This package wraps Tecplot's TecIO C library for reading and writing binary
-SZL (`.szplt`) and PLT (`.plt`, `.bin`) formats as well as providing
-read/write utilities for ASCII DAT (`.dat`, `.tec`) files.
+   .. image:: _static/tecio-mark.svg
+      :alt: tecio logo
+      :class: dark-light tecio-diagram tecio-home-logo
+      :width: 160px
 
-The Tecplot data format is organised around *zones*, a flexible object that
-can represent a structured or unstructured block, subdomain, or boundary
-surface of a CFD solution, a single time step in a transient dataset, or a
-line or scatter point in a plot. Zone data may be *structured* (IJK-ordered
-matrix) or *unstructured* (nodes and cells with an explicit connectivity
-map). A file may contain both grid and solution data, or just one or the other
-via the GRID and SOLUTION file types.
+   .. container:: tecio-home-lead
 
-All zones in a dataset share the same variable list, though individual
-variables may be marked *passive* (no data for that zone) or *shared* from
-another zone to avoid storing redundant data, commonly used to share grid
-coordinates across time steps. Auxiliary data can be attached at the dataset,
-variable, or zone level as free-form key-value strings. Special `Common.*`
-auxiliary data keys are recognised by Tecplot 360 EX on load and can be used
-to automatically configure axis variables, velocity vectors, the default
-contour variable, and more.
+      Scientific data in Tecplot format, accessible from Python.
 
-The SZL (`.szplt`) format additionally uses a proprietary node-map compression
-algorithm that produces significantly smaller files compared to the classic
-PLT format, particularly for large unstructured meshes.
+      Work with structured and unstructured meshes using NumPy arrays,
+      read and write native Tecplot files, and automate CFD post-processing
+      without an active Tecplot license.
+```
 
-> The TecIO C library is proprietary software distributed by Tecplot,
-  Inc. under a permissive license agreement. This package is an independent
-  utility and is not affiliated with or endorsed by Tecplot, Inc. Use of
-  `tecio` requires an existing Tecplot installation to provide the shared
-  library, but does not require an active Tecplot license.
+```{eval-rst}
+.. container:: tecio-home-grid
 
----
+   .. container:: tecio-home-card
 
-## Contents
+      :doc:`Getting started <quickstart>`
 
-1. **[Installation](installation.md)**
-   - {ref}`Software Dependencies <dependencies>`
-   - {ref}`Locating the TecIO Shared Library <locating-tecio>`
-   
-2. **[Quickstart](quickstart.md)**
-   - {ref}`Examples <qs-examples>`
-   - {ref}`Indexing Conventions <qs-index-convention>`
-   - {ref}`Getting Help <qs-getting-help>`
+      Install tecio and create, read, or write your first dataset.
 
-3. **[API Reference](api/index.md)**
-   - [`tecio.open`](api/index.md) — open a file for reading, writing, or appending
-     - [`AppendWrite`](api/append_write.md) — append zones to an existing file
-       (`mode='a'`)
-     - [`AppendReadWrite`](api/append_read_write.md) — append and read in the
-       same session (`mode='a+'`)
-   - **[Readers](api/readers.md)** — the shared reader interface,
-       `ZoneList`/`VariableList`, and each format's reader class
-   - **[Writers](api/writers.md)** — the shared writer interface,
-       order-of-operations, and each format's writer class
-   - **[Constants](api/constants.md)** — `ZoneType`, `DataType`, and the rest
-       of Tecplot's enumerated constants
-   - **[C Function Wrappers](api/libtecio.md)** — low-level TecIO C library bindings
-     - [SZL Read Functions](api/libtecio_szl_read.md)
-     - [SZL Write Functions](api/libtecio_szl_write.md)
-     - [Classic API Functions](api/libtecio_classic.md)
+   .. container:: tecio-home-card
 
-4. **[Console Scripts](api/cli.md)** — command-line tools
+      :doc:`User guide <user-guide/index>`
 
-5. **Third Party Plugins**
-   - [ParaView](plugins/paraview.md) — use `tecio-python` to natively read and
-     write Tecplot files in ParaView.
-   - [MATLAB](plugins/matlab) — complementary functions to manipulate and plot
-     Tecplot data converted to MATLAB with {mod}`~tecio.cli.tec2mat`.
+      Learn the data model and common scientific workflows.
 
-6. **Demos**
-   - [Lorenz Attractor Animation](_demos/lorenz/lorenz.md)
+   .. container:: tecio-home-card
 
----
+      :doc:`API reference <api/index>`
+
+      Find classes, functions, methods, and console scripts.
+```
+
+## Key features
+
+- **Native Tecplot files.** Read and write SZL, PLT, and ASCII DAT files
+  with a common interface.
+- **Mesh-aware data model.** Represent ordered and finite-element zones,
+  surface and volume meshes, and transient or multiblock solutions.
+- **NumPy interoperability.** Access field values as arrays, perform
+  calculations, and write the results back to a Tecplot file.
+- **Post-processing tools.** Convert, inspect, extract, and manipulate
+  files from the command line, or use the ParaView and MATLAB integrations.
+
+## Example
+
+A two-dimensional flow solution with compatible velocity components
+`u` and `v` in each zone
+can be loaded, augmented with a derived quantity, and written to a new file:
+
+```python
+import numpy as np
+import tecio
+
+ds = tecio.Dataset("flow.szplt")
+for zone in ds.zones:
+    u, v = zone["u"], zone["v"]
+    zone["speed"] = np.hypot(u, v)
+
+ds.write("flow_speed.szplt")
+```
+
+The {class}`~tecio.Dataset` interface keeps the mesh topology, fields, and
+metadata together. For direct, file-oriented access, use {func}`tecio.open`.
+Both interfaces are introduced in the {doc}`quickstart`.
 
 ```{toctree}
 :hidden:
 :maxdepth: 2
-:caption: User Guide
+:caption: Getting started
 
 installation
 quickstart
+user-guide/index
+```
+
+```{toctree}
+:hidden:
+:maxdepth: 2
+:caption: Reference
+
 api/index
-api/cli
 changelog
 genindex
 ```
@@ -92,7 +95,15 @@ genindex
 ```{toctree}
 :hidden:
 :maxdepth: 2
-:caption: Plugins
+:caption: Console scripts
+
+Command reference <api/cli>
+```
+
+```{toctree}
+:hidden:
+:maxdepth: 2
+:caption: Integrations
 
 plugins/paraview
 plugins/matlab
@@ -100,8 +111,9 @@ plugins/matlab
 
 ```{toctree}
 :hidden:
-:maxdepth: 1
-:caption: Demos
+:maxdepth: 2
+:caption: Examples
 
+examples/index
 _demos/lorenz/lorenz
 ```

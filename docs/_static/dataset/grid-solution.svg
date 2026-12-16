@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="335" viewBox="0 0 940 335" role="img">
+<title>Separate grid and solution files</title><desc>A dataset containing a mesh and a pressure field is split into a GRID file and SOLUTION file.</desc>
+<style>
+    /* Textbook-style notation and linework in the documentation theme font. */
+    text { font-family: system-ui, sans-serif; font-size: 17px; fill: #172637; }
+    .head, .heading { font-size: 23px; font-weight: 700; }
+    .sub, .note { font-size: 17px; fill: #465b70; }
+    .mono { font-size: 19px; }
+    .variable { font-size: 19px; font-style: italic; }
+    .math { font-style: italic; }
+    .label { font-size: 18px; font-weight: 600; }
+    .small { font-size: 16px; }
+    .frame { fill: #fbfcfd; stroke: #9aaebe; stroke-width: 1.2; }
+    .active { fill: #e9f2fa; stroke: #a1bad4; stroke-width: 1; }
+    .passive { fill: #f2f4f6; stroke: #9aa8b5; stroke-width: 1; stroke-dasharray: 5 3; }
+    .field { fill: #fbf2e2; stroke: #d6b27b; stroke-width: 1; }
+    .edge { stroke: #77899b; stroke-width: 1.4; fill: none; }
+    .node { fill: #2364a7; stroke: #fbfcfd; stroke-width: 1.2; }
+    .cell { fill: #b46c13; stroke: #fbfcfd; stroke-width: 1; }
+    .arrow-head { fill: #60778d; }
+    .shared-arrow-head { fill: #35679d; }
+    .line { stroke: #60778d; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+    .shared-line { stroke: #35679d; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+
+    /* An embedded SVG inherits the embedding element's color-scheme.
+       The diagram canvas itself remains transparent in either theme. */
+    @media (prefers-color-scheme: dark) {
+      text { fill: #e8eef5; }
+      .sub, .note { fill: #b6c5d5; }
+      .frame { fill: #202a35; stroke: #63768a; }
+      .active { fill: #253d55; stroke: #6086ac; }
+      .passive { fill: #303842; stroke: #7e90a3; }
+      .field { fill: #473b28; stroke: #a5834e; }
+      .edge { stroke: #849aaf; }
+      .node { fill: #9bcbfa; stroke: #202a35; }
+      .cell { fill: #f3bd69; stroke: #202a35; }
+      .arrow-head { fill: #a0b3c7; }
+      .shared-arrow-head { fill: #9ac5ee; }
+      .line { stroke: #a0b3c7; }
+      .shared-line { stroke: #9ac5ee; }
+    }
+  </style>
+<defs><marker id="arrow" markerWidth="7" markerHeight="6" refX="6" refY="3" orient="auto"><path d="M0 0L7 3L0 6Z" class="arrow-head"/></marker></defs>
+<rect x="15" y="35" width="292" height="235" rx="3" class="frame"/><text x="161" y="68" class="heading" text-anchor="middle">FULL</text><text x="161" y="96" class="note" text-anchor="middle">Geometry and solution</text><path d="M63 130V226" class="edge"/><path d="M129 130V226" class="edge"/><path d="M195 130V226" class="edge"/><path d="M261 130V226" class="edge"/><path d="M63 130H261" class="edge"/><path d="M63 178H261" class="edge"/><path d="M63 226H261" class="edge"/><circle cx="63" cy="130" r="5" class="node"/><circle cx="63" cy="178" r="5" class="node"/><circle cx="63" cy="226" r="5" class="node"/><circle cx="129" cy="130" r="5" class="node"/><circle cx="129" cy="178" r="5" class="node"/><circle cx="129" cy="226" r="5" class="node"/><circle cx="195" cy="130" r="5" class="node"/><circle cx="195" cy="178" r="5" class="node"/><circle cx="195" cy="226" r="5" class="node"/><circle cx="261" cy="130" r="5" class="node"/><circle cx="261" cy="178" r="5" class="node"/><circle cx="261" cy="226" r="5" class="node"/><rect x="91" y="149" width="10" height="10" rx="1" class="cell"/><rect x="91" y="197" width="10" height="10" rx="1" class="cell"/><rect x="157" y="149" width="10" height="10" rx="1" class="cell"/><rect x="157" y="197" width="10" height="10" rx="1" class="cell"/><rect x="223" y="149" width="10" height="10" rx="1" class="cell"/><rect x="223" y="197" width="10" height="10" rx="1" class="cell"/><text x="161" y="251" class="label" text-anchor="middle">x, y, p</text><rect x="430" y="16" width="495" height="125" rx="3" class="frame"/><rect x="430" y="159" width="495" height="125" rx="3" class="frame"/><text x="452" y="50" class="heading" text-anchor="start">GRID</text><text x="452" y="80" class="note" text-anchor="start">Coordinates and topology</text><text x="452" y="111" class="label" text-anchor="start">x, y</text><text x="452" y="193" class="heading" text-anchor="start">SOLUTION</text><text x="452" y="223" class="note" text-anchor="start">Field values</text><text x="452" y="253" class="label" text-anchor="start">p</text><path d="M750 40V110" class="edge"/><path d="M792 40V110" class="edge"/><path d="M834 40V110" class="edge"/><path d="M876 40V110" class="edge"/><path d="M750 40H876" class="edge"/><path d="M750 75H876" class="edge"/><path d="M750 110H876" class="edge"/><circle cx="750" cy="40" r="5" class="node"/><circle cx="750" cy="75" r="5" class="node"/><circle cx="750" cy="110" r="5" class="node"/><circle cx="792" cy="40" r="5" class="node"/><circle cx="792" cy="75" r="5" class="node"/><circle cx="792" cy="110" r="5" class="node"/><circle cx="834" cy="40" r="5" class="node"/><circle cx="834" cy="75" r="5" class="node"/><circle cx="834" cy="110" r="5" class="node"/><circle cx="876" cy="40" r="5" class="node"/><circle cx="876" cy="75" r="5" class="node"/><circle cx="876" cy="110" r="5" class="node"/><rect x="766" y="193" width="10" height="10" rx="1" class="cell"/><rect x="766" y="233" width="10" height="10" rx="1" class="cell"/><rect x="808" y="193" width="10" height="10" rx="1" class="cell"/><rect x="808" y="233" width="10" height="10" rx="1" class="cell"/><rect x="850" y="193" width="10" height="10" rx="1" class="cell"/><rect x="850" y="233" width="10" height="10" rx="1" class="cell"/><path d="M307 153H366V79H424" class="line"/><path d="M366 153V222H424" class="line"/><text x="470" y="314" class="note" text-anchor="middle">Corresponding zones are combined when the two files are loaded.</text>
+</svg>

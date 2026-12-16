@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="240" viewBox="0 0 940 240" role="img">
+<title>Zone initialization and validation</title><desc>A zone may be uninitialized, initialized, and validated for a specific output.</desc>
+<style>
+    /* Textbook-style notation and linework in the documentation theme font. */
+    text { font-family: system-ui, sans-serif; font-size: 17px; fill: #172637; }
+    .head, .heading { font-size: 23px; font-weight: 700; }
+    .sub, .note { font-size: 17px; fill: #465b70; }
+    .mono { font-size: 19px; }
+    .variable { font-size: 19px; font-style: italic; }
+    .math { font-style: italic; }
+    .label { font-size: 18px; font-weight: 600; }
+    .small { font-size: 16px; }
+    .frame { fill: #fbfcfd; stroke: #9aaebe; stroke-width: 1.2; }
+    .active { fill: #e9f2fa; stroke: #a1bad4; stroke-width: 1; }
+    .passive { fill: #f2f4f6; stroke: #9aa8b5; stroke-width: 1; stroke-dasharray: 5 3; }
+    .field { fill: #fbf2e2; stroke: #d6b27b; stroke-width: 1; }
+    .edge { stroke: #77899b; stroke-width: 1.4; fill: none; }
+    .node { fill: #2364a7; stroke: #fbfcfd; stroke-width: 1.2; }
+    .cell { fill: #b46c13; stroke: #fbfcfd; stroke-width: 1; }
+    .arrow-head { fill: #60778d; }
+    .shared-arrow-head { fill: #35679d; }
+    .line { stroke: #60778d; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+    .shared-line { stroke: #35679d; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+
+    /* An embedded SVG inherits the embedding element's color-scheme.
+       The diagram canvas itself remains transparent in either theme. */
+    @media (prefers-color-scheme: dark) {
+      text { fill: #e8eef5; }
+      .sub, .note { fill: #b6c5d5; }
+      .frame { fill: #202a35; stroke: #63768a; }
+      .active { fill: #253d55; stroke: #6086ac; }
+      .passive { fill: #303842; stroke: #7e90a3; }
+      .field { fill: #473b28; stroke: #a5834e; }
+      .edge { stroke: #849aaf; }
+      .node { fill: #9bcbfa; stroke: #202a35; }
+      .cell { fill: #f3bd69; stroke: #202a35; }
+      .arrow-head { fill: #a0b3c7; }
+      .shared-arrow-head { fill: #9ac5ee; }
+      .line { stroke: #a0b3c7; }
+      .shared-line { stroke: #9ac5ee; }
+    }
+  </style>
+<defs><marker id="arrow" markerWidth="7" markerHeight="6" refX="6" refY="3" orient="auto"><path d="M0 0L7 3L0 6Z" class="arrow-head"/></marker></defs>
+<rect x="15" y="52" width="274" height="131" rx="3" class="frame"/><text x="152" y="85" class="heading" text-anchor="middle">Uninitialized</text><text x="152" y="122" class="note" text-anchor="middle">Nodal dimensions unknown</text><text x="152" y="148" class="note" text-anchor="middle">Arrays not yet accessible</text><rect x="333" y="52" width="274" height="131" rx="3" class="frame"/><text x="470" y="85" class="heading" text-anchor="middle">Initialized</text><text x="470" y="122" class="note" text-anchor="middle">Dimensions or counts known</text><text x="470" y="148" class="note" text-anchor="middle">Array shapes enforced</text><rect x="651" y="52" width="274" height="131" rx="3" class="frame"/><text x="788" y="85" class="heading" text-anchor="middle">Writable</text><text x="788" y="122" class="note" text-anchor="middle">Format-specific checks pass</text><text x="788" y="148" class="note" text-anchor="middle">Required grid / connectivity</text><path d="M289 117H327" class="line"/><path d="M607 117H645" class="line"/><text x="308" y="33" class="label" text-anchor="middle">Initialize</text><text x="626" y="33" class="label" text-anchor="middle">Validate</text><text x="470" y="220" class="note" text-anchor="middle">Writability depends on the selection and output format; edits can change it.</text>
+</svg>

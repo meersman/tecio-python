@@ -113,76 +113,91 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ---
 
 ```{include} changelog/v0.4.3.md
+:heading-offset: 1
 ```
 
 ---
 
 ```{include} changelog/v0.4.2.md
+:heading-offset: 1
 ```
 
 ---
 
 ```{include} changelog/v0.4.1.md
+:heading-offset: 1
 ```
 
 ---
 
 ```{include} changelog/v0.4.0.md
+:heading-offset: 1
 ```
 
 ---
 
 ```{include} changelog/v0.3.3.md
+:heading-offset: 1
 ```
 
 ---
 
 ```{include} changelog/v0.3.2.md
+:heading-offset: 1
 ```
 
 ---
 
 ```{include} changelog/v0.3.1.md
+:heading-offset: 1
 ```
 
 ---
 
 ```{include} changelog/v0.3.0.md
+:heading-offset: 1
 ```
 
 ---
 
 ```{include} changelog/v0.2.4.md
+:heading-offset: 1
 ```
 
 ---
 
 ```{include} changelog/v0.2.3.md
+:heading-offset: 1
 ```
 
 ---
 
 ```{include} changelog/v0.2.2.md
+:heading-offset: 1
 ```
 
 ---
 
 ```{include} changelog/v0.2.1.md
+:heading-offset: 1
 ```
 
 ---
 
 ```{include} changelog/v0.2.0.md
+:heading-offset: 1
 ```
 
 ---
 
 ```{include} changelog/v0.1.1.md
+:heading-offset: 1
 ```
 
 ---
 
 ```{include} changelog/v0.1.0.md
+:heading-offset: 1
 ```
 
 ---
