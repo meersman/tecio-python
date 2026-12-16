@@ -298,7 +298,7 @@ def _build_info_dict(reader: TecplotReader) -> dict[str, Any]:
         "num_vars": int(reader.num_vars),
         # An object array of strings becomes a MATLAB cell array, preserving
         # names that are not valid MATLAB identifiers.
-        "var_names": np.array(reader.variables, dtype=object),
+        "var_names": np.array(reader.variable_names, dtype=object),
     }
 
 
@@ -522,7 +522,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             num_vars: int = reader.num_vars
 
             print(f"  Title     : {reader.title}")
-            print(f"  Variables : {num_vars} {reader.variables}")
+            print(f"  Variables : {num_vars} {reader.variable_names}")
             print(f"  Zones     : {reader.num_zones}")
 
             mdict: dict[str, Any] = {"info": _build_info_dict(reader)}

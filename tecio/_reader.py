@@ -1428,7 +1428,7 @@ class TecplotReader(ABC):
 
     @property
     @abstractmethod
-    def variables(self) -> list[str]:
+    def variable_names(self) -> list[str]:
         """Ordered list of variable name strings."""
 
     @property
@@ -1467,7 +1467,7 @@ class TecplotReader(ABC):
     @property
     def num_vars(self) -> int:
         """Number of variables in the dataset."""
-        return len(self.variables)
+        return len(self.variable_names)
 
     @property
     def num_zones(self) -> int:

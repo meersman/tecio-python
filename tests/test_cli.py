@@ -230,7 +230,7 @@ def meta() -> dict:
         return {
             "num_zones": r.num_zones,
             "num_vars": r.num_vars,
-            "variables": r.variables,
+            "variables": r.variable_names,
         }
 
 
@@ -570,7 +570,7 @@ class TestTecextract:
         assert ret == 0
         with tecio.open(str(dst), "r") as r:
             assert r.num_vars == 1
-            assert r.variables == ["x"]
+            assert r.variable_names == ["x"]
 
     def test_extract_variable_0_szplt_requires_xyz(self, tmp_path: Path) -> None:
         """Extracting a single variable to SZL fails — the format requires
@@ -593,7 +593,7 @@ class TestTecextract:
         assert ret == 0
         with tecio.open(str(dst), "r") as r:
             assert r.num_vars == 3
-            assert r.variables == ["x", "y", "z"]
+            assert r.variable_names == ["x", "y", "z"]
 
     def test_extract_zone_and_variable(self, tmp_path: Path) -> None:
         """Combined zone + variable filter applies both restrictions."""
@@ -611,7 +611,7 @@ class TestTecextract:
         with tecio.open(str(dst), "r") as r:
             assert r.num_zones == 1
             assert r.num_vars == 1
-            assert r.variables == ["Pressure"]
+            assert r.variable_names == ["Pressure"]
 
     def test_output_format_controlled_by_extension(self, tmp_path: Path) -> None:
         """Writing to .dat produces a readable ASCII output."""
@@ -979,7 +979,7 @@ class TestTecmerge:
                             [zone.node_map], [src_zone.node_map], node_order
                         )
                         assert cell_order is not None
-                        for name in src.variables:  # all nodal
+                        for name in src.variable_names:  # all nodal
                             np.testing.assert_allclose(
                                 src_zone.get_array(name)[node_order],
                                 zone.get_array(name),
@@ -1001,7 +1001,7 @@ class TestTecmerge:
         original = _ONERA["plt"]
         scrambled = tmp_path / "scrambled.plt"
         with tecio.open(str(original), "r") as r:
-            names = list(r.variables)
+            names = list(r.variable_names)
             with tecio.open(str(scrambled), "w", variables=names) as w:
                 for k, zone in enumerate(r.zones):
                     data = [zone.get_array(name) for name in names]
@@ -1833,7 +1833,7 @@ def _read_ordered_zones(path: Path) -> tuple[list[str], list[dict[str, Any]]]:
         of each variable as a 1-D array.
     """
     with tecio.open(str(path), "r") as reader:
-        names = list(reader.variables)
+        names = list(reader.variable_names)
         zones = [
             {
                 "title": zone.title,
@@ -2233,7 +2233,7 @@ class TestTectable:
                          str(src), "-o", str(dst)]) == 0  # fmt: skip
 
         with tecio.open(str(dst), "r") as reader:
-            assert list(reader.variables) == ["Alpha", "Beta", "CX", "CY"]
+            assert list(reader.variable_names) == ["Alpha", "Beta", "CX", "CY"]
             assert reader.num_zones == 4
             zone = reader.zones[3]
             assert dict(zone.auxdata.items()) == {
@@ -2402,7 +2402,9 @@ class TestTectable:
 
         def dtypes(path: Path) -> dict[str, np.dtype]:
             with tecio.open(str(path), "r") as reader:
-                return {n: reader.zones[0].get_array(n).dtype for n in reader.variables}
+                return {
+                    n: reader.zones[0].get_array(n).dtype for n in reader.variable_names
+                }
 
         def convert(table: Path, suffix: str, *options: str) -> Path:
             dst = tmp_path / f"out{suffix}"
@@ -2449,7 +2451,8 @@ class TestTectable:
         def dtypes(path: Path) -> list[str]:
             with tecio.open(str(path), "r") as reader:
                 return [
-                    reader.zones[0].get_array(n).dtype.str for n in reader.variables
+                    reader.zones[0].get_array(n).dtype.str
+                    for n in reader.variable_names
                 ]
 
         def convert(table: Path, suffix: str, *options: str) -> Path:
@@ -2504,7 +2507,9 @@ class TestTectable:
         def dtypes(path: Path) -> list[np.dtype]:
             assert tectable([str(path), "-o", str(dst), "-f"]) == 0
             with tecio.open(str(dst), "r") as reader:
-                return [reader.zones[0].get_array(n).dtype for n in reader.variables]
+                return [
+                    reader.zones[0].get_array(n).dtype for n in reader.variable_names
+                ]
 
         assert dtypes(src) == [np.float32, np.float32]
         assert dtypes(late) == [np.float32, np.float64]
@@ -2821,7 +2826,7 @@ class TestTec2mat:
         with tecio.open(str(onera_path), "r") as r:
             assert str(info.title) == r.title
             assert str(info.file_type) == r.file_type.name
-            assert names == r.variables
+            assert names == r.variable_names
 
     # -- Zone structs ------------------------------------------------------------------
 

@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="420" viewBox="0 0 940 420" role="img">
+<title>Transient multiblock dataset</title><desc>Two strands and three times, with each block's same mesh shared across time and an independent pressure field in each zone.</desc>
+<style>
+    /* Textbook-style notation and linework in the documentation theme font. */
+    text { font-family: system-ui, sans-serif; font-size: 17px; fill: #172637; }
+    .head, .heading { font-size: 23px; font-weight: 700; }
+    .sub, .note { font-size: 17px; fill: #465b70; }
+    .mono { font-size: 19px; }
+    .variable { font-size: 19px; font-style: italic; }
+    .math { font-style: italic; }
+    .label { font-size: 18px; font-weight: 600; }
+    .small { font-size: 16px; }
+    .frame { fill: #fbfcfd; stroke: #9aaebe; stroke-width: 1.2; }
+    .active { fill: #e9f2fa; stroke: #a1bad4; stroke-width: 1; }
+    .passive { fill: #f2f4f6; stroke: #9aa8b5; stroke-width: 1; stroke-dasharray: 5 3; }
+    .field { fill: #fbf2e2; stroke: #d6b27b; stroke-width: 1; }
+    .edge { stroke: #77899b; stroke-width: 1.4; fill: none; }
+    .node { fill: #2364a7; stroke: #fbfcfd; stroke-width: 1.2; }
+    .cell { fill: #b46c13; stroke: #fbfcfd; stroke-width: 1; }
+    .arrow-head { fill: #60778d; }
+    .shared-arrow-head { fill: #35679d; }
+    .line { stroke: #60778d; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+    .shared-line { stroke: #35679d; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+
+    /* An embedded SVG inherits the embedding element's color-scheme.
+       The diagram canvas itself remains transparent in either theme. */
+    @media (prefers-color-scheme: dark) {
+      text { fill: #e8eef5; }
+      .sub, .note { fill: #b6c5d5; }
+      .frame { fill: #202a35; stroke: #63768a; }
+      .active { fill: #253d55; stroke: #6086ac; }
+      .passive { fill: #303842; stroke: #7e90a3; }
+      .field { fill: #473b28; stroke: #a5834e; }
+      .edge { stroke: #849aaf; }
+      .node { fill: #9bcbfa; stroke: #202a35; }
+      .cell { fill: #f3bd69; stroke: #202a35; }
+      .arrow-head { fill: #a0b3c7; }
+      .shared-arrow-head { fill: #9ac5ee; }
+      .line { stroke: #a0b3c7; }
+      .shared-line { stroke: #9ac5ee; }
+    }
+  </style>
+<defs><marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 L7 3.5 L0 7Z" class="shared-arrow-head"/></marker></defs>
+
+<text x="307" y="42" class="mono" text-anchor="middle"><tspan class="math">t</tspan> = 0.0</text>
+<text x="530" y="42" class="mono" text-anchor="middle"><tspan class="math">t</tspan> = 0.1</text>
+<text x="753" y="42" class="mono" text-anchor="middle"><tspan class="math">t</tspan> = 0.2</text>
+<text x="19" y="110" class="head" text-anchor="start">Block 1</text>
+<text x="19" y="135" class="note" text-anchor="start">Strand 1</text>
+<rect x="204" y="73" width="205" height="134" rx="3" class="frame"/>
+<text x="217" y="100" class="label" text-anchor="start">Zone 1</text>
+<rect x="217" y="112" width="179" height="32" rx="2" class="active"/><rect x="217" y="154" width="179" height="35" rx="2" class="field"/>
+<text x="306" y="133" class="mono" text-anchor="middle"><tspan class="math">x, y</tspan> (stored)</text>
+<text x="306" y="177" class="mono" text-anchor="middle"><tspan class="math">p</tspan> (own values)</text>
+<rect x="427" y="73" width="205" height="134" rx="3" class="frame"/>
+<text x="440" y="100" class="label" text-anchor="start">Zone 2</text>
+<rect x="440" y="112" width="179" height="32" rx="2" class="active"/><rect x="440" y="154" width="179" height="35" rx="2" class="field"/>
+<text x="529" y="133" class="mono" text-anchor="middle"><tspan class="math">x, y</tspan> (shared)</text>
+<text x="529" y="177" class="mono" text-anchor="middle"><tspan class="math">p</tspan> (own values)</text>
+<rect x="650" y="73" width="205" height="134" rx="3" class="frame"/>
+<text x="663" y="100" class="label" text-anchor="start">Zone 3</text>
+<rect x="663" y="112" width="179" height="32" rx="2" class="active"/><rect x="663" y="154" width="179" height="35" rx="2" class="field"/>
+<text x="752" y="133" class="mono" text-anchor="middle"><tspan class="math">x, y</tspan> (shared)</text>
+<text x="752" y="177" class="mono" text-anchor="middle"><tspan class="math">p</tspan> (own values)</text>
+<path d="M409 128 H426" class="shared-line"/>
+<path d="M632 128 H649" class="shared-line"/>
+<text x="19" y="271" class="head" text-anchor="start">Block 2</text>
+<text x="19" y="296" class="note" text-anchor="start">Strand 2</text>
+<rect x="204" y="234" width="205" height="134" rx="3" class="frame"/>
+<text x="217" y="261" class="label" text-anchor="start">Zone 4</text>
+<rect x="217" y="273" width="179" height="32" rx="2" class="active"/><rect x="217" y="315" width="179" height="35" rx="2" class="field"/>
+<text x="306" y="294" class="mono" text-anchor="middle"><tspan class="math">x, y</tspan> (stored)</text>
+<text x="306" y="338" class="mono" text-anchor="middle"><tspan class="math">p</tspan> (own values)</text>
+<rect x="427" y="234" width="205" height="134" rx="3" class="frame"/>
+<text x="440" y="261" class="label" text-anchor="start">Zone 5</text>
+<rect x="440" y="273" width="179" height="32" rx="2" class="active"/><rect x="440" y="315" width="179" height="35" rx="2" class="field"/>
+<text x="529" y="294" class="mono" text-anchor="middle"><tspan class="math">x, y</tspan> (shared)</text>
+<text x="529" y="338" class="mono" text-anchor="middle"><tspan class="math">p</tspan> (own values)</text>
+<rect x="650" y="234" width="205" height="134" rx="3" class="frame"/>
+<text x="663" y="261" class="label" text-anchor="start">Zone 6</text>
+<rect x="663" y="273" width="179" height="32" rx="2" class="active"/><rect x="663" y="315" width="179" height="35" rx="2" class="field"/>
+<text x="752" y="294" class="mono" text-anchor="middle"><tspan class="math">x, y</tspan> (shared)</text>
+<text x="752" y="338" class="mono" text-anchor="middle"><tspan class="math">p</tspan> (own values)</text>
+<path d="M409 289 H426" class="shared-line"/>
+<path d="M632 289 H649" class="shared-line"/>
+<text x="470" y="400" class="note" text-anchor="middle">Grid coordinates are shared within each stationary block; field arrays vary with time.</text>
+</svg>

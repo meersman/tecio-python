@@ -1,4 +1,4 @@
-# MATLAB Plugins
+# MATLAB
 
 The MATLAB helpers read Tecplot data written by {mod}`~tecio.cli.tec2mat` and
 plot unstructured surface zones. Add the `plugins/matlab` folder to your

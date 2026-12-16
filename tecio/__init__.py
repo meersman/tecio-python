@@ -11,9 +11,11 @@ from importlib import metadata
 try:
     __version__ = metadata.version("tecio")
 except metadata.PackageNotFoundError:
-    __version__ = "0.4.3"
+    __version__ = "0.5.0"
 
 from . import cli, libtecio
+from ._aliases import ALIAS_FILE_NAME, find_alias_file, read_alias_file
+from ._auxdata import AuxData
 from ._constants import (
     Boolean,
     DataPacking,
@@ -30,6 +32,7 @@ from ._constants import (
 from ._containers import VariableList, ZoneList
 from ._dat_read import TecplotDatReader
 from ._dat_write import TecplotDatWriter
+from ._dataset import Dataset
 from ._elements import (
     UNKNOWN_SHAPE,
     cell_face_neighbors,
@@ -57,6 +60,13 @@ from ._io import (
     open,
     peek,
 )
+from ._load import load_tecplot
+from ._located import (
+    Located,
+    PassiveVariable,
+    SharingWarning,
+    ignore_divide_by_zero,
+)
 from ._plt_read import TecplotPltReader
 from ._plt_write import TecplotPltWriter
 from ._reader import (
@@ -69,9 +79,12 @@ from ._reader import (
     TecplotVariableReader,
     TecplotZoneReader,
 )
+from ._reference import ReferenceWarning
 from ._szl_read import TecplotSzlReader
 from ._szl_write import TecplotSzlWriter
+from ._variable import Sharing, Variable
 from ._writer import EmptyZoneWarning, TecplotWriter
+from ._zone import Zone
 
 # Ensure these display as their canonical public name in docs and help(),
 # rather than the private module they're actually defined in.
@@ -83,14 +96,22 @@ for _func in (
     collapsed_zone_type,
     degenerate_edges,
     expand_cells,
+    find_alias_file,
+    ignore_divide_by_zero,
+    load_tecplot,
     match_cells,
     match_nodes,
+    read_alias_file,
     shape_counts,
     split_cells_by_shape,
 ):
     _func.__module__ = "tecio"
 del _func
 for _cls in (
+    Dataset,
+    Zone,
+    Variable,
+    AuxData,
     AppendWrite,
     AppendReadWrite,
     ZoneList,
@@ -111,6 +132,11 @@ for _cls in (
     TecplotPltWriter,
     TecplotDatWriter,
     EmptyZoneWarning,
+    SharingWarning,
+    ReferenceWarning,
+    Located,
+    PassiveVariable,
+    Sharing,
     Boolean,
     DataPacking,
     DataType,
@@ -139,6 +165,10 @@ __all__ = [
     "FileSummary",
     "ZoneSummary",
     "cli",
+    "Dataset",
+    "Zone",
+    "Variable",
+    "AuxData",
     "AppendWrite",
     "AppendReadWrite",
     "ZoneList",
@@ -159,6 +189,16 @@ __all__ = [
     "TecplotPltWriter",
     "TecplotDatWriter",
     "EmptyZoneWarning",
+    "SharingWarning",
+    "ReferenceWarning",
+    "Located",
+    "PassiveVariable",
+    "Sharing",
+    "ignore_divide_by_zero",
+    "load_tecplot",
+    "ALIAS_FILE_NAME",
+    "find_alias_file",
+    "read_alias_file",
     "UNKNOWN_SHAPE",
     "cell_face_neighbors",
     "classify_cells",

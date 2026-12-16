@@ -412,7 +412,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         with tecio_open(args.filename, "r") as tec:
             # Resolve and validate the CSV output path before doing any work so that a
             # naming conflict fails fast rather than after a potentially long read.
-            resolved_var = _resolve_variable(args.variable, tec.num_vars, tec.variables)
+            resolved_var = _resolve_variable(
+                args.variable, tec.num_vars, tec.variable_names
+            )
 
             if args.write_csv:
                 csv_path = _build_csv_path(args.filename, args.zone, resolved_var)

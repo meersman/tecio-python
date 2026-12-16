@@ -1,3 +1,7 @@
+---
+orphan: true
+---
+
 # Gravity wave animation around binary black holes
 
 This demo simulates a scalar wave field on a 2D grid driven by a pair of

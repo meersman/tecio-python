@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="305" viewBox="0 0 940 305" role="img">
+<title>Ordered and finite-element topology</title><desc>A rectangular node grid contrasted with triangular cells defined by node indices.</desc>
+<style>
+    /* Textbook-style notation and linework in the documentation theme font. */
+    text { font-family: system-ui, sans-serif; font-size: 17px; fill: #172637; }
+    .head, .heading { font-size: 23px; font-weight: 700; }
+    .sub, .note { font-size: 17px; fill: #465b70; }
+    .mono { font-size: 19px; }
+    .variable { font-size: 19px; font-style: italic; }
+    .math { font-style: italic; }
+    .label { font-size: 18px; font-weight: 600; }
+    .small { font-size: 16px; }
+    .frame { fill: #fbfcfd; stroke: #9aaebe; stroke-width: 1.2; }
+    .active { fill: #e9f2fa; stroke: #a1bad4; stroke-width: 1; }
+    .passive { fill: #f2f4f6; stroke: #9aa8b5; stroke-width: 1; stroke-dasharray: 5 3; }
+    .field { fill: #fbf2e2; stroke: #d6b27b; stroke-width: 1; }
+    .edge { stroke: #77899b; stroke-width: 1.4; fill: none; }
+    .node { fill: #2364a7; stroke: #fbfcfd; stroke-width: 1.2; }
+    .cell { fill: #b46c13; stroke: #fbfcfd; stroke-width: 1; }
+    .arrow-head { fill: #60778d; }
+    .shared-arrow-head { fill: #35679d; }
+    .line { stroke: #60778d; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+    .shared-line { stroke: #35679d; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+
+    /* An embedded SVG inherits the embedding element's color-scheme.
+       The diagram canvas itself remains transparent in either theme. */
+    @media (prefers-color-scheme: dark) {
+      text { fill: #e8eef5; }
+      .sub, .note { fill: #b6c5d5; }
+      .frame { fill: #202a35; stroke: #63768a; }
+      .active { fill: #253d55; stroke: #6086ac; }
+      .passive { fill: #303842; stroke: #7e90a3; }
+      .field { fill: #473b28; stroke: #a5834e; }
+      .edge { stroke: #849aaf; }
+      .node { fill: #9bcbfa; stroke: #202a35; }
+      .cell { fill: #f3bd69; stroke: #202a35; }
+      .arrow-head { fill: #a0b3c7; }
+      .shared-arrow-head { fill: #9ac5ee; }
+      .line { stroke: #a0b3c7; }
+      .shared-line { stroke: #9ac5ee; }
+    }
+  </style>
+<defs><marker id="arrow" markerWidth="7" markerHeight="6" refX="6" refY="3" orient="auto"><path d="M0 0L7 3L0 6Z" class="arrow-head"/></marker></defs>
+<rect x="20" y="20" width="435" height="265" rx="3" class="frame"/><rect x="485" y="20" width="435" height="265" rx="3" class="frame"/><text x="237" y="51" class="heading" text-anchor="middle">Ordered zone</text><text x="702" y="51" class="heading" text-anchor="middle">Finite-element zone</text><path d="M103 91V199" class="edge"/><path d="M181 91V199" class="edge"/><path d="M259 91V199" class="edge"/><path d="M337 91V199" class="edge"/><path d="M103 91H337" class="edge"/><path d="M103 145H337" class="edge"/><path d="M103 199H337" class="edge"/><circle cx="103" cy="91" r="5" class="node"/><circle cx="103" cy="145" r="5" class="node"/><circle cx="103" cy="199" r="5" class="node"/><circle cx="181" cy="91" r="5" class="node"/><circle cx="181" cy="145" r="5" class="node"/><circle cx="181" cy="199" r="5" class="node"/><circle cx="259" cy="91" r="5" class="node"/><circle cx="259" cy="145" r="5" class="node"/><circle cx="259" cy="199" r="5" class="node"/><circle cx="337" cy="91" r="5" class="node"/><circle cx="337" cy="145" r="5" class="node"/><circle cx="337" cy="199" r="5" class="node"/><text x="357" y="222" class="variable" text-anchor="middle">I</text><text x="83" y="82" class="variable" text-anchor="middle">J</text><text x="237" y="249" class="label" text-anchor="middle">Implicit connectivity</text><text x="237" y="273" class="note" text-anchor="middle">(I, J) = (4, 3)</text><path d="M590 95L737 80L847 112L754 210L608 202Z M737 80L608 202L754 210L737 80 M847 112L754 210" class="edge"/><circle cx="590" cy="95" r="5" class="node"/><text x="577" y="85" class="label" text-anchor="middle">0</text><circle cx="737" cy="80" r="5" class="node"/><text x="750" y="70" class="label" text-anchor="middle">1</text><circle cx="847" cy="112" r="5" class="node"/><text x="860" y="102" class="label" text-anchor="middle">2</text><circle cx="608" cy="202" r="5" class="node"/><text x="595" y="220" class="label" text-anchor="middle">3</text><circle cx="754" cy="210" r="5" class="node"/><text x="767" y="228" class="label" text-anchor="middle">4</text><text x="702" y="249" class="label" text-anchor="middle">Explicit node map</text><text x="702" y="273" class="note" text-anchor="middle">e.g. cell = [0, 1, 3]</text>
+</svg>

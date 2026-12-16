@@ -1,0 +1,4322 @@
+"""In-memory Tecplot dataset.
+
+A :class:`Dataset` holds a complete dataset in memory: title, variables, zones, and
+auxiliary data. It can start empty and be filled, be read from one or more files of
+any supported format, or be combined from other datasets and zones, and it can be
+written to a file at any point. It is the mutable counterpart of
+:class:`~tecio.TecplotReader` and exposes the same interface (``title``,
+``variables``, ``zones``, ``auxdata``, ...), so code written against a reader also
+works on a dataset.
+
+Access model::
+
+    ds = tecio.Dataset("flow.szplt")
+    ds.variable_names  # variable names, in order
+    ds.zones[0]  # Zone, by 0-based index or title
+    ds.zones[0].variables["p"]  # Variable (.values, .value_location, .auxdata)
+    ds.zones[0]["p"]  # ndarray | None
+
+Rules a dataset maintains:
+
+    * Every zone holds every variable of the dataset. A variable created in one zone
+      is created passive in all other zones, and a zone that is added brings its
+      variables along, passive in the zones already there.
+    * Zones share variable data and connectivity by holding the same array objects.
+      Which zone writes an array and which zones share it is worked out when the
+      dataset is written, from the zones and variables being written. Removing a
+      zone, reordering zones, combining datasets, or writing a subset therefore
+      branches or keeps sharing automatically.
+    * The grid and the reference state that Tecplot 360 looks for are kept apart from
+      the auxiliary data, as variable names and typed values, see :attr:`reference`.
+      They are read from and written to the ``Common.*`` dataset auxiliary data,
+      where a file numbers its variables from 1.
+
+Example:
+    Combine two files, share the grid of matching zones, and write a subset::
+
+        ds = tecio.Dataset("step_1.plt", grid=["X", "Y", "Z"])
+        ds.merge("step_2.plt", merge_grids=True)
+        ds.zones[0]["Q"] = q  # passive in every other zone
+        ds.write("out.szplt", variables=["X", "Y", "Z", "Q"])
+"""
+
+from __future__ import annotations
+
+import os
+import uuid
+import warnings
+import weakref
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, nullcontext
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast, overload
+
+import numpy as np
+import numpy.typing as npt
+
+from ._aliases import Aliases, alias_groups
+from ._auxdata import AuxData
+from ._constants import (
+    DataType,
+    FaceNeighborMode,
+    FeCellShape,
+    FileType,
+    ValueLocation,
+    ZoneType,
+)
+from ._containers import ZoneList
+from ._elements import match_cells, match_nodes
+from ._io import _validated_ext
+from ._io import open as tecio_open
+from ._located import PassiveVariable, SharingWarning, ZoneView, clamp_division
+from ._nondim import (
+    METHODS,
+    PAIRS,
+    NondimState,
+    carry_state,
+    check_scale,
+    get_state,
+    set_state,
+    statistic,
+    velocity_scale,
+)
+from ._reader import (
+    TecplotFEMixedZoneReader,
+    TecplotFEZoneReader,
+    TecplotOrderedZoneReader,
+    TecplotPolyZoneReader,
+    TecplotReader,
+    TecplotZoneReader,
+)
+from ._reference import (
+    CONSTANT_AUX,
+    CONSTANTS,
+    DENSITY_INCOMPRESSIBLE,
+    DENSITY_REFERENCE,
+    NONDIM_METHOD,
+    NONDIM_SCALE,
+    PROPERTIES,
+    PROPERTY_AUX,
+    REFERENCE_VARIABLES,
+    ZONE_PROPERTIES,
+    DatasetReference,
+    ReferenceValue,
+    ReferenceWarning,
+    coerce_value,
+    format_value,
+    has_compressible,
+    parse_value,
+    plan_variables,
+    read_rules,
+    warn_incompressible,
+)
+from ._szl_write import TecplotSzlWriter
+from ._utils import public_dir
+from ._validate import check_format, check_precision, finish
+from ._variable import Variable, as_value_location, check_name
+from ._varmeta import LABEL_KEY, UNITS_KEY, VariableMeta
+from ._writer import EmptyZoneWarning, TecplotWriter, poly_face_kwargs
+from ._zone import (
+    CLASSIC_FE_TYPES,
+    GLOBAL_MODES,
+    POLY_TYPES,
+    Connectivity,
+    FaceMap,
+    NodeMap,
+    SectionMaps,
+    Zone,
+    _cell_dims,
+    _Plan,
+    as_zone_type,
+    remap_face_neighbor_zones,
+)
+
+__all__ = ["Dataset"]
+
+# Keyword to dataset auxiliary data name of the variables Tecplot 360 looks for. A
+# file holds each as a 1-based variable number.
+GRID_VARIABLES: dict[str, str] = {
+    "x": "Common.XVar",
+    "y": "Common.YVar",
+    "z": "Common.ZVar",
+}
+_VARIABLE_NAMES: dict[str, str] = {**GRID_VARIABLES, **REFERENCE_VARIABLES}
+_VARIABLE_KEYWORDS: dict[str, str] = {
+    name: keyword for keyword, name in _VARIABLE_NAMES.items()
+}
+
+# Grids stored in the same order are equal when no coordinate differs by more than
+# this fraction of the largest absolute value of the variable. Text files round their
+# values.
+GRID_RTOL = 0.0
+
+JOINS: tuple[str, ...] = ("outer", "inner", "left")
+
+# Variable names taken for a grid coordinate when none is assigned, per axis.
+_AXIS_NAME_FORMATS: tuple[str, ...] = (
+    "{0}",
+    "{0}-coordinate",
+    "{0} coordinate",
+    "coordinate {0}",
+    "coord-{0}",
+    "coord{0}",
+    "{0}coord",
+    "{0}_coord",
+    "{0}grid",
+    "{0}-grid",
+    "{0}_grid",
+)
+
+ZoneKeys = Iterable[int | str] | int | str | None
+VariableKeys = Iterable[int | str] | int | str | None
+
+
+# --------------------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------------------
+
+
+def _as_index(key: object, count: int, kind: str) -> int:
+    """Return *key* as a 0-based index into *count* items, negative from the end.
+
+    Raises:
+        TypeError: If *key* is not an integer.
+        IndexError: If the index is out of range.
+    """
+    if isinstance(key, bool) or not isinstance(key, (int, np.integer)):
+        raise TypeError(
+            f"A {kind} key must be a name (str) or 0-based index (int), got {key!r}"
+        )
+    index = int(key)
+    if not -count <= index < count:
+        raise IndexError(f"{kind.capitalize()} index {index} out of range [0, {count})")
+    return index % count
+
+
+def _select(
+    keys: Iterable[int | str] | int | str | None,
+    names: Sequence[str],
+    kind: str,
+    *,
+    all_matches: bool = False,
+    missing_ok: bool = False,
+) -> list[int]:
+    """Return the 0-based indices that *keys* select among *names*.
+
+    Args:
+        keys: ``None`` for everything, one key, or an iterable of keys. A key is a
+            0-based index or an exact name.
+        names: Names of the items, in order.
+        kind: ``"variable"`` or ``"zone"``, for error messages.
+        all_matches: A name selects every item of that name instead of the first.
+        missing_ok: Skip a name that is not in *names* instead of raising.
+
+    Raises:
+        KeyError: If a name is not in *names*.
+    """
+    if keys is None:
+        return list(range(len(names)))
+    listed = [keys] if isinstance(keys, (str, int, np.integer)) else list(keys)
+    indices: list[int] = []
+    for key in listed:
+        if isinstance(key, str):
+            matches = [i for i, name in enumerate(names) if name == key]
+            if not matches and not missing_ok:
+                raise KeyError(f"No {kind} named {key!r}. Available: {list(names)}")
+            indices += matches if all_matches else matches[:1]
+        else:
+            indices.append(_as_index(key, len(names), kind))
+    return indices
+
+
+def _unique_names(names: Sequence[str]) -> list[str]:
+    """Return *names* with repeated names numbered, a dataset needs distinct ones."""
+    seen: dict[str, int] = {}
+    unique: list[str] = []
+    for name in names:
+        count = seen.get(name, 0) + 1
+        seen[name] = count
+        unique.append(name if count == 1 else f"{name} ({count})")
+    if len(seen) != len(names):
+        warnings.warn(
+            "Repeated variable names were numbered to tell them apart: "
+            f"{[name for name, count in seen.items() if count > 1]}",
+            stacklevel=4,
+        )
+    return unique
+
+
+def _guess_grid(names: Sequence[str]) -> list[str]:
+    """Return the variables of *names* that look like X, Y, and Z coordinates."""
+    grid: list[str] = []
+    for axis in "xyz":
+        synonyms = {fmt.format(axis) for fmt in _AXIS_NAME_FORMATS}
+        match = next((n for n in names if n.strip().lower() in synonyms), None)
+        if match is not None:
+            grid.append(match)
+    return grid
+
+
+def _merge_aux(target: AuxData, source: Mapping[str, str]) -> None:
+    """Add the items of *source* that *target* does not have yet."""
+    for key, value in source.items():
+        target.setdefault(key, value)
+
+
+def _same_values(a: npt.NDArray[Any], b: npt.NDArray[Any], atol: float) -> bool:
+    """Return whether two arrays of one dtype hold the same values to within *atol*."""
+    if a is b:
+        return True
+    if a.size != b.size:
+        return False
+    if a.shape != b.shape:
+        b = b.reshape(a.shape)
+    if atol == 0.0 or a.size == 0:
+        return bool(np.array_equal(a, b))
+    return bool(np.allclose(a, b, rtol=0.0, atol=atol))
+
+
+def _is_frame(source: object) -> bool:
+    """Return whether *source* looks like a pandas or polars data frame."""
+    return hasattr(source, "columns") and hasattr(source, "__getitem__")
+
+
+def _frame_columns(frame: Any) -> dict[str, npt.NDArray[Any]]:
+    """Return the numeric columns of a data frame as ``{name: array}``."""
+    data: dict[str, npt.NDArray[Any]] = {}
+    skipped: list[str] = []
+    for column in frame.columns:
+        series = frame[column]
+        values = np.asarray(
+            series.to_numpy() if hasattr(series, "to_numpy") else series
+        )
+        if values.dtype.kind in "fiub":
+            data[str(column)] = values
+        else:
+            skipped.append(str(column))
+    if skipped:
+        warnings.warn(
+            f"Columns that are not numeric were left out: {skipped}", stacklevel=4
+        )
+    return data
+
+
+# --------------------------------------------------------------------------------------
+# Reading zones
+# --------------------------------------------------------------------------------------
+
+
+def _connectivity_owner(zones: ZoneList[TecplotZoneReader], index: int) -> int:
+    """Return the index of the zone that holds the connectivity of zone *index*."""
+    owner = index
+    for _ in range(len(zones)):
+        source = getattr(zones[owner], "shared_connectivity", None)
+        if source is None or source == owner or not 0 <= source < len(zones):
+            break
+        owner = source
+    return owner
+
+
+def _variable_owner(zones: ZoneList[TecplotZoneReader], index: int, var: int) -> int:
+    """Return the index of the zone that holds variable *var* of zone *index*."""
+    owner = index
+    for _ in range(len(zones)):
+        source = zones[owner].variables[var].shared_zone
+        if source is None or source == owner or not 0 <= source < len(zones):
+            break
+        owner = source
+    return owner
+
+
+def _read_connectivity(zone: TecplotZoneReader) -> Connectivity:
+    """Return the connectivity of a finite-element zone, read from its file.
+
+    Raises:
+        ValueError: If the connectivity cannot be resolved.
+        NotImplementedError: If the zone is of an unknown kind.
+    """
+    if isinstance(zone, TecplotFEZoneReader):
+        node_map = zone.node_map
+        if node_map is None:
+            raise ValueError(f"Cannot resolve the connectivity of zone {zone.title!r}.")
+        mode = zone.face_neighbor_mode
+        neighbors = None if mode is None else zone.get_face_connections()
+        return NodeMap(node_map, zone.num_nodes, neighbors, mode)
+    if isinstance(zone, TecplotFEMixedZoneReader):
+        return SectionMaps(zone.section_shapes, zone.node_maps, zone.num_nodes)
+    if isinstance(zone, TecplotPolyZoneReader):
+        boundary = zone.num_boundary_faces > 0
+        return FaceMap(
+            zone.face_nodes,
+            zone.face_node_counts if zone.zone_type is ZoneType.FEPOLYHEDRON else None,
+            zone.face_left_elements,
+            zone.face_right_elements,
+            zone.num_nodes,
+            zone.num_elements,
+            zone.boundary_connection_counts if boundary else None,
+            zone.boundary_connection_elements if boundary else None,
+            zone.boundary_connection_zones if boundary else None,
+        )
+    raise NotImplementedError(
+        f"Zone {zone.title!r} is not an ordered, FE, FEMIXED or poly zone."
+    )
+
+
+def _read_zones(
+    zones: ZoneList[TecplotZoneReader],
+    zone_indices: Sequence[int],
+    var_indices: Sequence[int],
+    names: Sequence[str],
+) -> list[Zone]:
+    """Return the selected zones of a file, read into memory.
+
+    Shared variables and connectivity are read once and referenced by every zone
+    sharing them, also when the zone they are shared from is not selected.
+    """
+    arrays: dict[tuple[int, int], npt.NDArray[Any]] = {}
+    connectivity: dict[int, Connectivity] = {}
+    uids: list[object | None] = [None] * len(zones)
+    loaded: list[Zone] = []
+    for index in zone_indices:
+        source = zones[index]
+        zone = object.__new__(Zone)
+        zone._init_base(
+            source.title,
+            source.zone_type,
+            source.solution_time,
+            source.strand_id,
+            source.auxdata,
+        )
+        if isinstance(source, TecplotOrderedZoneReader):
+            zone._dims = source.dimensions
+        else:
+            owner = _connectivity_owner(zones, index)
+            conn = connectivity.get(owner)
+            if conn is None:
+                conn = connectivity[owner] = _read_connectivity(zones[owner])
+            zone._conn = conn
+
+        ref = weakref.ref(zone)
+        readers = source.variables
+        for var_index, name in zip(var_indices, names, strict=True):
+            var = Variable._passive(name, ref)
+            reader = readers[var_index]
+            if not reader.is_passive():
+                key = (_variable_owner(zones, index, var_index), var_index)
+                values = arrays.get(key)
+                if values is None:
+                    values = reader.values
+                if values is not None and values.size:
+                    var._values, var._location = zone._fit_to(
+                        zone._dims, values, reader.value_location, name
+                    )
+                    arrays.setdefault(key, cast("npt.NDArray[Any]", var._values))
+            zone._vars.append(var)
+        uids[index] = zone._uid
+        loaded.append(zone)
+
+    # Zones named by cross-zone connectivity are positions in this file
+    frame = tuple(uids)
+    for conn in connectivity.values():
+        if (isinstance(conn, NodeMap) and conn.face_neighbor_mode in GLOBAL_MODES) or (
+            isinstance(conn, FaceMap) and conn.boundary_connection_zones is not None
+        ):
+            conn.zone_frame = frame
+    return loaded
+
+
+# --------------------------------------------------------------------------------------
+# Containers
+# --------------------------------------------------------------------------------------
+
+
+class _DatasetZones(ZoneList[Zone]):
+    """Zones of a dataset: a :class:`~tecio.ZoneList` that can also be modified.
+
+    Indexing takes a 0-based index, a slice, or a zone title (the first zone with
+    that title). Zones are added, replaced, and removed as in a ``list``::
+
+        ds.zones.append(zone)
+        ds.zones[2] = zone
+        del ds.zones[0]
+        zone = ds.zones.pop()
+    """
+
+    __slots__ = ("_dataset",)
+
+    def __init__(self, dataset: Dataset) -> None:
+        super().__init__(dataset._zones)
+        self._dataset = dataset
+
+    @overload
+    def __getitem__(self, key: int | str) -> Zone: ...
+    @overload
+    def __getitem__(self, key: slice) -> ZoneList[Zone]: ...
+
+    def __getitem__(self, key: int | str | slice) -> Zone | ZoneList[Zone]:
+        """Return a zone by index or title, or a :class:`~tecio.ZoneList` for a slice.
+
+        Returns:
+            The zone, or the zones of a slice.
+
+        Raises:
+            KeyError: If no zone has the title *key*.
+        """
+        if isinstance(key, slice):
+            return ZoneList(self._items[key])
+        if isinstance(key, str):
+            for zone in self._items:
+                if zone._title == key:
+                    return zone
+            raise KeyError(f"No zone titled {key!r}.")
+        return self._items[key]
+
+    def __setitem__(self, index: int, zone: Zone) -> None:
+        """Replace the zone at *index*, the replaced zone leaves the dataset."""
+        self._dataset._replace_zone(_as_index(index, len(self._items), "zone"), zone)
+
+    def __delitem__(self, key: int | str | slice) -> None:
+        """Remove the zone at an index, the zones of a slice, or of a title."""
+        if isinstance(key, slice):
+            self._dataset.delete_zones(range(*key.indices(len(self._items))))
+        else:
+            self._dataset.delete_zones(key)
+
+    def append(self, zone: Zone) -> None:
+        """Add *zone* after the last zone."""
+        self._dataset.add_zone(zone)
+
+    def insert(self, index: int, zone: Zone) -> None:
+        """Add *zone* before the zone at *index*."""
+        self._dataset.add_zone(zone, index)
+
+    def extend(self, zones: Iterable[Zone]) -> None:
+        """Add every zone of *zones* after the last zone."""
+        for zone in list(zones):
+            self._dataset.add_zone(zone)
+
+    def pop(self, key: int | str = -1) -> Zone:
+        """Remove and return the zone at *key*, by default the last one.
+
+        Returns:
+            The removed zone, which belongs to no dataset.
+        """
+        return self._dataset.pop_zone(key)
+
+    def remove(self, zone: Zone) -> None:
+        """Remove *zone* from the dataset."""
+        self._dataset.pop_zone(self._items.index(zone))
+
+    def index(self, zone: Zone) -> int:
+        """Return the 0-based index of *zone*."""
+        return self._items.index(zone)
+
+    def clear(self) -> None:
+        """Remove every zone."""
+        self._dataset.delete_zones(range(len(self._items)))
+
+    def sort(
+        self, *, key: Callable[[Zone], Any] | None = None, reverse: bool = False
+    ) -> None:
+        """Sort the zones in place, for example by ``lambda z: z.solution_time``.
+
+        Raises:
+            TypeError: If *key* is omitted, zones have no order of their own.
+        """
+        if key is None:
+            raise TypeError("sort() needs a key, e.g. key=lambda z: z.solution_time")
+        self._items.sort(key=key, reverse=reverse)
+
+
+class _DatasetVariables(Sequence[str]):
+    """Variable names of a dataset, in order.
+
+    Compares equal to a list of the same names. Variables are removed with
+    ``del ds.variable_names["p"]`` or ``ds.variable_names.pop("p")``.
+    """
+
+    __slots__ = ("_dataset",)
+
+    def __init__(self, dataset: Dataset) -> None:
+        self._dataset = dataset
+
+    @overload
+    def __getitem__(self, index: int) -> str: ...
+    @overload
+    def __getitem__(self, index: slice) -> list[str]: ...
+
+    def __getitem__(self, index: int | slice) -> str | list[str]:
+        return self._dataset._var_names[index]
+
+    def __len__(self) -> int:
+        return len(self._dataset._var_names)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(list(self._dataset._var_names))
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._dataset._var_pos
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _DatasetVariables):
+            return self._dataset._var_names == other._dataset._var_names
+        if isinstance(other, (list, tuple)):
+            return self._dataset._var_names == list(other)
+        return NotImplemented
+
+    __hash__ = None
+
+    def __repr__(self) -> str:  # pragma: no cover
+        return repr(self._dataset._var_names)
+
+    def __delitem__(self, key: int | str) -> None:
+        """Remove a variable from every zone."""
+        self._dataset.delete_variables(key)
+
+    def pop(self, key: int | str = -1) -> list[Variable]:
+        """Remove a variable and return it, see :meth:`Dataset.pop_variable`.
+
+        Returns:
+            The removed variable of every zone, in zone order.
+        """
+        return self._dataset.pop_variable(key)
+
+    def append(self, name: str) -> None:
+        """Add a variable, passive in every zone."""
+        self._dataset.add_variable(name)
+
+    def names(self) -> list[str]:
+        """Return the variable names as a new list."""
+        return list(self._dataset._var_names)
+
+
+@dataclass(slots=True)
+class _Share:
+    """The variables that hold one array, which makes the zones sharing it.
+
+    Attributes:
+        members: The variables, by ``id``.
+        first: The variable of the earliest zone, which owns the array, if known.
+        epoch: The zone order that *first* was found for.
+    """
+
+    members: dict[int, Variable] = field(default_factory=dict)
+    first: Variable | None = None
+    epoch: int = -1
+
+
+@dataclass(slots=True)
+class _ZonePlan:
+    """How one zone is written: what it writes itself and what it shares.
+
+    Variables are positions in the written variable list, zones are positions in
+    the written file.
+    """
+
+    zone: Zone
+    own: list[int]
+    passive: list[int]
+    sharing: dict[int, int]
+    con_sharing: int | None
+    neighbors: NodeMap | None = None
+
+
+@dataclass(slots=True)
+class _LoadOptions:
+    """How a source is combined with the dataset.
+
+    Attributes:
+        join: ``"outer"``, ``"inner"`` or ``"left"``, see :meth:`Dataset.merge`.
+        variable_map: ``{name in the source: name in the dataset}``.
+        aliases: ``{name: names that mean the same variable}``.
+        reference: Take the grid and reference variables and constants of the source.
+        memo: Copy the arrays of the source, once per distinct array, if not ``None``.
+        found: Names asked for that a source has, and the names they took.
+        join_zones: Zones of this dataset that the zones of a source are added to,
+            one each, instead of becoming zones of their own.
+    """
+
+    join: str = "outer"
+    variable_map: Mapping[str, str] | None = None
+    aliases: Mapping[str, tuple[str, ...]] | None = None
+    reference: bool = True
+    memo: dict[int, Any] | None = None
+    found: dict[str, str] = field(default_factory=dict)
+    join_zones: Sequence[Zone] | None = None
+
+    @property
+    def plain(self) -> bool:
+        """Whether a source is added as it is, with all its variables by name."""
+        return (
+            self.join == "outer"
+            and not self.variable_map
+            and not self.aliases
+            and self.memo is None
+        )
+
+
+Orders = tuple[npt.NDArray[np.intp] | None, npt.NDArray[np.intp] | None]
+
+
+def _unless_identity(order: npt.NDArray[np.intp] | None) -> npt.NDArray[np.intp] | None:
+    """Return *order*, or ``None`` if it leaves everything where it is."""
+    if order is None or np.array_equal(order, np.arange(len(order))):
+        return None
+    return order
+
+
+def _cell_node_maps(
+    ref: Connectivity | None, conn: Connectivity | None
+) -> tuple[list[npt.NDArray[np.integer]], list[npt.NDArray[np.integer]]] | None:
+    """Return the node maps of two zones whose cells can be matched, else ``None``.
+
+    Face neighbors read from a file refer to the cells of their zone, which rules
+    out putting the cells in another order.
+    """
+    if isinstance(ref, NodeMap) and isinstance(conn, NodeMap):
+        if ref.given_neighbors is not None or conn.given_neighbors is not None:
+            return None
+        return [ref.node_map], [conn.node_map]
+    if isinstance(ref, SectionMaps) and isinstance(conn, SectionMaps):
+        if ref.section_shapes != conn.section_shapes:
+            return None
+        return list(ref.node_maps), list(conn.node_maps)
+    return None
+
+
+class _GridMatcher:
+    """Compare the grids of zones for :meth:`Dataset.merge_grids`.
+
+    Results are kept by the arrays they were found for, so zones holding the same
+    arrays are compared once and data they share is reordered once and stays shared.
+
+    Args:
+        grid: 0-based indices of the grid variables.
+        rtol: Tolerance for grid values stored in the same order.
+        reorder: Also match grids stored in another order.
+    """
+
+    __slots__ = ("_grid", "_rtol", "_reorder", "_ranges", "_matches", "_reordered")
+
+    def __init__(self, grid: Sequence[int], rtol: float, reorder: bool) -> None:
+        self._grid = tuple(grid)
+        self._rtol = rtol
+        self._reorder = reorder
+        # Each entry holds the objects whose ids it is keyed by, which keeps the ids
+        # from being reused
+        self._ranges: dict[int, tuple[Any, tuple[float, float] | None]] = {}
+        self._matches: dict[tuple[Any, ...], tuple[Any, Orders | None]] = {}
+        self._reordered: dict[tuple[int, int], tuple[Any, npt.NDArray[Any]]] = {}
+
+    def _range(self, values: npt.NDArray[Any]) -> tuple[float, float] | None:
+        """Return the smallest and largest of *values*, ``None`` if there are none."""
+        hit = self._ranges.get(id(values))
+        if hit is None:
+            limits = (float(values.min()), float(values.max())) if values.size else None
+            hit = self._ranges[id(values)] = (values, limits)
+        return hit[1]
+
+    def _tolerance(
+        self,
+        ref: Sequence[npt.NDArray[Any] | None],
+        ranges: Sequence[tuple[tuple[float, float], tuple[float, float]] | None],
+    ) -> float:
+        """Return the largest difference of grid values taken as equal.
+
+        Grids must be equal unless *rtol* is set. Then it is *rtol* times the largest
+        extent of the grid in any direction, but not below a few steps of the data
+        type at the largest coordinate. A grid of one point, with no extent, must
+        match exactly.
+        """
+        if self._rtol == 0.0:
+            return 0.0
+        extent = max((hi - lo for (lo, hi), _ in filter(None, ranges)), default=0.0)
+        if extent == 0.0:
+            return 0.0
+        floor = 0.0
+        for values, pair in zip(ref, ranges, strict=True):
+            if pair is not None and values is not None and values.dtype.kind == "f":
+                reach = max(abs(pair[0][0]), abs(pair[0][1]))
+                floor = max(floor, 4.0 * float(np.finfo(values.dtype).eps) * reach)
+        return max(self._rtol * extent, floor)
+
+    def __call__(self, source: Zone, zone: Zone) -> Orders | None:
+        """Check that *zone* has the grid of *source*, a zone of its type and size.
+
+        Returns:
+            The order of the nodes and of the cells of *source* in *zone*, each
+            ``None`` if it is the same, so that ``values[order]`` puts data of
+            *zone* in the order of *source*. ``None`` if the grids differ.
+        """
+        source._require_connectivity()
+        zone._require_connectivity()
+        got = [zone._vars[i]._values for i in self._grid]
+        conn = zone._conn
+        key = (id(source), *map(id, got), None if conn is None else conn.key())
+        hit = self._matches.get(key)
+        if hit is None:
+            ref = [source._vars[i]._values for i in self._grid]
+            hit = self._matches[key] = (
+                (got, conn),
+                self._compare(source, zone, ref, got),
+            )
+        return hit[1]
+
+    def _compare(
+        self,
+        source: Zone,
+        zone: Zone,
+        ref: Sequence[npt.NDArray[Any] | None],
+        got: Sequence[npt.NDArray[Any] | None],
+    ) -> Orders | None:
+        """Return the orders that make *zone* match *source*, cheapest check first."""
+        ref_conn, conn = source._conn, zone._conn
+        same_cells = ref_conn is conn or (
+            ref_conn is not None and ref_conn.same_as(conn)
+        )
+        if same_cells and all(a is b for a, b in zip(ref, got, strict=True)):
+            return (None, None)
+
+        # The range of each grid variable, compared to within a fraction of the size
+        # of the grid, so the origin of the coordinates does not matter
+        ranges: list[tuple[tuple[float, float], tuple[float, float]] | None] = []
+        for a, b in zip(ref, got, strict=True):
+            if a is None or b is None or a.dtype != b.dtype:
+                return None
+            ref_range, got_range = self._range(a), self._range(b)
+            if ref_range is None or got_range is None:
+                if ref_range != got_range:
+                    return None
+                ranges.append(None)
+            else:
+                ranges.append((ref_range, got_range))
+        atol = self._tolerance(ref, ranges)
+        pairs: list[tuple[npt.NDArray[Any], npt.NDArray[Any], float]] = []
+        for (a, b), pair in zip(zip(ref, got, strict=True), ranges, strict=True):
+            assert a is not None and b is not None  # checked above
+            if pair is not None and any(
+                abs(r - g) > atol for r, g in zip(*pair, strict=True)
+            ):
+                return None
+            pairs.append((a, b, 0.0 if pair is None else atol))
+
+        # The values in the order they are stored
+        same_nodes = all(_same_values(a, b, atol) for a, b, atol in pairs)
+        if same_nodes and same_cells:
+            return (None, None)
+        if not self._reorder:
+            return None
+
+        # The nodes and cells in any order
+        maps = _cell_node_maps(ref_conn, conn)
+        if maps is None:
+            return None
+        node_order = None
+        if not same_nodes:
+            node_order = match_nodes([a for a, _, _ in pairs], [b for _, b, _ in pairs])
+            if node_order is None:
+                return None
+        cell_order = match_cells(*maps, node_order)
+        if cell_order is None:
+            return None
+        return (_unless_identity(node_order), _unless_identity(cell_order))
+
+    def reorder_data(
+        self,
+        zone: Zone,
+        node_order: npt.NDArray[np.intp] | None,
+        cell_order: npt.NDArray[np.intp] | None,
+    ) -> None:
+        """Put the variables of *zone*, other than its grid, in the given order."""
+        if node_order is None and cell_order is None:
+            return
+        for index, var in enumerate(zone._vars):
+            values = var._values
+            if values is None or index in self._grid:
+                continue
+            order = node_order if var._location is ValueLocation.NODAL else cell_order
+            if order is None:
+                continue
+            key = (id(values), id(order))
+            hit = self._reordered.get(key)
+            if hit is None:
+                reordered = values[order]
+                carry_state(values, reordered)
+                hit = self._reordered[key] = ((values, order), reordered)
+            var._values = hit[1]
+
+
+# ======================================================================================
+# Dataset
+# ======================================================================================
+
+
+def _zone_aux(zone: Zone, aux: bool, reference: bool) -> dict[str, str]:
+    """Return the zone auxiliary data of a file: the data, and the boundary items."""
+    items: dict[str, str] = dict(zone._auxdata) if aux else {}
+    if reference:
+        for keyword, value in zone._ref_props.items():
+            items[ZONE_PROPERTIES[keyword][0]] = format_value(value)
+    return items
+
+
+def _nondim_state(aux: Mapping[str, str]) -> tuple[float, str] | None:
+    """Return the nondimensional scale and method held in variable aux data."""
+    text = aux.get(NONDIM_SCALE)
+    if text is None:
+        return None
+    try:
+        scale = float(text)
+    except ValueError:
+        return None
+    method = aux.get(NONDIM_METHOD, "value")
+    return scale, method if method in METHODS else "value"
+
+
+def _describe_state(state: tuple[float, str] | None) -> str:
+    if state is None:
+        return "dimensional"
+    return f"nondimensional (scale {state[0]!r}, {state[1]})"
+
+
+def _per_zone(value: Any, count: int, what: str, single: tuple[type, ...]) -> list[Any]:
+    """Return *value* as a list with one entry per zone.
+
+    A single value (a name, enum member, or type) is repeated, a sequence must have
+    one entry per zone.
+
+    Raises:
+        ValueError: If a sequence does not have one entry per zone.
+    """
+    if value is None or isinstance(value, single):
+        return [value] * count
+    entries = list(value)
+    if len(entries) != count:
+        raise ValueError(f"{what} has {len(entries)} entries for {count} zones.")
+    return entries
+
+
+class Dataset:
+    """A Tecplot dataset held in memory.
+
+    Args:
+        source: What to fill the dataset from. ``None`` gives an empty dataset.
+            Otherwise a file path, an open :class:`~tecio.TecplotReader`, another
+            :class:`Dataset`, a :class:`~tecio.Zone`, a ``{name: values}`` mapping or
+            a data frame (one ordered zone), or a list of these, which are combined
+            in order. Variables missing from a source are passive in its zones.
+        zones: Zones to take from each file, reader, or dataset: 0-based indices or
+            titles. A title selects every zone of that title. Defaults to all.
+        variables: Variables to take from each file, reader, or dataset: 0-based
+            indices or names, kept in the order given. Defaults to all.
+        grid: The X, Y, and Z grid variables, names or 0-based indices in the
+            dataset, see :meth:`set_grid`.
+        title: Dataset title. Defaults to the title of the first source that has one.
+        reference: Take the grid and reference variables and constants (the
+            ``Common.*`` auxiliary data) of the sources. ``False`` ignores them.
+        aliases: Variable names that mean the same variable, used when sources are
+            combined, see :meth:`merge`.
+
+    Raises:
+        KeyError: If a name in *zones*, *variables*, or *grid* is not found.
+        IndexError: If an index in *zones*, *variables*, or *grid* is out of range.
+        FileNotFoundError: If a file does not exist.
+
+    Example:
+        >>> ds = tecio.Dataset()
+        >>> zone = ds.create_ordered_zone(title="plate", data={"x": x, "y": y, "p": p})
+        >>> ds.set_grid(x="x", y="y")
+        >>> ds.write("plate.szplt")
+
+        >>> ds = tecio.Dataset("flow.szplt", zones=[0, 2], grid=["X", "Y", "Z"])
+        >>> ds = tecio.Dataset(["step_1.plt", "step_2.plt"])
+    """
+
+    __slots__ = (
+        "_title",
+        "_file_type",
+        "_var_names",
+        "_var_pos",
+        "_var_aux",
+        "_zones",
+        "_ref_vars",
+        "_ref_consts",
+        "_ref_props",
+        "_auxdata",
+        "_shares",
+        "_order_map",
+        "_zone_epoch",
+        "__weakref__",
+    )
+
+    def __init__(
+        self,
+        source: Any = None,
+        *,
+        zones: ZoneKeys = None,
+        variables: VariableKeys = None,
+        grid: Sequence[int | str] | None = None,
+        title: str | None = None,
+        reference: bool = True,
+        aliases: Aliases = True,
+    ) -> None:
+        self._title: str = ""
+        self._file_type: FileType = FileType.FULL
+        self._var_names: list[str] = []
+        self._var_pos: dict[str, int] = {}
+        self._var_aux: dict[str, AuxData] = {}
+        self._zones: list[Zone] = []
+        # The variables of the zones that hold each array, see _share_group
+        self._shares: dict[tuple[int, str], _Share] = {}
+        self._order_map: dict[int, int] | None = None
+        self._zone_epoch = 0
+        # Grid and reference variables by keyword, as variable names
+        self._ref_vars: dict[str, str] = {}
+        self._ref_consts: dict[str, float] = {}
+        self._ref_props: dict[str, ReferenceValue] = {}
+        self._auxdata: AuxData = AuxData()
+
+        if source is not None:
+            options = _LoadOptions(aliases=alias_groups(aliases), reference=reference)
+            sources = list(source) if isinstance(source, (list, tuple)) else [source]
+            self._load_sources(sources, zones, variables, options)
+            if variables is not None and not isinstance(variables, (int, np.integer)):
+                keys = [variables] if isinstance(variables, str) else list(variables)
+                names = [key for key in keys if isinstance(key, str)]
+                taken = [options.found.get(name, name) for name in names]
+                missing = [
+                    name
+                    for name, target in zip(names, taken, strict=True)
+                    if target not in self._var_pos
+                ]
+                if missing:
+                    raise KeyError(f"No variable named {missing} in any source.")
+                if len(names) == len(keys):
+                    # Sources add their variables in turn, restore the order asked for
+                    self.reorder_variables(dict.fromkeys(taken))
+        if title is not None:
+            self.title = title
+        if grid is not None:
+            self.set_grid(*grid)
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, npt.ArrayLike],
+        *,
+        title: str = "",
+        zone_title: str = "Zone 1",
+        **zone_options: Any,
+    ) -> Dataset:
+        """Create a dataset with one zone from ``{name: values}``.
+
+        Args:
+            data: Variables of the zone. Arrays of one shape give an ordered zone of
+                that shape, for example equal length 1D arrays an I-ordered zone.
+            title: Dataset title.
+            zone_title: Title of the zone.
+            **zone_options: Further arguments of :class:`~tecio.Zone`, such as
+                ``zone_type`` and ``node_map`` for a finite-element zone.
+
+        Returns:
+            The new dataset.
+        """
+        dataset = cls(title=title)
+        kind = as_zone_type(zone_options.pop("zone_type", ZoneType.ORDERED))
+        dataset._create_zone(zone_title, kind, data, **zone_options)
+        return dataset
+
+    @classmethod
+    def from_dataframe(
+        cls,
+        frame: Any,
+        *,
+        title: str = "",
+        zone_title: str = "Zone 1",
+        **zone_options: Any,
+    ) -> Dataset:
+        """Create a dataset with one zone from the numeric columns of a data frame.
+
+        Works with pandas and polars data frames, neither needs to be installed.
+        Columns that are not numeric are left out with a warning.
+
+        Args:
+            frame: The data frame, one variable per column and one point per row.
+            title: Dataset title.
+            zone_title: Title of the zone.
+            **zone_options: Further arguments of :class:`~tecio.Zone`.
+
+        Returns:
+            The new dataset.
+        """
+        return cls.from_dict(
+            _frame_columns(frame), title=title, zone_title=zone_title, **zone_options
+        )
+
+    def __dir__(self) -> list[str]:  # pragma: no cover
+        """List only the public attributes and methods.
+
+        Returns:
+            list[str]: Names of the public attributes and methods, and the dunder names.
+        """
+        return public_dir(self)
+
+    def __repr__(self) -> str:
+        parts = []
+        title = self._title
+        if title:
+            if len(title) > 40:
+                title = title[:25] + "\u2026"
+            parts.append(f"title={title!r}")
+        parts += [
+            f"file_type={self._file_type.name}",
+            f"zones={len(self._zones)}",
+            f"variables={len(self._var_names)}",
+        ]
+        uninitialized = sum(not zone.is_initialized for zone in self._zones)
+        if uninitialized:
+            parts.append(f"uninitialized={uninitialized}")
+        unconnected = sum(zone._conn_missing() for zone in self._zones)
+        if unconnected:
+            parts.append(f"no_connectivity={unconnected}")
+        if len(self._auxdata):
+            parts.append(f"aux={len(self._auxdata)}")
+        return f"Dataset({', '.join(parts)})"
+
+    # -- Loading -----------------------------------------------------------------------
+
+    def _load_sources(
+        self,
+        sources: Sequence[Any],
+        zones: ZoneKeys,
+        variables: VariableKeys,
+        options: _LoadOptions,
+    ) -> None:
+        """Add each of the *sources*, a SOLUTION file joining the GRID file before it.
+
+        A SOLUTION file holds the other variables of the zones of a GRID file, so its
+        zones are added to those of the GRID file, one for one. Several SOLUTION files
+        after one GRID file each get a zone for each zone of the GRID file, sharing its
+        grid. Where a GRID file holds the same grid in several zones, they share it.
+        The grid and connectivity come from the GRID file. The solution time, strand
+        and zone properties come from the SOLUTION file, and so does auxiliary data
+        where both files have the same name.
+
+        Raises:
+            ValueError: If a SOLUTION file does not have the zones of its GRID file.
+        """
+        grid_zones: list[Zone] = []
+        grid_names: list[str] = []
+        joined = False
+        for item in sources:
+            with ExitStack() as stack:
+                if isinstance(item, (str, os.PathLike)):
+                    item = stack.enter_context(tecio_open(item, "r"))
+                kind = (
+                    item.file_type
+                    if isinstance(item, (TecplotReader, Dataset))
+                    else None
+                )
+                start = len(self._zones)
+                if kind is FileType.SOLUTION and grid_zones:
+                    targets = grid_zones
+                    if joined:
+                        targets = [zone._copy(None, grid_names) for zone in grid_zones]
+                        for zone in targets:
+                            self._attach(zone)
+                    self._load(
+                        item, zones, variables, replace(options, join_zones=targets)
+                    )
+                    joined = True
+                    # Grid and solution together are a whole dataset
+                    self._file_type = FileType.FULL
+                    continue
+                self._load(item, zones, variables, options)
+            grid_zones, joined = [], False
+            if kind is FileType.GRID and len(self._zones) > start:
+                grid_zones = list(self._zones[start:])
+                grid_names = [
+                    v._name for v in grid_zones[0]._vars if v._values is not None
+                ]
+                if len(grid_zones) > 1:
+                    self.merge_grids(
+                        zones=list(range(start, len(self._zones))), variables=grid_names
+                    )
+
+    def _attach_all(
+        self,
+        zones: Sequence[Zone],
+        options: _LoadOptions,
+        states: Mapping[str, NondimState | None] | None = None,
+    ) -> None:
+        """Add *zones* to the dataset, or their data to the zones of a GRID file.
+
+        The arrays become nondimensional with the *states* of their variables.
+
+        Raises:
+            ValueError: If they do not match the zones of the GRID file in number,
+                or hold a variable that the GRID file has.
+        """
+        targets = options.join_zones
+        if targets is None:
+            for zone in zones:
+                for var in zone._vars:
+                    if states and states.get(var._name) is not None:
+                        set_state(var._values, states[var._name])
+                self._attach(zone)
+            return
+        if len(zones) != len(targets):
+            raise ValueError(
+                f"A SOLUTION file needs the zones of its GRID file: it has "
+                f"{len(zones)} zones, the GRID file {len(targets)}."
+            )
+        for target, zone in zip(targets, zones, strict=True):
+            # The GRID file gives the grid, the SOLUTION file the time and the rest
+            target._solution_time = zone._solution_time
+            target._strand_id = zone._strand_id
+            target._auxdata.update(zone._auxdata)
+            target._ref_props.update(zone._ref_props)
+            for var in zone._vars:
+                if var._values is None:
+                    continue
+                mine = target._vars[self._var_pos[var._name]]
+                if mine._values is not None:
+                    raise ValueError(
+                        f"Variable {var._name!r} is in the GRID file and in the "
+                        "SOLUTION file."
+                    )
+                target._set_values(mine, var._values, var._location)
+                if states and states.get(var._name) is not None:
+                    set_state(mine._values, states[var._name])
+
+    def _load(
+        self,
+        source: Any,
+        zones: ZoneKeys,
+        variables: VariableKeys,
+        options: _LoadOptions,
+    ) -> None:
+        """Add the content of one *source*, see the class arguments.
+
+        Raises:
+            TypeError: If *source* is of a kind that cannot be loaded.
+        """
+        if isinstance(source, (str, os.PathLike)):
+            with tecio_open(source, "r") as reader:
+                self._load_reader(reader, zones, variables, options)
+            return
+        if isinstance(source, TecplotReader):
+            self._load_reader(source, zones, variables, options)
+            return
+        if isinstance(source, Dataset):
+            self._load_dataset(source, zones, variables, options)
+            return
+
+        title = f"Zone {len(self._zones) + 1}"
+        if isinstance(source, Zone):
+            zone = source if options.plain else source.copy()
+        elif isinstance(source, Mapping):
+            zone = Zone(title, data=source)
+        elif _is_frame(source):
+            zone = Zone(title, data=_frame_columns(source))
+        else:
+            raise TypeError(
+                "A Dataset is created from a file path, reader, Dataset, Zone, "
+                f"mapping, data frame, or a list of these, got {type(source).__name__}"
+            )
+        if options.plain:
+            self._attach(zone)
+        else:
+            # Combine the variables as for a dataset
+            holder = Dataset()
+            holder._attach(zone)
+            self._load_dataset(holder, None, None, options)
+
+    def _target_names(
+        self, source_names: Sequence[str], options: _LoadOptions
+    ) -> list[str]:
+        """Return the name each variable of a source takes in this dataset.
+
+        The variable map decides first. A name the dataset has is kept. Any other
+        name becomes the first dataset variable it is an alias of, if that is not a
+        name of the source itself.
+
+        Raises:
+            ValueError: If the variable map gives two variables of the source one name.
+        """
+        explicit = options.variable_map or {}
+        targets = [check_name(explicit.get(name, name)) for name in source_names]
+        if len(set(targets)) != len(targets):
+            raise ValueError(
+                f"variable_map gives two variables of a source the same name: "
+                f"{dict(zip(source_names, targets, strict=True))}"
+            )
+        aliases = options.aliases
+        if aliases:
+            taken = set(targets)
+            for i, name in enumerate(source_names):
+                if name in explicit or name in self._var_pos:
+                    continue
+                present = [
+                    alias
+                    for alias in aliases.get(name, ())
+                    if alias in self._var_pos and alias not in taken
+                ]
+                if present:
+                    targets[i] = min(present, key=self._var_pos.__getitem__)
+                    taken.add(targets[i])
+        return targets
+
+    def _combine(
+        self,
+        source_names: Sequence[str],
+        variables: VariableKeys,
+        options: _LoadOptions,
+    ) -> tuple[list[int], list[str]]:
+        """Decide which variables of a source are taken and what they are named.
+
+        An inner join also removes the dataset variables that the source lacks.
+
+        Args:
+            source_names: Variable names of the source, in order.
+            variables: Variables asked for, by 0-based index in the source or by
+                name: that of the source, the one it takes in the dataset, or an
+                alias of it.
+            options: How the source is combined.
+
+        Returns:
+            The 0-based indices of the source variables to take, and their names in
+            this dataset.
+        """
+        targets = self._target_names(source_names, options)
+        aliases = options.aliases or {}
+        if variables is None:
+            indices = list(range(len(source_names)))
+        else:
+            single = isinstance(variables, (str, int, np.integer))
+            indices = []
+            for key in [variables] if single else list(variables):
+                if not isinstance(key, str):
+                    indices.append(_as_index(key, len(source_names), "variable"))
+                    continue
+                for i, name in enumerate(source_names):
+                    if key in (targets[i], name) or key in aliases.get(name, ()):
+                        indices.append(i)
+                        options.found[key] = targets[i]
+                        break
+            indices = list(dict.fromkeys(indices))
+        if options.join != "outer" and self._var_names:
+            indices = [i for i in indices if targets[i] in self._var_pos]
+            if options.join == "inner":
+                common = {targets[i] for i in indices}
+                self.delete_variables([n for n in self._var_names if n not in common])
+        return indices, [targets[i] for i in indices]
+
+    def _load_aux(
+        self,
+        aux: Mapping[str, str],
+        loaded: Mapping[int, str],
+        num_vars: int,
+        reference: bool,
+    ) -> None:
+        """Take the dataset auxiliary data of a file.
+
+        Items that name a grid or reference variable or a reference constant become
+        typed values, unless the dataset has them already. All else is plain
+        auxiliary data, including such an item that cannot be interpreted.
+
+        Args:
+            aux: Dataset auxiliary data of the file.
+            loaded: Name in this dataset of each loaded variable, by its 0-based
+                position in the file.
+            num_vars: Number of variables in the file.
+            reference: Take the variables and constants, ``False`` skips them.
+        """
+        density: float | None = None
+        reference_density: float | None = None
+        constants: dict[str, float] = {}
+        properties: dict[str, ReferenceValue] = {}
+        for key, value in aux.items():
+            keyword = _VARIABLE_KEYWORDS.get(key)
+            if keyword is not None:
+                if not reference:
+                    continue
+                # A file numbers its variables from 1
+                try:
+                    position = int(value) - 1
+                except ValueError:
+                    position = -1
+                if 0 <= position < num_vars:
+                    if position in loaded:
+                        self._ref_vars.setdefault(keyword, loaded[position])
+                    continue
+            elif key in CONSTANT_AUX or key == DENSITY_INCOMPRESSIBLE:
+                if not reference:
+                    continue
+                parsed = parse_value(float, value)
+                if parsed is not None:
+                    number = float(parsed)
+                    if key == DENSITY_INCOMPRESSIBLE:
+                        density = number
+                    elif key == DENSITY_REFERENCE:
+                        reference_density = number
+                    else:
+                        constants.setdefault(CONSTANT_AUX[key], number)
+                    continue
+            elif key in PROPERTY_AUX:
+                if not reference:
+                    continue
+                keyword = PROPERTY_AUX[key]
+                parsed = parse_value(PROPERTIES[keyword][1], value)
+                if parsed is not None:
+                    properties.setdefault(keyword, parsed)
+                    continue
+            self._auxdata.setdefault(key, value)
+        if reference:
+            for keyword, number in constants.items():
+                self._ref_consts.setdefault(keyword, number)
+            for keyword, item in properties.items():
+                self._ref_props.setdefault(keyword, item)
+            read_rules(
+                self._ref_vars,
+                self._ref_consts,
+                self._ref_props,
+                density,
+                reference_density,
+                stacklevel=6,
+            )
+
+    def _load_reader(
+        self,
+        reader: TecplotReader,
+        zones: ZoneKeys,
+        variables: VariableKeys,
+        options: _LoadOptions,
+    ) -> None:
+        """Read the selected zones and variables of an open file."""
+        file_names = _unique_names(reader.variable_names)
+        file_zones = reader.zones
+        zone_indices = _select(
+            zones, [zone.title for zone in file_zones], "zone", all_matches=True
+        )
+        if not self._zones and not self._var_names:
+            self._file_type = reader.file_type
+        var_indices, names = self._combine(file_names, variables, options)
+
+        if not self._title:
+            self._title = reader.title
+        states = {
+            name: _nondim_state(reader.get_var_auxdata(index))
+            for index, name in zip(var_indices, names, strict=True)
+        }
+        if options.reference:
+            self._check_nondim({
+                name: (
+                    states[name],
+                    any(
+                        not file_zones[z].variables[index].is_passive()
+                        for z in zone_indices
+                    ),
+                )
+                for index, name in zip(var_indices, names, strict=True)
+            })
+        for index, name in zip(var_indices, names, strict=True):
+            self._ensure_variable(name)
+            aux = reader.get_var_auxdata(index)
+            if len(aux):
+                _merge_aux(self._var_auxdata(name), aux)
+                if options.reference and states[name] is not None:
+                    for key in (NONDIM_SCALE, NONDIM_METHOD):
+                        self._var_aux[name].pop(key, None)
+        self._load_aux(
+            reader.auxdata,
+            dict(zip(var_indices, names, strict=True)),
+            len(file_names),
+            options.reference,
+        )
+        read = list(_read_zones(file_zones, zone_indices, var_indices, names))
+        self._attach_all(read, options, states if options.reference else None)
+
+    def _load_dataset(
+        self,
+        other: Dataset,
+        zones: ZoneKeys,
+        variables: VariableKeys,
+        options: _LoadOptions,
+    ) -> None:
+        """Add copies of the selected zones and variables of another dataset.
+
+        The copies reference the arrays of *other*, or copies of them when the
+        options hold a memo.
+        """
+        # Fix what is taken before anything changes, other may be this dataset
+        source_names = list(other._var_names)
+        zone_indices = other._zone_indices(zones)
+        if not self._zones and not self._var_names:
+            self._file_type = other._file_type
+        var_indices, names = self._combine(source_names, variables, options)
+        taken = [source_names[i] for i in var_indices]
+        subset = None if taken == source_names else taken
+        copies = [other._zones[i]._copy(options.memo, subset) for i in zone_indices]
+        renames = {
+            old: new for old, new in zip(taken, names, strict=True) if old != new
+        }
+        for zone in copies:
+            zone._rename_variables(renames)
+
+        self._check_nondim({
+            name: other._nondim_info(old, [other._zones[i] for i in zone_indices])
+            for old, name in zip(taken, names, strict=True)
+        })
+        if not self._title:
+            self._title = other._title
+        for old, name in zip(taken, names, strict=True):
+            self._ensure_variable(name)
+            aux = other._var_aux.get(old)
+            if aux:
+                _merge_aux(self._var_auxdata(name), aux)
+        _merge_aux(self._auxdata, other._auxdata)
+        if options.reference:
+            target = dict(zip(taken, names, strict=True))
+            for keyword, name in other._ref_vars.items():
+                if name in target:
+                    self._ref_vars.setdefault(keyword, target[name])
+            for keyword, value in other._ref_consts.items():
+                self._ref_consts.setdefault(keyword, value)
+            for keyword, item in other._ref_props.items():
+                self._ref_props.setdefault(keyword, item)
+            warn_incompressible(self._ref_vars, self._ref_consts, self._ref_props, 4)
+        self._attach_all(copies, options)
+
+    # -- Dataset metadata --------------------------------------------------------------
+
+    @property
+    def title(self) -> str:
+        """Dataset title string."""
+        return self._title
+
+    @title.setter
+    def title(self, title: str) -> None:
+        if not isinstance(title, str):
+            raise TypeError(f"Dataset title must be a string, got {title!r}")
+        self._title = title
+
+    @property
+    def file_type(self) -> FileType:
+        """FULL, GRID, or SOLUTION, the file type the dataset is written as."""
+        return self._file_type
+
+    @file_type.setter
+    def file_type(self, file_type: FileType | str) -> None:
+        if not isinstance(file_type, FileType):
+            file_type = FileType[str(file_type).upper()]
+        self._file_type = file_type
+
+    @property
+    def auxdata(self) -> AuxData:
+        """Dataset-level auxiliary data.
+
+        The ``Common.*`` items that Tecplot 360 interprets are not kept here. They
+        are the grid (:attr:`grid`) and the reference state (:attr:`reference`),
+        and are written as auxiliary data.
+        """
+        return self._auxdata
+
+    @property
+    def num_auxdata_items(self) -> int:
+        """Number of dataset-level auxiliary data items."""
+        return len(self._auxdata)
+
+    # -- Zones -------------------------------------------------------------------------
+
+    @property
+    def zones(self) -> _DatasetZones:
+        """Zones of the dataset, by 0-based index, slice, or title."""
+        return _DatasetZones(self)
+
+    @property
+    def num_zones(self) -> int:
+        """Number of zones in the dataset."""
+        return len(self._zones)
+
+    def _zone_indices(self, zones: ZoneKeys) -> list[int]:
+        """Return the 0-based indices of the zones selected by *zones*."""
+        if zones is None:
+            return list(range(len(self._zones)))
+        titles = [zone._title for zone in self._zones]
+        return _select(zones, titles, "zone", all_matches=True)
+
+    def get_zone_auxdata(self, zone_index: int) -> AuxData:
+        """Return auxiliary data for zone *zone_index*."""
+        return self._zones[_as_index(zone_index, len(self._zones), "zone")]._auxdata
+
+    def _attach(self, zone: Zone, index: int | None = None) -> Zone:
+        """Return *zone* after making it a zone of this dataset.
+
+        A zone that belongs to a dataset is not moved, a copy referencing the same
+        arrays is added instead.
+
+        Raises:
+            TypeError: If *zone* is not a :class:`~tecio.Zone`.
+        """
+        if not isinstance(zone, Zone):
+            raise TypeError(f"Expected a Zone, got {type(zone).__name__}")
+        if zone.dataset is not None:
+            zone = zone._copy(None)
+        for var in zone._vars:
+            if var._values is not None and var._name not in self._var_pos:
+                self._append_variable(var._name)
+        zone._conform(self._var_names)
+        for name, aux in zone._var_aux.items():
+            if name in self._var_pos:
+                _merge_aux(self._var_auxdata(name), aux)
+        zone._var_aux = {}
+        zone._dataset = weakref.ref(self)
+        if index is None:
+            self._zones.append(zone)
+            if self._order_map is not None:
+                self._order_map[id(zone)] = len(self._zones) - 1
+        else:
+            self._zones.insert(index, zone)
+            self._zones_changed()
+        for var in zone._vars:
+            if var._data is not None:
+                self._share_add(var, appended=index is None)
+        return zone
+
+    def _release(self, zone: Zone) -> None:
+        """Detach *zone*, which keeps a copy of the variable auxiliary data."""
+        zone._var_aux = {name: aux.copy() for name, aux in self._var_aux.items() if aux}
+        for var in zone._vars:
+            if var._data is not None:
+                self._share_remove(var, var._data)
+        zone._dataset = None
+        self._zones_changed()
+
+    # -- Which zones hold the same array -----------------------------------------------
+    #
+    # Zones share an array by holding the same object, so the dataset keeps, for each
+    # array and variable name, the variables that hold it. That answers whether and
+    # how a variable is shared without looking at every zone. The entries follow
+    # every assignment of an array (Variable._values) and the attaching and releasing
+    # of zones, and are made again after a variable is renamed or removed.
+
+    def _zones_changed(self) -> None:
+        """Forget the order of the zones, which a change of the zone list alters."""
+        self._order_map = None
+        self._zone_epoch += 1
+
+    def _order(self) -> dict[int, int]:
+        """Return the index of each zone of the dataset, by ``id``."""
+        order = self._order_map
+        if order is None:
+            order = self._order_map = {id(z): i for i, z in enumerate(self._zones)}
+        return order
+
+    def _share_add(self, var: Variable, appended: bool = False) -> None:
+        """Record that *var*, of a zone of this dataset, holds its array.
+
+        *appended* says the zone is the last one, so it cannot be a first holder.
+        """
+        key = (id(var._data), var._name)
+        group = self._shares.get(key)
+        if group is None:
+            group = self._shares[key] = _Share()
+            group.first, group.epoch = var, self._zone_epoch
+        else:
+            first = group.first
+            if first is not None and group.epoch == self._zone_epoch and not appended:
+                zone, first_zone = var.zone, first.zone
+                order = self._order()
+                if (
+                    zone is not None
+                    and first_zone is not None
+                    and order.get(id(zone), -1) < order.get(id(first_zone), -1)
+                ):
+                    group.first = var
+            elif first is None or group.epoch != self._zone_epoch:
+                group.first = None
+        group.members[id(var)] = var
+
+    def _share_remove(self, var: Variable, values: npt.NDArray[Any]) -> None:
+        """Record that *var* no longer holds the array *values*."""
+        key = (id(values), var._name)
+        group = self._shares.get(key)
+        if group is None:
+            return
+        group.members.pop(id(var), None)
+        if not group.members:
+            del self._shares[key]
+        elif group.first is var:
+            group.first = None
+
+    def _share_move(
+        self,
+        var: Variable,
+        old: npt.NDArray[Any] | None,
+        new: npt.NDArray[Any] | None,
+    ) -> None:
+        """Record that *var* holds *new* instead of *old*."""
+        if old is not None:
+            self._share_remove(var, old)
+        if new is not None:
+            self._share_add(var)
+
+    def _share_rebuild(self) -> None:
+        """Work out again which zones hold which arrays."""
+        self._shares = {}
+        self._zones_changed()
+        for zone in self._zones:
+            for var in zone._vars:
+                if var._data is None:
+                    continue
+                key = (id(var._data), var._name)
+                group = self._shares.get(key)
+                if group is None:
+                    group = self._shares[key] = _Share()
+                group.members[id(var)] = var
+
+    def _share_group(self, var: Variable) -> _Share | None:
+        """Return the holders of the array of *var*, ``None`` if no other zone has it."""
+        values = var._data
+        if values is None:
+            return None
+        key = (id(values), var._name)
+        group = self._shares.get(key)
+        if group is None or id(var) not in group.members:
+            # Not recorded, so something changed that was not followed
+            self._share_rebuild()
+            group = self._shares.get(key)
+            if group is None:
+                return None
+        return group if len(group.members) > 1 else None
+
+    def _share_role(self, var: Variable) -> str | None:
+        """Return the role of *var* in the sharing of its array.
+
+        ``"source"`` is the first zone holding the array, ``"sharer"`` a later one,
+        and ``None`` means that the array is not shared.
+        """
+        group = self._share_group(var)
+        if group is None:
+            return None
+        first = group.first
+        if first is None or group.epoch != self._zone_epoch:
+            order = self._order()
+            values = var._data
+            best, best_index = None, len(order)
+            for member in group.members.values():
+                ref = member._zone
+                zone = ref() if ref is not None else None
+                index = order.get(id(zone)) if zone is not None else None
+                if index is not None and index < best_index and member._data is values:
+                    best, best_index = member, index
+            first = group.first = best
+            group.epoch = self._zone_epoch
+        return "source" if first is var else "sharer"
+
+    def _share_zones(self, var: Variable) -> list[Zone]:
+        """Return the zones holding the array of *var*, in order, if it is shared."""
+        group = self._share_group(var)
+        if group is None:
+            return []
+        order = self._order()
+        found = [
+            (order[id(z)], z)
+            for v in group.members.values()
+            if (z := v.zone) is not None and id(z) in order and v._data is var._data
+        ]
+        found.sort(key=lambda item: item[0])
+        return [z for _, z in found] if len(found) > 1 else []
+
+    def _replace_zone(self, index: int, zone: Zone) -> None:
+        """Put *zone* in place of the zone at *index*."""
+        old = self._zones[index]
+        self._attach(zone, index)
+        del self._zones[index + 1]
+        self._release(old)
+
+    def add_zone(
+        self, zone: Zone, index: int | None = None, *, copy: bool = False
+    ) -> Zone:
+        """Add an existing zone to the dataset.
+
+        Variables that hold data in the zone and are new to the dataset are created
+        passive in the other zones, and variables the zone lacks are passive in it.
+        A passive variable of the zone that the dataset does not have is left
+        behind. A zone that belongs to a dataset stays there, a copy referencing the
+        same arrays is added, so zones of several datasets can be combined without
+        copying data.
+
+        Args:
+            zone: The zone to add.
+            index: 0-based position to insert at. Defaults to the end.
+            copy: Add a copy that owns its arrays and leave *zone* as it is.
+
+        Returns:
+            The zone of this dataset, *zone* itself unless it was copied or belonged
+            to a dataset.
+        """
+        if copy and isinstance(zone, Zone):
+            zone = zone.copy(deep=True)
+        if index is not None:
+            # Inserting at the end is allowed, as for a list
+            count = len(self._zones)
+            index = count if index == count else _as_index(index, count, "zone")
+        return self._attach(zone, index)
+
+    def _create_zone(
+        self,
+        title: str | None,
+        zone_type: ZoneType,
+        data: Mapping[str, npt.ArrayLike | Variable | None] | None,
+        **options: Any,
+    ) -> Zone:
+        """Build a zone with a default title and add it to the dataset.
+
+        Returns:
+            The new zone.
+        """
+        if title is None:
+            title = f"Zone {len(self._zones) + 1}"
+        return self._attach(Zone(title, zone_type, data, **options))
+
+    @staticmethod
+    def _creation_type(
+        zone_type: ZoneType | str, allowed: frozenset[ZoneType], method: str
+    ) -> ZoneType:
+        """Return *zone_type* if *method* creates it.
+
+        Raises:
+            ValueError: If the type is unknown, or another method creates it.
+        """
+        kind = as_zone_type(zone_type)
+        if kind in allowed:
+            return kind
+        if kind is ZoneType.ORDERED:
+            use = "create_ordered_zone"
+        elif kind in CLASSIC_FE_TYPES:
+            use = "create_fe_zone"
+        elif kind is ZoneType.FEMIXED:
+            use = "create_femixed_zone"
+        else:
+            use = "create_poly_zone"
+        raise ValueError(f"{kind.name} zones are created with {use}, not {method}.")
+
+    def create_ordered_zone(
+        self,
+        *,
+        title: str | None = None,
+        data: Mapping[str, npt.ArrayLike | Variable | None] | None = None,
+        dimensions: Sequence[int] | None = None,
+        locations: Mapping[str, ValueLocation | str] | None = None,
+        solution_time: float = 0.0,
+        strand_id: int = 0,
+        aux: Mapping[str, Any] | None = None,
+    ) -> Zone:
+        """Create an ordered (I, J, K) zone in the dataset.
+
+        The zone is uninitialized when neither *dimensions* nor a nodal array is
+        given. The first nodal array or :meth:`~tecio.Zone.initialize` then sets the
+        dimensions.
+
+        Args:
+            title: Zone title. Defaults to ``"Zone {n}"``, counting from 1.
+            data: Variables as ``{name: values}``. A name the dataset does not have is
+                added to it.
+            dimensions: Nodal dimensions, 1 to 3 positive integers.
+            locations: Value location of the variables named, ``"nodal"`` or
+                ``"cell_centered"``. The others are inferred from their shape.
+            solution_time: Solution time of the zone.
+            strand_id: Strand ID of the zone, 0 for a static zone.
+            aux: Auxiliary data of the zone.
+
+        Returns:
+            The new zone.
+
+        Raises:
+            ValueError: If *dimensions* are malformed, or an array does not fit them.
+        """
+        return self._create_zone(
+            title,
+            ZoneType.ORDERED,
+            data,
+            locations=locations,
+            dimensions=dimensions,
+            solution_time=solution_time,
+            strand_id=strand_id,
+            aux=aux,
+        )
+
+    def create_fe_zone(
+        self,
+        *,
+        zone_type: ZoneType | str,
+        node_map: npt.ArrayLike | None = None,
+        num_nodes: int | None = None,
+        num_elements: int | None = None,
+        title: str | None = None,
+        data: Mapping[str, npt.ArrayLike | Variable | None] | None = None,
+        locations: Mapping[str, ValueLocation | str] | None = None,
+        face_neighbors: npt.ArrayLike | None = None,
+        face_neighbor_mode: FaceNeighborMode | None = None,
+        solution_time: float = 0.0,
+        strand_id: int = 0,
+        aux: Mapping[str, Any] | None = None,
+    ) -> Zone:
+        """Create a finite-element zone of one cell type in the dataset.
+
+        Give the *node_map*, or the counts *num_nodes* and *num_elements* to assign
+        it later with ``zone.node_map = ...``. The counts fix the shape of every
+        array, so the arrays are checked on assignment, and a node map assigned later
+        is checked against them. Without a node map the zone has no connectivity
+        yet, and can not be converted or written until it has.
+
+        Args:
+            zone_type: FELINESEG, FETRIANGLE, FEQUADRILATERAL, FETETRAHEDRON or
+                FEBRICK.
+            node_map: 0-based node indices ``(num_elements, nodes_per_cell)``.
+            num_nodes: Number of nodes. Defaults to one more than the largest index
+                in *node_map*.
+            num_elements: Number of cells. Must match *node_map* when both are given.
+            title: Zone title. Defaults to ``"Zone {n}"``, counting from 1.
+            data: Variables as ``{name: values}``.
+            locations: Value location of the variables named, ``"nodal"`` or
+                ``"cell_centered"``. The others are inferred from their shape.
+            face_neighbors: Flat 0-based face-neighbor connections, needs *node_map*.
+            face_neighbor_mode: Mode of *face_neighbors*, LOCAL_ONE_TO_ONE if omitted.
+            solution_time: Solution time of the zone.
+            strand_id: Strand ID of the zone, 0 for a static zone.
+            aux: Auxiliary data of the zone.
+
+        Returns:
+            The new zone.
+
+        Raises:
+            ValueError: If *zone_type* is not a classic finite-element type, neither
+                the node map nor the counts are given, or they disagree.
+        """
+        kind = self._creation_type(zone_type, CLASSIC_FE_TYPES, "create_fe_zone")
+        return self._create_zone(
+            title,
+            kind,
+            data,
+            locations=locations,
+            node_map=node_map,
+            num_nodes=num_nodes,
+            num_elements=num_elements,
+            face_neighbors=face_neighbors,
+            face_neighbor_mode=face_neighbor_mode,
+            solution_time=solution_time,
+            strand_id=strand_id,
+            aux=aux,
+        )
+
+    def create_femixed_zone(
+        self,
+        *,
+        cell_shapes: Sequence[FeCellShape | int | str] | None = None,
+        node_maps: Sequence[npt.ArrayLike] | None = None,
+        num_nodes: int | None = None,
+        num_elements: int | None = None,
+        title: str | None = None,
+        data: Mapping[str, npt.ArrayLike | Variable | None] | None = None,
+        locations: Mapping[str, ValueLocation | str] | None = None,
+        solution_time: float = 0.0,
+        strand_id: int = 0,
+        aux: Mapping[str, Any] | None = None,
+    ) -> Zone:
+        """Create a FEMIXED zone of up to 16 sections of one cell shape each.
+
+        Give the sections, *cell_shapes* with *node_maps*, or the counts *num_nodes*
+        and *num_elements* (over all sections) to assign them later with
+        :meth:`~tecio.Zone.set_sections`. See :meth:`create_fe_zone`.
+
+        Args:
+            cell_shapes: A cell shape for each section, all of the same dimension.
+            node_maps: 0-based node indices ``(cells, nodes_per_cell)`` of each
+                section.
+            num_nodes: Number of nodes. Defaults to one more than the largest index.
+            num_elements: Number of cells over all sections. Must match the sections
+                when they are given.
+            title: Zone title. Defaults to ``"Zone {n}"``, counting from 1.
+            data: Variables as ``{name: values}``.
+            locations: Value location of the variables named, ``"nodal"`` or
+                ``"cell_centered"``. The others are inferred from their shape.
+            solution_time: Solution time of the zone.
+            strand_id: Strand ID of the zone, 0 for a static zone.
+            aux: Auxiliary data of the zone.
+
+        Returns:
+            The new zone.
+
+        Raises:
+            ValueError: If neither the sections nor the counts are given, or the
+                sections are malformed or disagree with the counts.
+        """
+        return self._create_zone(
+            title,
+            ZoneType.FEMIXED,
+            data,
+            locations=locations,
+            cell_shapes=cell_shapes,
+            node_maps=node_maps,
+            num_nodes=num_nodes,
+            num_elements=num_elements,
+            solution_time=solution_time,
+            strand_id=strand_id,
+            aux=aux,
+        )
+
+    def create_poly_zone(
+        self,
+        *,
+        zone_type: ZoneType | str,
+        face_nodes: npt.ArrayLike | None = None,
+        face_node_counts: npt.ArrayLike | None = None,
+        face_left_elements: npt.ArrayLike | None = None,
+        face_right_elements: npt.ArrayLike | None = None,
+        num_nodes: int | None = None,
+        num_elements: int | None = None,
+        num_faces: int | None = None,
+        boundary_connection_counts: npt.ArrayLike | None = None,
+        boundary_connection_elements: npt.ArrayLike | None = None,
+        boundary_connection_zones: npt.ArrayLike | None = None,
+        title: str | None = None,
+        data: Mapping[str, npt.ArrayLike | Variable | None] | None = None,
+        locations: Mapping[str, ValueLocation | str] | None = None,
+        solution_time: float = 0.0,
+        strand_id: int = 0,
+        aux: Mapping[str, Any] | None = None,
+    ) -> Zone:
+        """Create a FEPOLYGON or FEPOLYHEDRON zone in the dataset.
+
+        Give the faces, or the counts *num_nodes*, *num_elements* and *num_faces* to
+        assign them later with :meth:`~tecio.Zone.set_faces`. See
+        :meth:`create_fe_zone`.
+
+        Args:
+            zone_type: FEPOLYGON or FEPOLYHEDRON.
+            face_nodes: Flat 0-based node indices of all faces, in face order.
+            face_node_counts: Number of nodes of each face. Required for
+                FEPOLYHEDRON when the faces are given.
+            face_left_elements: Element on the left of each face.
+            face_right_elements: Element on the right of each face, -1 for none.
+            num_nodes: Number of nodes. Defaults to one more than the largest index.
+            num_elements: Number of cells. Defaults to one more than the largest
+                element index.
+            num_faces: Number of faces. Must match the faces when they are given.
+            boundary_connection_counts: Connections of each boundary face.
+            boundary_connection_elements: Neighbor element of every connection.
+            boundary_connection_zones: Zone of every connection.
+            title: Zone title. Defaults to ``"Zone {n}"``, counting from 1.
+            data: Variables as ``{name: values}``.
+            locations: Value location of the variables named, ``"nodal"`` or
+                ``"cell_centered"``. The others are inferred from their shape.
+            solution_time: Solution time of the zone.
+            strand_id: Strand ID of the zone, 0 for a static zone.
+            aux: Auxiliary data of the zone.
+
+        Returns:
+            The new zone.
+
+        Raises:
+            ValueError: If *zone_type* is not a poly type, neither the faces nor the
+                counts are given, or they disagree.
+        """
+        kind = self._creation_type(zone_type, POLY_TYPES, "create_poly_zone")
+        return self._create_zone(
+            title,
+            kind,
+            data,
+            locations=locations,
+            num_nodes=num_nodes,
+            num_elements=num_elements,
+            num_faces=num_faces,
+            face_nodes=face_nodes,
+            face_node_counts=face_node_counts,
+            face_left_elements=face_left_elements,
+            face_right_elements=face_right_elements,
+            boundary_connection_counts=boundary_connection_counts,
+            boundary_connection_elements=boundary_connection_elements,
+            boundary_connection_zones=boundary_connection_zones,
+            solution_time=solution_time,
+            strand_id=strand_id,
+            aux=aux,
+        )
+
+    def pop_zone(self, zone: int | str = -1) -> Zone:
+        """Remove and return a zone, by default the last one.
+
+        Zones that shared data or connectivity with it keep theirs.
+
+        Args:
+            zone: 0-based index or title (the first zone with that title).
+
+        Returns:
+            The removed zone, which belongs to no dataset and can be added to one.
+
+        Raises:
+            KeyError: If no zone has the title *zone*.
+        """
+        if isinstance(zone, str):
+            index = next(
+                (i for i, z in enumerate(self._zones) if z._title == zone), None
+            )
+            if index is None:
+                raise KeyError(f"No zone titled {zone!r}.")
+        else:
+            index = _as_index(zone, len(self._zones), "zone")
+        popped = self._zones.pop(index)
+        self._release(popped)
+        return popped
+
+    def delete_zones(self, zones: Iterable[int | str] | int | str) -> None:
+        """Remove zones from the dataset.
+
+        Zones that shared data or connectivity with a removed zone keep theirs.
+
+        Args:
+            zones: 0-based indices or titles, a title removes every zone of that
+                title.
+
+        Raises:
+            TypeError: If *zones* is ``None``.
+        """
+        if zones is None:
+            raise TypeError("delete_zones() needs the zones to remove.")
+        for index in sorted(set(self._zone_indices(zones)), reverse=True):
+            self._release(self._zones.pop(index))
+
+    # -- Variables ---------------------------------------------------------------------
+
+    @property
+    def variable_names(self) -> _DatasetVariables:
+        """Variable names of the dataset, in order."""
+        return _DatasetVariables(self)
+
+    @property
+    def num_vars(self) -> int:
+        """Number of variables in the dataset."""
+        return len(self._var_names)
+
+    def _var_index(self, key: int | str) -> int:
+        """Return the 0-based index of the variable *key*, a name or an index.
+
+        Raises:
+            KeyError: If no variable has the name *key*.
+        """
+        if isinstance(key, str):
+            try:
+                return self._var_pos[key]
+            except KeyError:
+                raise KeyError(
+                    f"No variable named {key!r}. Available: {self._var_names}"
+                ) from None
+        return _as_index(key, len(self._var_names), "variable")
+
+    def _var_indices(self, variables: VariableKeys) -> list[int]:
+        """Return the 0-based indices of the variables selected by *variables*."""
+        if variables is None:
+            return list(range(len(self._var_names)))
+        if isinstance(variables, (str, int)):
+            return [self._var_index(variables)]
+        if isinstance(variables, np.integer):
+            return [self._var_index(int(variables))]
+        return [self._var_index(key) for key in variables]
+
+    def _reindex(self) -> None:
+        """Rebuild the name to index table after the variable names changed."""
+        self._var_pos.clear()
+        self._var_pos.update((name, i) for i, name in enumerate(self._var_names))
+
+    def _append_variable(self, name: str) -> None:
+        """Add variable *name*, passive in every zone."""
+        self._var_pos[name] = len(self._var_names)
+        self._var_names.append(name)
+        for zone in self._zones:
+            zone._vars = [*zone._vars, Variable._passive(name, weakref.ref(zone))]
+            zone._varlist = None
+
+    def _ensure_variable(self, name: str) -> None:
+        """Add variable *name* unless the dataset has it."""
+        if name not in self._var_pos:
+            self._append_variable(name)
+
+    def _var_auxdata(self, name: str) -> AuxData:
+        """Return the auxiliary data of variable *name*, created on first use."""
+        aux = self._var_aux.get(name)
+        if aux is None:
+            aux = self._var_aux[name] = AuxData()
+        return aux
+
+    @property
+    def var_auxdata(self) -> list[AuxData]:
+        """Per-variable auxiliary data, 0-based."""
+        return [self._var_auxdata(name) for name in self._var_names]
+
+    def get_var_auxdata(self, variable: int | str) -> AuxData:
+        """Return auxiliary data for a variable, by 0-based index or name."""
+        return self._var_auxdata(self._var_names[self._var_index(variable)])
+
+    def add_variable(
+        self,
+        name: str,
+        values: Any = None,
+        func: Callable[[Any], Any] | None = None,
+        *,
+        location: ValueLocation
+        | str
+        | Sequence[ValueLocation | str | None]
+        | None = None,
+        dtype: npt.DTypeLike | Sequence[npt.DTypeLike] | None = None,
+        zones: ZoneKeys = None,
+        aux: Mapping[str, Any] | None = None,
+        ignore_divide_by_zero: bool | None = None,
+    ) -> None:
+        """Add a variable, from values or computed from the other variables.
+
+        Without *values* and *func* the variable is passive in every zone, assign
+        its data zone by zone with ``ds.zones[i][name] = values``. Data is never
+        overwritten: the variable must be new, or passive in every zone chosen with
+        *zones*. All zones are computed before any is changed, so a failure leaves
+        the dataset as it was.
+
+        Args:
+            name: Name of the variable.
+            values: A number or array, given to every zone. An array must fit each
+                zone. A list or tuple holds one entry per zone, an array, a number
+                or a passive variable. A callable is taken as *func*.
+            func: Called as ``func(zone)`` for every zone and returns the values of
+                the zone: an array, a number, or a passive variable. With
+                *location*, the zone it gets converts the variables it reads to
+                that location, as the mean of the nodes or the cells around.
+                Passive variables make the result passive.
+            location: ``"nodal"`` or ``"cell"``, one for all zones or a sequence with
+                one per zone. By default the location comes from the values.
+            dtype: Data type, one for all zones or a sequence with one per zone. By
+                default a number gives ``float32`` and an array keeps its type.
+            zones: Zones to fill, 0-based indices or titles. Defaults to all.
+            aux: Variable-level auxiliary data.
+            ignore_divide_by_zero: Clamp divisions by zero in *func*, see
+                :func:`~tecio.ignore_divide_by_zero`. ``None`` is ``False``.
+
+        Raises:
+            ValueError: If the variable has data in a zone chosen, if both *values*
+                and *func* are given, or if a result does not fit its zone.
+            TypeError: If *func* returns ``None``.
+
+        Example:
+            >>> ds.add_variable("speed", lambda z: np.hypot(z["u"], z["v"]))
+            >>> ds.add_variable(
+            ...     "cell_p", lambda z: z["p"] * 2, location="cell", zones=["wing"]
+            ... )
+        """
+        if callable(values):
+            if func is not None:
+                raise ValueError("Pass values or func, not both.")
+            values, func = None, values
+        if values is not None and func is not None:
+            raise ValueError("Pass values or func, not both.")
+        check_name(name)
+        exists = name in self._var_pos
+        if values is None and func is None:
+            if exists:
+                raise ValueError(f"Variable {name!r} already exists.")
+            self._append_variable(name)
+            self._set_aux(name, aux)
+            return
+
+        targets = [self._zones[i] for i in self._zone_indices(zones)]
+        count = len(targets)
+        if exists:
+            position = self._var_pos[name]
+            have = [z._title for z in targets if z._vars[position]._values is not None]
+            if have:
+                raise ValueError(
+                    f"Variable {name!r} has data in zone(s) {', '.join(map(repr, have))}"
+                    ", which add_variable does not overwrite. Choose other zones, or "
+                    "assign with ds.zones[i][name] = values."
+                )
+        if isinstance(values, (list, tuple)) and len(values) != count:
+            raise ValueError(
+                f"values has {len(values)} entries for {count} zones. Pass an array "
+                "for one array given to every zone."
+            )
+        locations = _per_zone(location, count, "location", (str, ValueLocation))
+        dtypes = _per_zone(dtype, count, "dtype", (str, type, np.dtype))
+
+        plans: list[_Plan | None] = []
+        held: dict[int, tuple[tuple[int, int, int], str]] = {}
+        clamp = bool(ignore_divide_by_zero)
+        grid = set(self.grid)
+        for i, zone in enumerate(targets):
+            where = None if locations[i] is None else as_value_location(locations[i])
+            if func is not None:
+                source = zone if where is None else ZoneView(zone, where, "average")
+                if clamp:
+                    with clamp_division(dtypes[i]):
+                        result = func(source)
+                else:
+                    result = func(source)
+            else:
+                result = values[i] if isinstance(values, (list, tuple)) else values
+            if result is None:
+                raise TypeError(f"func returned None for zone {zone._title!r}.")
+            if isinstance(result, PassiveVariable) or (
+                isinstance(result, Variable) and result._values is None
+            ):
+                plans.append(None)
+                continue
+            item = zone._prepare(name, result, where, dtypes[i])
+            plan = zone._plan_values({name: item})
+            array, kind = plan.values[name]
+            if kind is ValueLocation.CELL_CENTERED and name in grid:
+                raise ValueError(f"Grid variable {name!r} must stay nodal.")
+            # One array given to several zones is shared, so they need one shape
+            dims = plan.dims or zone._dims
+            if dims is not None and array.ndim:
+                first = held.setdefault(id(array), (dims, zone._title))
+                if first[0] != dims:
+                    raise ValueError(
+                        f"One array was given to zones {first[1]!r} and "
+                        f"{zone._title!r}, which have dimensions {first[0]} and "
+                        f"{dims}. Shared variables need identical dimensions."
+                    )
+            plans.append(plan)
+
+        if not exists:
+            self._append_variable(name)
+        position = self._var_pos[name]
+        for zone, plan in zip(targets, plans, strict=True):
+            if plan is not None:
+                zone._commit(plan)
+        self._set_aux(name, aux)
+
+    def _set_aux(self, name: str, aux: Mapping[str, Any] | None) -> None:
+        if aux:
+            self._var_auxdata(name).update(aux)
+
+    def set_passive(self, variables: VariableKeys, zones: ZoneKeys = None) -> None:
+        """Make variables passive, the only way to drop the data of a variable.
+
+        Zones that share the data keep it, and a variable that is passive already is
+        left as it is.
+
+        Args:
+            variables: Variables to make passive, names or 0-based indices.
+            zones: Zones to change, 0-based indices or titles. Defaults to all.
+
+        Example:
+            >>> ds.set_passive(["p", "t"], zones=["inlet"])
+        """
+        indices = self._var_indices(variables)
+        for zone_index in self._zone_indices(zones):
+            zone = self._zones[zone_index]
+            for index in indices:
+                zone._vars[index].set_passive()
+
+    def rename_variable(self, variable: int | str, name: str) -> None:
+        """Rename a variable in every zone.
+
+        Args:
+            variable: 0-based index or current name.
+            name: New name.
+
+        Raises:
+            ValueError: If another variable has the new name.
+        """
+        index = self._var_index(variable)
+        old = self._var_names[index]
+        if check_name(name) == old:
+            return
+        if name in self._var_pos:
+            raise ValueError(f"Variable {name!r} already exists.")
+        self._var_names[index] = name
+        self._reindex()
+        aux = self._var_aux.pop(old, None)
+        if aux is not None:
+            self._var_aux[name] = aux
+        for keyword, ref in self._ref_vars.items():
+            if ref == old:
+                self._ref_vars[keyword] = name
+        for zone in self._zones:
+            zone._vars[index]._name = name
+            zone._varlist = None
+        self._share_rebuild()
+
+    def pop_variable(self, variable: int | str = -1) -> list[Variable]:
+        """Remove a variable from every zone and return it.
+
+        Args:
+            variable: 0-based index or name. Defaults to the last variable.
+
+        Returns:
+            The removed variable of every zone, in zone order. They belong to no
+            zone and share the auxiliary data of the variable.
+        """
+        index = self._var_index(variable)
+        name = self._var_names.pop(index)
+        self._reindex()
+        aux = self._var_aux.pop(name, None)
+        for keyword in [k for k, ref in self._ref_vars.items() if ref == name]:
+            del self._ref_vars[keyword]
+        popped: list[Variable] = []
+        for zone in self._zones:
+            variables = list(zone._vars)
+            var = variables.pop(index)
+            zone._vars = variables
+            zone._varlist = None
+            var._zone = None
+            var._aux = aux
+            popped.append(var)
+        self._share_rebuild()
+        return popped
+
+    def delete_variables(self, variables: Iterable[int | str] | int | str) -> None:
+        """Remove variables from every zone.
+
+        The grid and the reference variables forget a removed variable.
+
+        Args:
+            variables: 0-based indices or names.
+
+        Raises:
+            TypeError: If *variables* is ``None``.
+        """
+        if variables is None:
+            raise TypeError("delete_variables() needs the variables to remove.")
+        for index in sorted(set(self._var_indices(variables)), reverse=True):
+            self.pop_variable(index)
+
+    def reorder_variables(self, order: Iterable[int | str]) -> None:
+        """Put the variables in a new order.
+
+        Args:
+            order: 0-based indices or names. Variables that are not listed follow
+                in their current order.
+
+        Raises:
+            ValueError: If a variable is listed twice.
+        """
+        listed = self._var_indices(list(order))
+        if len(set(listed)) != len(listed):
+            raise ValueError("A variable is listed more than once.")
+        chosen = set(listed)
+        permutation = listed + [
+            i for i in range(len(self._var_names)) if i not in chosen
+        ]
+        self._var_names[:] = [self._var_names[i] for i in permutation]
+        self._reindex()
+        for zone in self._zones:
+            zone._vars = [zone._vars[i] for i in permutation]
+            zone._varlist = None
+
+    # -- Grid, reference variables and reference constants -----------------------------
+
+    def _set_reference_variables(
+        self, variables: Mapping[str, int | str | None]
+    ) -> None:
+        """Assign variables by keyword, ``None`` unsets one."""
+        # Resolve everything first, so a bad key changes nothing
+        self._update_reference(
+            variables={
+                keyword: None if var is None else self._var_names[self._var_index(var)]
+                for keyword, var in variables.items()
+            }
+        )
+
+    def set_grid(
+        self,
+        x: int | str | None = None,
+        y: int | str | None = None,
+        z: int | str | None = None,
+    ) -> None:
+        """Set the grid coordinate variables, which also sets the dimension.
+
+        Written as the ``Common.XVar``, ``Common.YVar`` and ``Common.ZVar`` dataset
+        auxiliary data, which Tecplot 360 uses to assign the axes. The assignment
+        replaces the previous one, an omitted coordinate is unset.
+
+        Args:
+            x: Name or 0-based index of the X variable.
+            y: Name or 0-based index of the Y variable.
+            z: Name or 0-based index of the Z variable.
+
+        Example:
+            >>> ds.set_grid(x="X", y="Y")
+            >>> ds.grid
+            ('X', 'Y')
+        """
+        self._set_reference_variables({"x": x, "y": y, "z": z})
+
+    @property
+    def grid(self) -> tuple[str, ...]:
+        """Names of the grid variables set with :meth:`set_grid`, in X, Y, Z order."""
+        return tuple(self._ref_vars[k] for k in GRID_VARIABLES if k in self._ref_vars)
+
+    @property
+    def dimension(self) -> int:
+        """Number of grid variables set with :meth:`set_grid`, 0 if none."""
+        return len(self.grid)
+
+    @property
+    def units(self) -> VariableMeta:
+        """Units of the variables, a mutable mapping of name or index to a string.
+
+        Metadata only, nothing converts or checks the strings and no operation
+        changes them. They are variable auxiliary data under ``Units``, and are
+        written with the file. ``repr(ds.units)`` is a table with the Tecplot
+        dynamic text string of each, ``&(AUXVAR[n]:Units)``.
+
+        Example:
+            >>> ds.units["p"] = "Pa"
+            >>> ds.units.update({"x": "m", 3: "K"})
+        """
+        return VariableMeta(self, UNITS_KEY)
+
+    @property
+    def labels(self) -> VariableMeta:
+        """Labels of the variables, a mutable mapping of name or index to a string.
+
+        Like :attr:`units`, stored under the variable auxiliary data ``Label``.
+
+        Example:
+            >>> ds.labels["p"] = "Static pressure"
+        """
+        return VariableMeta(self, LABEL_KEY)
+
+    @property
+    def reference(self) -> DatasetReference:
+        """The reference state: variables, constants and properties, read-only.
+
+        ``ds.reference.variable``, ``ds.reference.constant`` and
+        ``ds.reference.property`` are mappings. Set them with
+        :meth:`set_reference_variable`, :meth:`set_reference_constant` and
+        :meth:`set_reference_property`. ``repr(ds.reference)`` is a table of what is
+        set and how it is written, ``ds.reference.available()`` lists what can be
+        set.
+        """
+        return DatasetReference(self)
+
+    def _nondim_state(
+        self, name: str, zones: Sequence[Zone] | None = None
+    ) -> NondimState | None:
+        """Return the nondimensional state of variable *name*, ``None`` if dimensional.
+
+        The state belongs to the arrays, so it is the one all arrays of the variable
+        in *zones* (default all zones) have. Zones without data of their own count
+        for nothing.
+
+        Raises:
+            ValueError: If the variable is nondimensional in some zones and not in
+                others, or with different scales.
+        """
+        return self._nondim_info(name, zones)[0]
+
+    def _nondim_info(
+        self, name: str, zones: Sequence[Zone] | None = None
+    ) -> tuple[NondimState | None, bool]:
+        """Return the state of variable *name*, and whether *zones* have data for it.
+
+        A variable that is passive in every zone has no state to match.
+
+        Raises:
+            ValueError: As :meth:`_nondim_state`.
+        """
+        position = self._var_pos[name]
+        found: dict[NondimState | None, str] = {}
+        for zone in self._zones if zones is None else zones:
+            values = zone._vars[position]._values
+            if values is not None:
+                found.setdefault(get_state(values), zone.title)
+        if len(found) > 1:
+            where = "; ".join(
+                f"{_describe_state(state)} in zone {title!r}"
+                for state, title in found.items()
+            )
+            raise ValueError(
+                f"Variable {name!r} is not in one state: {where}. Make the zones "
+                "match first, for example by setting data that is dimensional or "
+                "nondimensional in every zone."
+            )
+        return next(iter(found), None), bool(found)
+
+    @property
+    def _nondim(self) -> dict[str, NondimState]:
+        """The state of the variables that are nondimensional in every zone."""
+        states: dict[str, NondimState] = {}
+        for name in self._var_names:
+            try:
+                state = self._nondim_state(name)
+            except ValueError:
+                continue
+            if state is not None:
+                states[name] = state
+        return states
+
+    def _check_nondim(
+        self, incoming: Mapping[str, tuple[NondimState | None, bool]]
+    ) -> None:
+        """Raise if a variable that exists here has another nondimensional state.
+
+        Args:
+            incoming: For each variable to add, its state and whether it has data.
+                A variable without data on either side has no state to match.
+
+        Raises:
+            ValueError: If the states of a variable differ, or one is nondimensional
+                and the other is not.
+        """
+        for name, (state, has_data) in incoming.items():
+            if name not in self._var_pos or not has_data:
+                continue
+            have, here = self._nondim_info(name)
+            if here and have != state:
+                raise ValueError(
+                    f"Variable {name!r} is {_describe_state(have)} here and "
+                    f"{_describe_state(state)} in the data to add. Make them match "
+                    "first with nondimensionalize() or redimensionalize()."
+                )
+
+    def _update_reference(
+        self,
+        variables: Mapping[str, str | None] | None = None,
+        constants: Mapping[str, float | None] | None = None,
+        properties: Mapping[str, ReferenceValue | None] | None = None,
+    ) -> None:
+        """Set and unset reference items together, nothing changes if one is bad.
+
+        A compressible-only item sets ``incompressible`` to False if it is not set,
+        and warns if it is True.
+        """
+        new_vars, new_consts, new_props = (
+            dict(self._ref_vars),
+            dict(self._ref_consts),
+            dict(self._ref_props),
+        )
+        for key, name in (variables or {}).items():
+            if name is None:
+                new_vars.pop(key, None)
+            else:
+                new_vars[key] = name
+        for key, number in (constants or {}).items():
+            if number is None:
+                new_consts.pop(key, None)
+            else:
+                new_consts[key] = number
+        for key, item in (properties or {}).items():
+            if item is None:
+                new_props.pop(key, None)
+            else:
+                new_props[key] = item
+        if (
+            "incompressible" not in (properties or {})
+            and "incompressible" not in new_props
+            and has_compressible(new_vars, new_consts)
+        ):
+            new_props["incompressible"] = False
+        self._ref_vars, self._ref_consts, self._ref_props = (
+            new_vars,
+            new_consts,
+            new_props,
+        )
+        warn_incompressible(new_vars, new_consts, new_props, 4)
+
+    def set_reference_variable(self, **variables: int | str | None) -> None:
+        """Name the variables that hold the quantities Tecplot 360 looks for.
+
+        Each keyword takes a variable name or 0-based index. ``None`` unsets it,
+        keywords that are not given keep their variable. All are set together, so
+        one bad keyword changes nothing. They are written as the ``Common.*Var``
+        dataset auxiliary data, as 1-based variable numbers. Of ``pressure``,
+        ``temperature``, ``density``, ``stagnation_energy`` and ``mach_number`` a file
+        holds two, see :attr:`reference`.
+
+        Args:
+            **variables: Any of ``u``, ``v``, ``w`` (vector components), ``c``,
+                ``pressure``, ``temperature``, ``density``, ``stagnation_energy``,
+                ``mach_number``, ``specific_heat``, ``gas_constant``, ``gamma``,
+                ``viscosity``, ``conductivity``, ``turbulent_kinetic_energy``,
+                ``turbulent_dissipation_rate``, ``turbulent_frequency``,
+                ``turbulent_viscosity`` and ``turbulent_dynamic_viscosity``.
+
+        Raises:
+            TypeError: If a keyword is not one of the above.
+            KeyError: If a variable is not in the dataset.
+
+        Example:
+            >>> ds.set_reference_variable(pressure="p", u=3, v=4, w=5)
+            >>> ds.reference.variable["u"]
+            'U'
+        """
+        unknown = [k for k in variables if k not in REFERENCE_VARIABLES]
+        if unknown:
+            hint = ""
+            if set(unknown) & set(GRID_VARIABLES):
+                hint = " Use set_grid() for the grid variables."
+            elif set(unknown) & set(CONSTANTS):
+                hint = " Use set_reference_constant() for constant values."
+            elif set(unknown) & set(PROPERTIES):
+                hint = " Use set_reference_property() for flags and settings."
+            raise TypeError(
+                f"Unknown reference variables {unknown}.{hint} "
+                f"Available: {list(REFERENCE_VARIABLES)}"
+            )
+        resolved = {
+            keyword: None if var is None else self._var_names[self._var_index(var)]
+            for keyword, var in variables.items()
+        }
+        self._update_reference(variables=resolved)
+
+    def set_reference_constant(self, **constants: float | None) -> None:
+        """Set the constants Tecplot 360 looks for, such as the ratio of specific heats.
+
+        ``None`` unsets a constant, keywords that are not given keep their value. All
+        are set together, so one bad keyword changes nothing. They are written as the
+        ``Common.*`` dataset auxiliary data. ``density`` is written as
+        ``Common.ReferenceDensity``, or as ``Common.Density`` if the ``incompressible``
+        property is True, and the other way around when that changes.
+        ``mach_number`` and ``speed_of_sound`` only apply to compressible flow: they
+        set ``incompressible`` to False if it is not set, and warn if it is True.
+
+        Args:
+            **constants: Numbers: ``pressure``, ``temperature``, ``density``,
+                ``speed_of_sound``, ``mach_number``, ``u``, ``v``, ``w``,
+                ``angle_of_attack``, ``gamma``, ``gas_constant``, ``specific_heat``,
+                ``viscosity`` and ``conductivity``. The reference velocity is
+                ``u``, ``v`` and ``w``; ``Common.ReferenceW`` is an extension of this
+                library, Tecplot 360 treats it as plain auxiliary data.
+
+        Raises:
+            TypeError: If a keyword is not one of the above, or a value is not a
+                number.
+
+        Example:
+            >>> ds.set_reference_constant(gamma=1.4, pressure=101325.0)
+            >>> ds.reference.constant["gamma"]
+            1.4
+        """
+        unknown = [k for k in constants if k not in CONSTANTS]
+        if unknown:
+            hint = ""
+            if set(unknown) & set(PROPERTIES):
+                hint = " Use set_reference_property() for flags and settings."
+            elif any(k.startswith("reference_") for k in unknown):
+                hint = " The reference_ prefix is dropped: pressure, not reference_pressure."
+            raise TypeError(
+                f"Unknown reference constants {unknown}.{hint} "
+                f"Available: {list(CONSTANTS)}"
+            )
+        resolved = {
+            keyword: None
+            if value is None
+            else float(coerce_value(keyword, float, value))
+            for keyword, value in constants.items()
+        }
+        self._update_reference(constants=resolved)
+
+    def set_reference_property(self, **properties: bool | float | str | None) -> None:
+        """Set the flags and settings Tecplot 360 looks for.
+
+        ``None`` unsets a property, keywords that are not given keep their value. All
+        are set together, so one bad keyword changes nothing. Changing
+        ``incompressible`` changes the name ``density`` is written under, see
+        :meth:`set_reference_constant`.
+
+        Args:
+            **properties: Booleans: ``incompressible``, ``axisymmetric`` and
+                ``vector_vars_are_velocity``. Numbers: ``axis_value``. Strings:
+                ``axis_of_symmetry`` (``"X"`` or ``"Y"``) and
+                ``transient_zone_visibility``.
+
+        Raises:
+            TypeError: If a keyword is not one of the above, or a value is not of
+                its type.
+            ValueError: If ``axis_of_symmetry`` is not ``"X"`` or ``"Y"``.
+
+        Example:
+            >>> ds.set_reference_property(incompressible=True)
+        """
+        unknown = [k for k in properties if k not in PROPERTIES]
+        if unknown:
+            hint = ""
+            if set(unknown) & set(CONSTANTS):
+                hint = " Use set_reference_constant() for numbers."
+            raise TypeError(
+                f"Unknown reference properties {unknown}.{hint} "
+                f"Available: {list(PROPERTIES)}"
+            )
+        resolved: dict[str, ReferenceValue | None] = {}
+        for keyword, value in properties.items():
+            if value is None:
+                resolved[keyword] = None
+                continue
+            item = coerce_value(keyword, PROPERTIES[keyword][1], value)
+            if keyword == "axis_of_symmetry":
+                item = str(item).upper()
+                if item not in ("X", "Y"):
+                    raise ValueError(
+                        f"axis_of_symmetry must be 'X' or 'Y', got {value!r}"
+                    )
+            resolved[keyword] = item
+        self._update_reference(properties=resolved)
+
+    # -- Nondimensionalization ---------------------------------------------------------
+
+    def _pair_keys(self, name: str) -> list[str]:
+        """Return the reference keywords of the pairs that *name* is assigned to."""
+        return [k for k in PAIRS if self._ref_vars.get(k) == name]
+
+    def _resolve_names(self, variables: Iterable[int | str] | int | str) -> list[str]:
+        """Return variable names from names, indices, or reference keywords.
+
+        Raises:
+            ValueError: If a name is both a variable and another reference variable.
+        """
+        keys = [variables] if isinstance(variables, (int, str)) else list(variables)
+        names: list[str] = []
+        for key in keys:
+            if isinstance(key, str):
+                assigned = self._ref_vars.get(key)
+                if key in self._var_pos:
+                    if assigned is not None and assigned != key and key in PAIRS:
+                        raise ValueError(
+                            f"{key!r} is a variable and the reference {key}, which is "
+                            f"variable {assigned!r}. Use the index of the one you mean."
+                        )
+                    names.append(key)
+                    continue
+                if assigned is not None and key in REFERENCE_VARIABLES:
+                    names.append(assigned)
+                    continue
+            names.append(self._var_names[self._var_index(key)])
+        return list(dict.fromkeys(names))
+
+    def _scale_of(self, name: str, by: float | str) -> tuple[float, str]:
+        """Return the scale to divide *name* by, and how it was chosen.
+
+        Raises:
+            ValueError: If there is no reference constant, or the scale is unusable.
+            TypeError: If *by* is not a number or a name.
+        """
+        if isinstance(by, str) and by != "reference":
+            position = self._var_pos[name]
+            arrays = [
+                values
+                for z in self._zones
+                if (values := z._vars[position]._values) is not None
+            ]
+            return check_scale(name, statistic(arrays, by)), by  # type: ignore[arg-type]
+        if not isinstance(by, str):
+            if isinstance(by, (bool, np.bool_)) or not isinstance(
+                by, (int, float, np.integer, np.floating)
+            ):
+                raise TypeError(f"by must be a number or a name, got {by!r}")
+            return check_scale(name, float(by)), "value"
+        keys = self._pair_keys(name)
+        if not keys:
+            raise ValueError(
+                f"Variable {name!r} is not a reference pressure, temperature, density "
+                "or velocity, so there is no reference constant to divide by. Use "
+                "by='min', 'max', 'mean', 'median' or a number."
+            )
+        scales: dict[str, float] = {}
+        for key in keys:
+            if key in ("u", "v", "w"):
+                if not any(k in self._ref_consts for k in ("u", "v", "w")):
+                    raise ValueError(
+                        "Set the reference velocity first, "
+                        "set_reference_constant(u=..., v=..., w=...)."
+                    )
+                scales[key] = velocity_scale(self._ref_consts)
+            elif key in self._ref_consts:
+                scales[key] = self._ref_consts[key]
+            else:
+                raise ValueError(
+                    f"Set the reference {key} first, set_reference_constant({key}=...)."
+                )
+        if len(set(scales.values())) > 1:
+            raise ValueError(f"Variable {name!r} has more than one reference scale.")
+        return check_scale(name, next(iter(scales.values()))), "reference"
+
+    def _rescale(
+        self,
+        name: str,
+        scale: float,
+        divide: bool,
+        inplace: bool,
+        state: NondimState | None,
+    ) -> None:
+        """Divide or multiply the data of variable *name* by *scale* in every zone.
+
+        Zones that hold the same array get the same new array, and an array that is
+        scaled in place is scaled once. The arrays get the nondimensional *state*,
+        or become dimensional if it is ``None``.
+        """
+        position = self._var_pos[name]
+        done: dict[int, npt.NDArray[Any]] = {}
+        for zone in self._zones:
+            var = zone._vars[position]
+            values = var._values
+            if values is None:
+                continue
+            new = done.get(id(values))
+            if new is None:
+                if inplace and values.dtype.kind == "f" and values.flags.writeable:
+                    if divide:
+                        values /= scale
+                    else:
+                        values *= scale
+                    new = values
+                else:
+                    new = values / scale if divide else values * scale
+                done[id(values)] = new
+                set_state(new, state)
+            var._values = new
+
+    def nondimensionalize(
+        self,
+        variables: VariableKeys | str = None,
+        *,
+        by: float | str = "reference",
+        inplace: bool = False,
+    ) -> list[str]:
+        """Divide variables by a scale, and remember it to undo it.
+
+        Without *variables*, every variable assigned to a reference pressure,
+        temperature, density or velocity component is scaled, unless it was already,
+        or the reference constant it needs is not set. The scales are kept per
+        variable, shown in :attr:`reference`, written to a file and read back, so
+        :meth:`redimensionalize` multiplies with the same scale.
+
+        The reference velocity is the norm of the reference ``u``, ``v`` and ``w``
+        constants, those that are not set count as zero. Every velocity variable is
+        divided by it. Setting only ``u`` to the total velocity therefore scales all
+        components by it.
+
+        Args:
+            variables: Names or 0-based indices, a reference keyword such as
+                ``"pressure"`` stands for the variable assigned to it. Defaults to
+                all that apply.
+            by: ``"reference"`` divides by the reference constant. ``"min"``,
+                ``"max"``, ``"mean"`` and ``"median"`` take that statistic of the
+                variable over all zones, missing values (NaN) left out and no
+                weighting. A number divides by that number. Only the first needs a
+                reference variable, the others scale any variable.
+            inplace: Change the arrays instead of making new ones. By default the
+                arrays of the dataset, which other datasets may share, are not
+                touched, and zones that shared an array share the new one.
+
+        Returns:
+            The names of the variables that were scaled.
+
+        Raises:
+            ValueError: If a variable named is already nondimensional, has no
+                reference constant to divide by, or the scale is zero or not finite.
+            TypeError: If *by* is not a number or a name.
+
+        Example:
+            >>> ds.set_reference_variable(pressure="p", u="U", v="V")
+            >>> ds.set_reference_constant(pressure=101325.0, u=100.0)
+            >>> ds.nondimensionalize()
+            ['p', 'U', 'V']
+            >>> ds.redimensionalize()
+            ['p', 'U', 'V']
+        """
+        if variables is None:
+            names = [
+                n
+                for n in dict.fromkeys(
+                    self._ref_vars[k] for k in PAIRS if k in self._ref_vars
+                )
+                if self._nondim_state(n) is None
+            ]
+            if by == "reference":
+                names = [n for n in names if self._can_scale_by_reference(n)]
+        else:
+            names = self._resolve_names(variables)
+            done = [n for n in names if self._nondim_state(n) is not None]
+            if done:
+                raise ValueError(
+                    f"Variable(s) {done} are nondimensional already, call "
+                    "redimensionalize() first."
+                )
+        scales = {name: self._scale_of(name, by) for name in names}
+        for name, (scale, method) in scales.items():
+            self._rescale(name, scale, True, inplace, (scale, method))
+        return names
+
+    def _can_scale_by_reference(self, name: str) -> bool:
+        keys = self._pair_keys(name)
+        if any(k in ("u", "v", "w") for k in keys):
+            return any(k in self._ref_consts for k in ("u", "v", "w"))
+        return any(k in self._ref_consts for k in keys)
+
+    def redimensionalize(self, variables: VariableKeys | str = None) -> list[str]:
+        """Multiply variables by the scale they were nondimensionalized with.
+
+        Args:
+            variables: Names or 0-based indices. Defaults to every variable that
+                is nondimensional.
+
+        Returns:
+            The names of the variables that were scaled back.
+
+        Raises:
+            ValueError: If a variable named is not nondimensional.
+        """
+        names = (
+            list(self._var_names)
+            if variables is None
+            else self._resolve_names(variables)
+        )
+        states = {name: self._nondim_state(name) for name in names}
+        if variables is None:
+            names = [name for name in names if states[name] is not None]
+        else:
+            missing = [n for n in names if states[n] is None]
+            if missing:
+                raise ValueError(f"Variable(s) {missing} are not nondimensional.")
+        for name in names:
+            scale = cast("NondimState", states[name])[0]
+            self._rescale(name, scale, False, False, None)
+        return names
+
+    # -- Sharing -----------------------------------------------------------------------
+
+    def share_variables(
+        self, variables: VariableKeys, source: int | str = 0, zones: ZoneKeys = None
+    ) -> None:
+        """Share variables of one zone with other zones, for example a common grid.
+
+        Args:
+            variables: Names or 0-based indices of the variables to share.
+            source: 0-based index or title of the zone holding the data.
+            zones: Zones that share it, 0-based indices or titles. Defaults to all.
+
+        Raises:
+            ValueError: If a variable is passive in the source zone or does not fit
+                one of the zones.
+        """
+        origin = self.zones[source]
+        indices = self._var_indices(variables)
+        for index in self._zone_indices(zones):
+            zone = self._zones[index]
+            if zone is not origin:
+                zone.share_variables(indices, origin)
+
+    def share_connectivity(self, source: int | str = 0, zones: ZoneKeys = None) -> None:
+        """Share the connectivity of one zone with other zones of its type and size.
+
+        Args:
+            source: 0-based index or title of the zone holding the connectivity.
+            zones: Zones that share it, 0-based indices or titles. Defaults to all.
+
+        Raises:
+            ValueError: If one of the zones differs from the source in type or size.
+        """
+        origin = self.zones[source]
+        for index in self._zone_indices(zones):
+            zone = self._zones[index]
+            if zone is not origin:
+                zone.share_connectivity(origin)
+
+    def branch_sharing(
+        self, variables: VariableKeys = None, zones: ZoneKeys = None
+    ) -> None:
+        """Split variable sharing, giving zones their own copy of shared data.
+
+        Args:
+            variables: Variables to branch, names or 0-based indices. Defaults to
+                all.
+            zones: Zones to branch, 0-based indices or titles. Defaults to all.
+        """
+        selected = self._zone_indices(zones)
+        for index in self._var_indices(variables):
+            holders: dict[int, int] = {}
+            for zone in self._zones:
+                values = zone._vars[index]._values
+                if values is not None:
+                    holders[id(values)] = holders.get(id(values), 0) + 1
+            for zone_index in selected:
+                var = self._zones[zone_index]._vars[index]
+                values = var._values
+                if values is not None and holders[id(values)] > 1:
+                    # The last zone left holding an array keeps it
+                    holders[id(values)] -= 1
+                    var._values = values.copy()
+
+    def branch_connectivity(self, zones: ZoneKeys = None) -> None:
+        """Split connectivity sharing, giving zones their own copy of the node map.
+
+        Args:
+            zones: Zones to branch, 0-based indices or titles. Defaults to all.
+        """
+        holders: dict[tuple[Any, ...], int] = {}
+        for zone in self._zones:
+            if zone._conn is not None:
+                key = zone._conn.key()
+                holders[key] = holders.get(key, 0) + 1
+        for index in self._zone_indices(zones):
+            zone = self._zones[index]
+            conn = zone._conn
+            if conn is not None and holders[conn.key()] > 1:
+                holders[conn.key()] -= 1
+                zone._conn = conn.copy()
+
+    def merge_connectivity(self, zones: ZoneKeys = None) -> int:
+        """Share the connectivity of zones that describe the same cells.
+
+        A zone shares with the first earlier zone of its type whose connectivity is
+        equal. Connectivity a file cannot share (global face neighbors, poly zones
+        with boundary faces) is left alone.
+
+        Args:
+            zones: Zones to compare, 0-based indices or titles. Defaults to all.
+
+        Returns:
+            Number of zones that share the connectivity of an earlier zone.
+        """
+        sources: dict[tuple[Any, ...], list[Zone]] = {}
+        merged = 0
+        for index in self._zone_indices(zones):
+            zone = self._zones[index]
+            conn = zone._conn
+            if conn is None:
+                continue
+            candidates = sources.setdefault(
+                (zone._zone_type, *zone._share_signature()), []
+            )
+            for source in candidates:
+                if source._conn is not None and source._conn.same_as(conn):
+                    zone._conn = source._conn
+                    merged += 1
+                    break
+            else:
+                candidates.append(zone)
+        return merged
+
+    def _grid_indices(self, variables: VariableKeys) -> list[int]:
+        """Return the indices of the grid variables, given, assigned, or guessed.
+
+        Raises:
+            ValueError: If no grid variable is given, assigned, or found by name.
+        """
+        if variables is not None:
+            return self._var_indices(variables)
+        names = self.grid or tuple(_guess_grid(self._var_names))
+        if not names:
+            raise ValueError(
+                "The dataset has no grid variables: call set_grid() or pass variables."
+            )
+        return [self._var_pos[name] for name in names]
+
+    def merge_grids(
+        self,
+        zones: ZoneKeys = None,
+        variables: VariableKeys = None,
+        *,
+        rtol: float = GRID_RTOL,
+        reorder: bool = True,
+    ) -> int:
+        """Share the grid of zones that have the same grid.
+
+        A zone is compared with the earlier zones of its type and size, cheapest
+        check first: the range of each grid variable, then the values in the order
+        they are stored and, for finite-element zones, the connectivity. A zone that
+        matches shares the grid variables and connectivity of the earlier zone.
+
+        The same unstructured grid can be stored with its nodes and cells in another
+        order. Such a classic finite-element or FEMIXED zone is matched node by node
+        and cell by cell with :func:`~tecio.match_nodes` and
+        :func:`~tecio.match_cells`, which need coordinates that are exactly equal.
+        Its other variables are then put in the order of the earlier zone, in new
+        arrays, and zones that shared them keep sharing them.
+
+        Zones whose grid variables are passive or not nodal are left alone. Ordered
+        and poly zones, and zones with face neighbors read from a file, are not
+        reordered.
+
+        Args:
+            zones: Zones to compare, 0-based indices or titles. Defaults to all.
+            variables: Grid variables, names or 0-based indices. Defaults to the
+                variables of :meth:`set_grid`, or else those named like coordinates
+                (``x``, ``Y``, ``z-coordinate``, ...).
+            rtol: Largest difference between grid values in the same order taken as
+                equal, as a fraction of the largest extent of the grid in any
+                direction, so it does not depend on the origin of the coordinates.
+                The default 0 needs equal values. Text files round their values, so
+                set it for grids that went through one.
+            reorder: Also match grids stored in another order.
+
+        Returns:
+            Number of zones that share the grid of an earlier zone.
+
+        Raises:
+            ValueError: If the dataset has no grid variables.
+        """
+        grid = self._grid_indices(variables)
+        match = _GridMatcher(grid, rtol, reorder)
+        sources: dict[tuple[Any, ...], list[Zone]] = {}
+        merged = 0
+        chosen = self._zone_indices(zones)
+        # Matching replaces arrays and connectivity, so a failure puts them back
+        restore = self._save_state(data=True)
+        try:
+            for index in chosen:
+                zone = self._zones[index]
+                if any(
+                    zone._vars[i]._values is None
+                    or zone._vars[i]._location is not ValueLocation.NODAL
+                    for i in grid
+                ):
+                    continue
+                candidates = sources.setdefault(
+                    (zone._zone_type, *zone._share_signature()), []
+                )
+                for source in candidates:
+                    orders = match(source, zone)
+                    if orders is None:
+                        continue
+                    match.reorder_data(zone, *orders)
+                    for i in grid:
+                        zone._vars[i]._values = source._vars[i]._values
+                    zone._conn = source._conn
+                    merged += 1
+                    break
+                else:
+                    candidates.append(zone)
+        except BaseException:
+            restore()
+            raise
+        return merged
+
+    def resolve_face_connections(self, zones: ZoneKeys = None) -> int:
+        """Find the face neighbors of finite-element zones that have none.
+
+        See :meth:`tecio.Zone.resolve_face_connections`. Zones that share
+        connectivity are resolved once and keep sharing it.
+
+        Args:
+            zones: Zones to resolve, 0-based indices or titles. Defaults to all.
+
+        Returns:
+            Number of zones that have resolved face connections.
+        """
+        resolved: dict[tuple[Any, ...], NodeMap] = {}
+        count = 0
+        for index in self._zone_indices(zones):
+            zone = self._zones[index]
+            conn = zone._conn
+            if not isinstance(conn, NodeMap) or conn.given_neighbors is not None:
+                continue
+            key = (zone._zone_type, conn.num_nodes, id(conn.node_map))
+            done = resolved.get(key)
+            if done is None:
+                zone.resolve_face_connections()
+                assert isinstance(zone._conn, NodeMap)  # narrowed: unchanged type
+                done = resolved[key] = zone._conn
+            else:
+                zone._conn = done
+            count += done.resolved
+        return count
+
+    # -- Combining and copying ---------------------------------------------------------
+
+    def merge(
+        self,
+        other: Any,
+        merge_grids: bool = False,
+        *,
+        join: str = "outer",
+        variable_map: Mapping[str, str] | None = None,
+        aliases: Aliases = True,
+        copy: bool = False,
+        reference: bool = True,
+        grid_rtol: float = GRID_RTOL,
+    ) -> None:
+        """Append the zones of another dataset or file to this dataset.
+
+        Variables are combined by name. A variable of *other* that is new to this
+        dataset can instead be combined with one that has another name, through
+        *variable_map* or *aliases*. What happens to the variables that only one
+        side has is set by *join*. Dataset and variable auxiliary data, the grid and
+        the reference variables and constants of *other* are added where this
+        dataset has none.
+
+        By default no data is copied: the added zones reference the arrays of
+        *other* and keep the sharing among themselves. Changing values in place
+        then shows in both datasets, the zones and variables themselves are
+        separate.
+
+        Args:
+            other: A :class:`Dataset`, or anything a :class:`Dataset` is created
+                from, such as a file path.
+            merge_grids: Share the grid of zones that have the same grid afterwards,
+                see :meth:`merge_grids`.
+            join: ``"outer"`` keeps the variables of both, passive in the zones of
+                the side that lacks them. ``"inner"`` keeps only the variables both
+                have and removes the others from this dataset. ``"left"`` keeps the
+                variables of this dataset and adds none.
+            variable_map: ``{name in other: name in this dataset}`` for variables to
+                combine or rename. Names that *other* does not have are ignored.
+            aliases: Names that mean the same variable. A variable of *other* that
+                is new to this dataset is combined with the first dataset variable
+                it is an alias of. ``True`` uses the alias file ``tecplot.alias``
+                from the current directory, its parent, or the home directory, if
+                there is one. A path uses that alias file, which holds one group of
+                names per line, separated by semicolons. Groups of names, such as
+                ``[("P", "pres")]``, are used as given. ``False`` uses none.
+            copy: Copy the data of *other* so the datasets share no arrays.
+            reference: Take the grid and reference variables and constants of
+                *other* where this dataset has none.
+            grid_rtol: The *rtol* of :meth:`merge_grids`, used with *merge_grids*.
+
+        Raises:
+            ValueError: If *join* is not one of the above, or *variable_map* gives
+                two variables of *other* the same name.
+
+        Example:
+            >>> ds.merge("b.plt", variable_map={"pres": "P"})
+            >>> ds.merge("c.plt", join="inner", aliases=[("T", "Temp")])
+        """
+        if join not in JOINS:
+            raise ValueError(f"join must be one of {JOINS}, got {join!r}")
+        options = _LoadOptions(
+            join=join,
+            variable_map=variable_map,
+            aliases=alias_groups(aliases),
+            reference=reference,
+            memo={} if copy else None,
+        )
+        sources = list(other) if isinstance(other, (list, tuple)) else [other]
+        # Loading and matching the grids are one step, a failure leaves no trace
+        restore = self._save_state(data=True)
+        try:
+            self._load_sources(sources, None, None, options)
+            if merge_grids:
+                self.merge_grids(rtol=grid_rtol)
+        except BaseException:
+            restore()
+            raise
+
+    def _save_state(self, data: bool = False) -> Callable[[], None]:
+        """Return a function that puts back the structure the dataset has now.
+
+        The arrays are not copied, as loading adds, drops and reorders the variables
+        of zones, and adds zones and metadata, but does not change an array. With
+        *data*, the array and the connectivity each zone refers to are put back too,
+        which matching grids replaces.
+        """
+        title, file_type = self._title, self._file_type
+        var_names, var_pos = list(self._var_names), dict(self._var_pos)
+        zones = [(zone, zone._vars, zone._varlist) for zone in self._zones]
+        held = (
+            [
+                (zone, zone._conn, [(v, v._values, v._location) for v in zone._vars])
+                for zone in self._zones
+            ]
+            if data
+            else []
+        )
+        var_aux = {name: (aux, dict(aux)) for name, aux in self._var_aux.items()}
+        auxdata = dict(self._auxdata)
+        ref_vars, ref_consts = dict(self._ref_vars), dict(self._ref_consts)
+        ref_props = dict(self._ref_props)
+
+        def restore() -> None:
+            self._title, self._file_type = title, file_type
+            self._var_names, self._var_pos = var_names, var_pos
+            kept = {id(zone) for zone, _, _ in zones}
+            for zone in self._zones:
+                if id(zone) not in kept:
+                    zone._dataset = None
+            self._zones = [zone for zone, _, _ in zones]
+            for zone, variables, varlist in zones:
+                zone._vars, zone._varlist = variables, varlist
+            for zone, conn, items in held:
+                zone._conn = conn
+                for var, values, location in items:
+                    var._data, var._location = values, location
+            self._var_aux = {}
+            for name, (aux, items) in var_aux.items():
+                aux.clear()
+                aux.update(items)
+                self._var_aux[name] = aux
+            self._auxdata.clear()
+            self._auxdata.update(auxdata)
+            self._ref_vars, self._ref_consts = ref_vars, ref_consts
+            self._ref_props = ref_props
+            self._share_rebuild()
+
+        return restore
+
+    def copy(self, deep: bool = False) -> Dataset:
+        """Return a copy of the dataset.
+
+        Args:
+            deep: Copy the data and connectivity arrays, keeping the sharing between
+                zones. By default the copy references the same arrays.
+
+        Returns:
+            The new dataset.
+        """
+        dataset = Dataset()
+        dataset._load_dataset(self, None, None, _LoadOptions(memo={} if deep else None))
+        return dataset
+
+    def __copy__(self) -> Dataset:
+        return self.copy()
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Dataset:
+        return self.copy(deep=True)
+
+    # -- Writing -----------------------------------------------------------------------
+
+    def _plan_write(
+        self,
+        zones: Sequence[Zone],
+        var_indices: Sequence[int],
+        face_connections: bool | None = None,
+        branch: bool = False,
+    ) -> tuple[list[_ZonePlan], list[Zone]]:
+        """Work out what each zone writes itself and what it shares.
+
+        An array is written by the first zone holding it and shared by later zones
+        of the same size holding it for the same variable. A zone left without data
+        of its own is not written. Face neighbors are written by the zone that
+        writes the connectivity, see :meth:`write` for which ones. With *branch*,
+        every zone writes its own variables, as a GRID file needs.
+
+        Returns:
+            The plan of each written zone, and the zones that are skipped.
+        """
+        # Resolved face neighbors go with a node map, whichever zone holds them
+        resolved: dict[tuple[Any, ...], NodeMap] = {}
+        if face_connections:
+            for zone in zones:
+                conn = zone._conn
+                if isinstance(conn, NodeMap) and conn.resolved:
+                    resolved.setdefault((zone._zone_type, *conn.key()), conn)
+
+        plans: list[_ZonePlan] = []
+        skipped: list[Zone] = []
+        written: dict[tuple[Any, ...], int] = {}
+        connectivity: dict[tuple[Any, ...], int] = {}
+        for zone in zones:
+            signature = zone._share_signature()
+            own: list[int] = []
+            passive: list[int] = []
+            sharing: dict[int, int] = {}
+            keys: list[tuple[Any, ...]] = []
+            for position, index in enumerate(var_indices):
+                var = zone._vars[index]
+                values = var._values
+                if values is None:
+                    passive.append(position)
+                    continue
+                key = (position, id(values), var._location, signature)
+                source = None if branch else written.get(key)
+                if source is None:
+                    own.append(position)
+                    keys.append(key)
+                else:
+                    sharing[position] = source
+            if not own:
+                skipped.append(zone)
+                continue
+
+            out = len(plans)
+            for key in keys:
+                written[key] = out
+            con_sharing = None
+            neighbors = None
+            conn = zone._conn
+            if conn is not None:
+                con_key = (zone._zone_type, *conn.key())
+                if conn.shareable:
+                    con_sharing = connectivity.get(con_key)
+                    if con_sharing is None:
+                        connectivity[con_key] = out
+                if (
+                    isinstance(conn, NodeMap)
+                    and con_sharing is None
+                    and face_connections is not False
+                ):
+                    if conn.given_neighbors is not None:
+                        neighbors = conn
+                    elif face_connections:
+                        neighbors = resolved.get(con_key)
+            plans.append(_ZonePlan(zone, own, passive, sharing, con_sharing, neighbors))
+        return plans, skipped
+
+    def _split_check(
+        self,
+        zones: Sequence[Zone],
+        var_indices: Sequence[int],
+        fmt: str | None,
+        precision: DataType,
+        face_connections: bool | None,
+        skip_empty_zones: bool,
+    ) -> tuple[list[str], list[Zone], int]:
+        """Return what keeps *var_indices* of *zones* from a GRID and a SOLUTION file.
+
+        The grid variables go to a GRID file and the others to a SOLUTION file, which
+        needs no nodal variable. A GRID file has as many zones as its SOLUTION file,
+        and a zone that holds the grid of an earlier zone has nothing to write there,
+        so the grid is written again for each zone. Both files are checked as
+        :meth:`_write_problems` checks one, and nothing is created.
+
+        Returns:
+            The problems, the zones the SOLUTION file will write, which are those of
+            the GRID file, and how many of them hold a grid that an earlier one has.
+        """
+        names = self.grid
+        if not names:
+            return ["There is no grid to write, set it with set_grid()."], [], 0
+        grid_indices = [self._var_pos[n] for n in names]
+        rest = [i for i in var_indices if i not in grid_indices]
+        if not rest:
+            return ["There are no variables besides the grid for the solution."], [], 0
+        problems, plans, _ = self._write_problems(
+            zones,
+            rest,
+            fmt,
+            precision,
+            face_connections,
+            skip_empty_zones,
+            solution=True,
+        )
+        written = [plan.zone for plan in plans]
+        if problems:
+            return problems, written, 0
+        _, unused = self._plan_write(written, grid_indices, face_connections, True)
+        if unused:
+            titles = ", ".join(repr(zone._title) for zone in unused)
+            return (
+                [
+                    f"Zone(s) {titles} have solution data but no data for the grid "
+                    "variables, so the GRID file would have fewer zones than the "
+                    "SOLUTION file."
+                ],
+                written,
+                0,
+            )
+        problems, _, _ = self._write_problems(
+            written, grid_indices, fmt, precision, face_connections, False, True
+        )
+        shared, skipped = self._plan_write(written, grid_indices, face_connections)
+        repeated = sum(len(plan.sharing) for plan in shared) + len(skipped)
+        return problems, written, repeated
+
+    @staticmethod
+    def _commit(staged: Sequence[tuple[Path, Path]]) -> None:
+        """Move each temporary file onto its target, or leave every target as it was.
+
+        A target that exists is set aside first and put back if any move fails.
+        """
+        moved: list[Path] = []
+        backups: list[tuple[Path, Path]] = []
+        try:
+            for tmp, target in staged:
+                if target.exists():
+                    backup = target.with_name(
+                        f".{target.stem}_{uuid.uuid4().hex[:8]}{target.suffix}.bak"
+                    )
+                    target.replace(backup)
+                    backups.append((target, backup))
+                tmp.replace(target)
+                moved.append(target)
+        except BaseException:
+            for target in moved:
+                target.unlink(missing_ok=True)
+            for target, backup in backups:
+                backup.replace(target)
+            raise
+        for _, backup in backups:
+            backup.unlink(missing_ok=True)
+
+    def _write_split(
+        self,
+        path: str | os.PathLike,
+        grid_path: str | os.PathLike,
+        var_indices: list[int],
+        *,
+        zones: ZoneKeys,
+        title: str | None,
+        reference: bool,
+        aux: bool,
+        face_connections: bool | None,
+        skip_empty_zones: bool,
+        options: dict[str, Any],
+    ) -> None:
+        """Write the grid variables to a GRID file and the rest to a SOLUTION file.
+
+        Both files are checked before either is written, written to temporary files,
+        and moved in place together, so an existing file is only replaced when both
+        were written.
+
+        Raises:
+            ValueError: If there is no grid or nothing besides it to write, if the
+                paths are the same or differ in extension, or *file_type* is given.
+        """
+        if Path(grid_path) == Path(path):
+            raise ValueError(
+                "The grid file and the solution file need different paths."
+            )
+        if "file_type" in options:
+            raise ValueError("file_type is set by writing the grid to its own file.")
+        _validated_ext(Path(grid_path))
+        if Path(grid_path).suffix.lower() != Path(path).suffix.lower():
+            raise ValueError(
+                "The grid file and the solution file need the same extension."
+            )
+        selected = [self._zones[i] for i in self._zone_indices(zones)]
+        fmt = check_format(_validated_ext(Path(path)))
+        precision = check_precision(options.get("precision", DataType.DOUBLE))
+        problems, written, repeated = self._split_check(
+            selected, var_indices, fmt, precision, face_connections, skip_empty_zones
+        )
+        finish(problems, True)
+        if repeated:
+            warnings.warn(
+                f"{repeated} zone(s) share the grid with an earlier zone. A GRID file "
+                "has as many zones as its SOLUTION file, so the grid is written once "
+                "for each zone.",
+                SharingWarning,
+                stacklevel=3,
+            )
+        grid_indices = [self._var_pos[n] for n in self.grid]
+        rest = [i for i in var_indices if i not in grid_indices]
+        index = {id(zone): i for i, zone in enumerate(self._zones)}
+        common: dict[str, Any] = {
+            "title": title,
+            "reference": reference,
+            "aux": aux,
+            "face_connections": face_connections,
+            "skip_empty_zones": skip_empty_zones,
+            "options": options,
+        }
+        solution: dict[str, Any] = {"zones": zones, **common}
+        grid_args: dict[str, Any] = {
+            "zones": [index[id(zone)] for zone in written],
+            "branch": True,
+            **common,
+        }
+        if Path(path).suffix.lower() != ".szplt":
+            # The classic API holds one open file at a time, and needs no link
+            staged: list[tuple[Path, Path]] = []
+            try:
+                self._write(
+                    grid_path,
+                    grid_indices,
+                    file_type=FileType.GRID,
+                    stage=staged,
+                    **grid_args,
+                )
+                self._write(
+                    path, rest, file_type=FileType.SOLUTION, stage=staged, **solution
+                )
+                self._commit(staged)
+            except BaseException:
+                for tmp, _ in staged:
+                    tmp.unlink(missing_ok=True)
+                raise
+            return
+        pending: list[tuple[TecplotWriter, Path, Path]] = []
+        try:
+            self._write(
+                grid_path,
+                grid_indices,
+                file_type=FileType.GRID,
+                pending=pending,
+                **grid_args,
+            )
+            # A SZPLT solution file is written while the grid file is still open
+            self._write(
+                path,
+                rest,
+                file_type=FileType.SOLUTION,
+                grid_writer=pending[0][0],
+                pending=pending,
+                **solution,
+            )
+            for writer, _, _ in reversed(pending):
+                writer.close()
+            self._commit([(tmp, target) for _, tmp, target in pending])
+        except BaseException:
+            for writer, tmp, _ in pending:
+                try:
+                    writer.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                tmp.unlink(missing_ok=True)
+            raise
+
+    def select(self, zones: ZoneKeys = None, variables: VariableKeys = None) -> Dataset:
+        """Return a dataset with some of the zones and variables, referencing the arrays.
+
+        Nothing is copied: the new dataset has zones of its own that hold the same
+        arrays, so a change made in place shows in both and the sharing between the
+        zones is kept. Titles, variable lists and whether a variable is passive are
+        independent. The grid, reference state, and units of the variables that are
+        kept come with them. Use :meth:`copy` with ``deep=True`` for independent
+        data.
+
+        Args:
+            zones: Zones to take, 0-based indices or titles, in the order given.
+                Defaults to all.
+            variables: Variables to take, names or 0-based indices, in the order
+                given. Defaults to all.
+
+        Returns:
+            The new dataset.
+
+        Example:
+            >>> wing = ds.select(zones=["wing"], variables=["x", "y", "z", "p"])
+        """
+        dataset = Dataset()
+        dataset._load_dataset(self, zones, variables, _LoadOptions())
+        return dataset
+
+    def isel(
+        self,
+        indexers: Mapping[str, int | slice] | None = None,
+        *,
+        zones: ZoneKeys = None,
+        squeeze: bool = True,
+        deep: bool = False,
+        **indexers_kwargs: int | slice,
+    ) -> Dataset:
+        """Return a dataset of the same part of every selected ordered zone.
+
+        Each zone is cut as by :meth:`Zone.isel`, see there for the indices and what
+        a cell-centered variable keeps. Zones that share an array share the part cut
+        from it, so the sharing, the grid, the reference state and the other
+        metadata of the dataset come with the zones.
+
+        Args:
+            indexers: ``{"k": index, ...}`` with the axes ``i``, ``j`` and ``k``.
+            zones: Zones to cut, 0-based indices or titles. Defaults to all.
+            squeeze: An integer index removes the axis, see :meth:`Zone.isel`.
+            deep: Copy the data instead of viewing it, see :meth:`Zone.isel`.
+            **indexers_kwargs: ``i=...``, ``j=...``, ``k=...``.
+
+        Returns:
+            The new dataset.
+
+        Raises:
+            TypeError: If a zone is not ordered.
+            ValueError, IndexError: As :meth:`Zone.isel`, for any of the zones.
+
+        Example:
+            >>> surface = ds.isel(k=0)
+            >>> window = ds.isel(i=slice(10, 50), j=slice(None, None, 2), deep=True)
+        """
+        out = self.select(zones)
+        memo: dict[tuple[Any, ...], npt.NDArray[Any]] = {}
+        for index, zone in enumerate(list(out._zones)):
+            out._replace_zone(
+                index, zone._isel(indexers, indexers_kwargs, squeeze, deep, memo)
+            )
+        return out
+
+    def _reference_aux(self, names: Sequence[str]) -> dict[str, str]:
+        """Return the reference state as the dataset auxiliary data of a file.
+
+        Args:
+            names: The variables written, in file order.
+        """
+        position = {name: i + 1 for i, name in enumerate(names)}  # 1-based in a file
+        aux: dict[str, str] = {}
+        for keyword in GRID_VARIABLES:
+            name = self._ref_vars.get(keyword)
+            if name in position:
+                aux[_VARIABLE_NAMES[keyword]] = str(position[name])
+        incompressible = self._ref_props.get("incompressible")
+        written, dropped = plan_variables(
+            {k: n for k, n in self._ref_vars.items() if k in REFERENCE_VARIABLES},
+            incompressible if isinstance(incompressible, bool) else None,
+            set(names),
+        )
+        for keyword, name in written.items():
+            aux[REFERENCE_VARIABLES[keyword]] = str(position[name])
+        left_out = [k for k, why in dropped.items() if why == "only two of five"]
+        if left_out:
+            warnings.warn(
+                f"Reference variables {left_out} are not written, a file holds two of "
+                "pressure, temperature, density, stagnation_energy and mach_number. "
+                "They stay in ds.reference.variable.",
+                ReferenceWarning,
+                stacklevel=3,
+            )
+        for keyword, value in self._ref_consts.items():
+            name = CONSTANTS[keyword][0]
+            if keyword == "density" and incompressible is True:
+                name = DENSITY_INCOMPRESSIBLE
+            aux[name] = format_value(value)
+        for keyword, item in self._ref_props.items():
+            aux[PROPERTIES[keyword][0]] = format_value(item)
+        warn_incompressible(self._ref_vars, self._ref_consts, self._ref_props, 3)
+        return aux
+
+    def validate(
+        self,
+        raise_errors: bool = True,
+        *,
+        zones: ZoneKeys = None,
+        variables: VariableKeys = None,
+        format: str | None = None,  # noqa: A002
+        precision: DataType | str = DataType.DOUBLE,
+        writable: bool = False,
+        grid: str | os.PathLike | bool = True,
+        face_connections: bool | None = None,
+        skip_empty_zones: bool = False,
+    ) -> list[str]:
+        """Check that the dataset is consistent, and optionally that it can be written.
+
+        Every zone is checked with :meth:`Zone.validate`. The dataset itself checks
+        what no single zone can see: zones that share an array must have the same
+        dimensions and value location, grid variables must be nodal, and a variable
+        must be in one nondimensional state in the zones checked. The arrays are not
+        scanned, apart from the integers of a *format* check. A zone needs nodal
+        variables to be plotted on its own, unless :attr:`file_type` is
+        :attr:`~tecio.FileType.SOLUTION`.
+
+        An empty list means the data is consistent, not that :meth:`write` will
+        succeed: an empty dataset, or a zone that has no data of its own among the
+        variables written, is consistent. With *writable*, the check is the one
+        :meth:`write` makes before it creates a file, for the same zones and
+        variables, with the grid variables added as :meth:`write` adds them.
+
+        Args:
+            raise_errors: Raise one ``ValueError`` that lists every problem. If
+                false, return the problems instead.
+            zones: Zones to check, 0-based indices or titles. Defaults to all.
+            variables: Variables to check, 0-based indices or names. Defaults to all.
+            format: ``"plt"``, ``"szplt"`` or ``"dat"``, to also check what that
+                format cannot hold: integers outside the range of their stored type
+                and the zone types its writer refuses (poly zones in SZPLT, FEMIXED
+                zones in PLT and DAT). Whether data can be written depends on the
+                format, so without it only what holds for every format is checked.
+            precision: Storage precision of PLT files, ``"single"`` or ``"double"``.
+            writable: Also check what :meth:`write` checks: there are variables and
+                data to write, every zone written has data of its own, a variable is
+                in one nondimensional state in the zones written, and the writer
+                can store the zones.
+            grid: With *writable*, add the grid variables as ``write(grid="auto")``
+                does. Pass ``False`` for ``write(grid=False)``. A path checks
+                ``write(path, grid=grid_path)``: the grid variables as a GRID file
+                and the others as a SOLUTION file, which needs no nodal variable. It
+                implies *writable*, and the extension of the path is the *format* if
+                that is not given. Nothing is created.
+            face_connections: With *writable*, as in :meth:`write`.
+            skip_empty_zones: With *writable*, as in :meth:`write`.
+
+        Returns:
+            The problems found, an empty list if there are none.
+
+        Raises:
+            ValueError: If there are problems and *raise_errors* is true, or *format*
+                is not a Tecplot format.
+
+        Example:
+            >>> for problem in ds.validate(raise_errors=False, format="szplt"):
+            ...     print(problem)
+        """
+        split = isinstance(grid, (str, os.PathLike)) and not (
+            isinstance(grid, str) and grid == "auto"
+        )
+        if split and format is None:
+            format = _validated_ext(Path(cast("str | os.PathLike", grid)))  # noqa: A001
+        fmt, kind = check_format(format), check_precision(precision)
+        chosen = [self._zones[i] for i in self._zone_indices(zones)]
+        indices = list(dict.fromkeys(self._var_indices(variables)))
+        solution = self._file_type is FileType.SOLUTION
+        if split:
+            problems, _, _ = self._split_check(
+                chosen, indices, fmt, kind, face_connections, skip_empty_zones
+            )
+            return finish(problems, raise_errors)
+        if writable:
+            problems, _, _ = self._write_problems(
+                chosen,
+                self._with_grid(indices, grid is not False),
+                fmt,
+                kind,
+                face_connections,
+                skip_empty_zones,
+                solution=solution,
+            )
+            return finish(problems, raise_errors)
+        problems = self._problems(chosen, indices, fmt, kind)
+        problems.extend(self._format_problems(chosen, fmt))
+        for zone in chosen:
+            problems.extend(
+                zone._writable_problems([zone._vars[i] for i in indices], solution)
+            )
+        for i in indices:
+            try:
+                self._nondim_state(self._var_names[i], chosen)
+            except ValueError as error:
+                problems.append(str(error))
+        return finish(problems, raise_errors)
+
+    def _write_problems(
+        self,
+        zones: Sequence[Zone],
+        var_indices: Sequence[int],
+        fmt: str | None,
+        precision: DataType,
+        face_connections: bool | None,
+        skip_empty_zones: bool,
+        branch: bool = False,
+        solution: bool = False,
+    ) -> tuple[list[str], list[_ZonePlan], list[Zone]]:
+        """Return what keeps *var_indices* of *zones* from being written to a file.
+
+        Also the plan of what each zone writes, and the zones left out because they
+        have no data of their own, for :meth:`_write` to go on with. :meth:`write`
+        and :meth:`validate` ask the same question, so they cannot disagree. A
+        SOLUTION file, *solution*, needs no nodal variable, its grid is in another
+        file.
+        """
+        if not var_indices:
+            return ["Cannot write a dataset without variables."], [], []
+        problems = self._problems(zones, var_indices, fmt, precision)
+        problems.extend(self._format_problems(zones, fmt))
+        if problems:
+            return problems, [], []
+        plans, skipped = self._plan_write(zones, var_indices, face_connections, branch)
+        if skipped and not skip_empty_zones:
+            titles = ", ".join(repr(zone._title) for zone in skipped)
+            problems.append(
+                f"Zone(s) {titles} have no data of their own among the written "
+                "variables (every one is passive or shared). Choose other zones or "
+                "variables, or pass skip_empty_zones=True to leave them out."
+            )
+        elif not plans:
+            problems.append(
+                "Cannot write a dataset without data: no selected zone has an active "
+                "variable of its own."
+            )
+        written = [plan.zone for plan in plans]
+        for zone in written:
+            problems.extend(
+                zone._writable_problems([zone._vars[i] for i in var_indices], solution)
+            )
+        for i in var_indices:
+            try:
+                self._nondim_state(self._var_names[i], written)
+            except ValueError as error:
+                problems.append(str(error))
+        return problems, plans, skipped
+
+    @staticmethod
+    def _format_problems(zones: Sequence[Zone], fmt: str | None) -> list[str]:
+        """Return the zones of which the writers of format *fmt* cannot write the type."""
+        found = (zone._format_problem(fmt) for zone in zones)
+        return [text for text in found if text is not None]
+
+    def _problems(
+        self,
+        zones: Sequence[Zone],
+        indices: Sequence[int],
+        fmt: str | None,
+        precision: DataType,
+    ) -> list[str]:
+        """Return what is inconsistent in the variables *indices* of *zones*."""
+        problems: list[str] = []
+        for zone in zones:
+            problems.extend(
+                zone._problems([zone._vars[i] for i in indices], fmt, precision)
+            )
+        grid = {self._var_pos[name] for name in self.grid if name in self._var_pos}
+        for i in indices:
+            holders: dict[int, Zone] = {}
+            name = self._var_names[i]
+            for zone in zones:
+                var = zone._vars[i]
+                array = var._values
+                if array is None:
+                    continue
+                if i in grid and var._location is ValueLocation.CELL_CENTERED:
+                    problems.append(
+                        f"Grid variable {name!r} is cell centered in zone "
+                        f"{zone._title!r}, it must be nodal."
+                    )
+                first = holders.setdefault(id(array), zone)
+                if first is zone:
+                    continue
+                if None not in (first._dims, zone._dims) and first._dims != zone._dims:
+                    problems.append(
+                        f"Variable {name!r} is shared by zones {first._title!r} and "
+                        f"{zone._title!r}, which have dimensions {first._dims} and "
+                        f"{zone._dims}. Shared variables need identical dimensions."
+                    )
+                elif first._vars[i]._location is not var._location:
+                    problems.append(
+                        f"Variable {name!r} is shared by zones {first._title!r} and "
+                        f"{zone._title!r} with different value locations."
+                    )
+        return problems
+
+    def write(
+        self,
+        path: str | os.PathLike,
+        *,
+        zones: ZoneKeys = None,
+        variables: VariableKeys = None,
+        title: str | None = None,
+        file_type: FileType | None = None,
+        reference: bool = True,
+        aux: bool = True,
+        face_connections: bool | None = None,
+        skip_empty_zones: bool = False,
+        grid: str | os.PathLike | bool = "auto",
+        strict: bool = False,
+        **options: Any,
+    ) -> None:
+        """Write the dataset, or a subset of it, to a Tecplot file.
+
+        The extension selects the format, as for :func:`tecio.open`. Variable and
+        connectivity sharing is written for the zones that hold the same arrays. A
+        variable that is passive in every zone is written as passive. A zone with no
+        data of its own among the written variables, every variable passive or
+        shared, cannot be written, see *skip_empty_zones*.
+
+        Args:
+            path: Output file path (``.szplt``, ``.plt``, ``.dat``, ...).
+            zones: Zones to write, 0-based indices or titles, in the order given.
+                Defaults to all.
+            variables: Variables to write, 0-based indices or names, in the order
+                given. Defaults to all.
+            title: Dataset title of the file. Defaults to :attr:`title`.
+            file_type: File type of the file. Defaults to :attr:`file_type`.
+            reference: Write the grid and the reference variables and constants, as
+                ``Common.*`` dataset auxiliary data. Variables are written as
+                1-based variable numbers of the file.
+            aux: Write the dataset, zone and variable auxiliary data.
+            face_connections: Face neighbors of finite-element zones to write. By
+                default those read from a file or set with
+                :meth:`~tecio.Zone.set_face_neighbors`, but not those found by
+                :meth:`resolve_face_connections`, which Tecplot 360 finds itself.
+                ``True`` writes both, ``False`` writes none.
+            skip_empty_zones: Skip zones with no data of their own, each with an
+                :class:`~tecio.EmptyZoneWarning`, instead of raising.
+            grid: What to do with the grid variables of :meth:`set_grid`. ``"auto"``
+                adds them, in front, when a variable that is not part of the grid is
+                written, so the file can be plotted. ``False`` writes only the
+                variables asked for. A path writes the grid variables of the zones
+                written to that GRID file, and the other variables to *path* as a
+                SOLUTION file, which needs no nodal variable. Both are checked
+                first, and replace existing files only when both are written. Use
+                ``Path("auto")`` for a file of that name.
+            strict: Raise the first warning the write would emit, instead of
+                warning and going on, so that nothing is written that departs from
+                Tecplot conventions or from the consistency of the dataset. The
+                warning class is raised, for example :class:`~tecio.SharingWarning`.
+                Warnings are filtered for the whole process while writing, so do not
+                write from several threads at once with it.
+            **options: Further arguments of the writer, such as ``precision``.
+
+        Raises:
+            ValueError: If there is nothing to write: no variables, or no zone with
+                data of its own. Also for a zone with no data of its own unless
+                *skip_empty_zones* is set, and for an unsupported extension.
+            NotImplementedError: If the format cannot hold a zone, poly zones in
+                SZPLT or FEMIXED zones in PLT and DAT.
+            RuntimeError: If the writer does not write a zone as planned.
+
+        Example:
+            >>> ds.write(
+            ...     "surface.plt", zones=["WingSurface"], variables=["x", "y", "z"]
+            ... )
+            >>> ds.write("flow.szplt", grid="grid.szplt")  # GRID and SOLUTION files
+        """
+        with warnings.catch_warnings() if strict else nullcontext():
+            if strict:
+                warnings.simplefilter("error", UserWarning)
+            var_indices = list(dict.fromkeys(self._var_indices(variables)))
+            if isinstance(grid, (str, os.PathLike)) and not (
+                isinstance(grid, str) and grid == "auto"
+            ):
+                self._write_split(
+                    path,
+                    grid,
+                    var_indices,
+                    zones=zones,
+                    title=title,
+                    reference=reference,
+                    aux=aux,
+                    face_connections=face_connections,
+                    skip_empty_zones=skip_empty_zones,
+                    options=options,
+                )
+                return
+            self._write(
+                path,
+                self._with_grid(var_indices, grid is not False),
+                zones=zones,
+                title=title,
+                file_type=file_type,
+                reference=reference,
+                aux=aux,
+                face_connections=face_connections,
+                skip_empty_zones=skip_empty_zones,
+                options=options,
+            )
+
+    def _with_grid(self, var_indices: list[int], add: bool) -> list[int]:
+        """Return *var_indices* with the grid variables in front, if they are needed.
+
+        The grid is added when a variable that is not part of it is written, so the
+        file can be plotted.
+        """
+        grid_names = list(self.grid)
+        if not add or not grid_names:
+            return var_indices
+        written = {self._var_names[i] for i in var_indices}
+        if written <= set(grid_names):
+            return var_indices
+        front = [self._var_pos[n] for n in grid_names if n not in written]
+        return front + var_indices
+
+    def _write(
+        self,
+        path: str | os.PathLike,
+        var_indices: list[int],
+        *,
+        zones: ZoneKeys,
+        title: str | None,
+        file_type: FileType | None,
+        reference: bool,
+        aux: bool,
+        face_connections: bool | None,
+        skip_empty_zones: bool,
+        options: dict[str, Any],
+        grid_writer: TecplotWriter | None = None,
+        pending: list[tuple[TecplotWriter, Path, Path]] | None = None,
+        stage: list[tuple[Path, Path]] | None = None,
+        branch: bool = False,
+    ) -> None:
+        """Write *var_indices* of the selected zones to one file.
+
+        With *pending*, the file is left open and the writer, the temporary path and
+        the target are added to it for the caller to finish. With *stage*, the file
+        is written and closed, and the temporary path and the target are added to it
+        for the caller to move in place. *grid_writer* is the open writer of the GRID
+        file that a SOLUTION file needs.
+
+        Raises:
+            ValueError: If there is nothing to write, or a zone cannot be written.
+            RuntimeError: If the writer does not write a zone as planned.
+        """
+        selected = [self._zones[i] for i in self._zone_indices(zones)]
+        # Nothing is created until every zone is known to be writable
+        target = Path(path)
+        fmt = check_format(_validated_ext(target))
+        precision = check_precision(options.get("precision", DataType.DOUBLE))
+        out_type = self._file_type if file_type is None else file_type
+        limits = self._format_problems(selected, fmt)
+        if limits:
+            raise NotImplementedError(" ".join(limits))
+        problems, plans, skipped = self._write_problems(
+            selected,
+            var_indices,
+            fmt,
+            precision,
+            face_connections,
+            skip_empty_zones,
+            branch,
+            out_type is FileType.SOLUTION,
+        )
+        for zone in skipped if skip_empty_zones else []:
+            warnings.warn(
+                f"Zone {zone._title!r} has no data of its own to write (every "
+                "variable is passive or shared), skipping it.",
+                EmptyZoneWarning,
+                stacklevel=2,
+            )
+        finish(problems, True)
+
+        names = [self._var_names[i] for i in var_indices]
+        dataset_aux: dict[str, str] = dict(self._auxdata) if aux else {}
+        if reference:
+            dataset_aux.update(self._reference_aux(names))
+        var_aux: dict[int, dict[str, str]] = {}
+        for position, name in enumerate(names):
+            items: dict[str, str] = {}
+            if aux and self._var_aux.get(name):
+                items.update(self._var_aux[name])
+            state = (
+                self._nondim_state(name, [p.zone for p in plans]) if reference else None
+            )
+            if state is not None:
+                scale, method = state
+                items[NONDIM_SCALE] = repr(scale)
+                items[NONDIM_METHOD] = method
+            if items:
+                var_aux[position] = items
+        out_index: dict[object, int] = {}
+        for position, plan in enumerate(plans):
+            out_index.setdefault(plan.zone._uid, position)
+
+        # Write to a temporary file next to the target and move it in place when
+        # complete, so a failed write leaves neither a partial file nor a lost one.
+        tmp = target.with_name(f".{target.stem}_{uuid.uuid4().hex[:8]}{target.suffix}")
+        writer: TecplotWriter | None = None
+        try:
+            out_title = self._title if title is None else title
+            if isinstance(grid_writer, TecplotSzlWriter):
+                # Only here is a SOLUTION file linked to its open GRID file
+                writer = TecplotSzlWriter(
+                    str(tmp), out_title, None, out_type, **options
+                )
+                writer._link_grid_file(grid_writer)
+                writer._open(names)
+            else:
+                writer = tecio_open(
+                    tmp,
+                    "w",
+                    title=out_title,
+                    variables=names,
+                    file_type=out_type,
+                    **options,
+                )
+            if dataset_aux:
+                writer.add_auxdataset_dict(dataset_aux)
+            if var_aux:
+                writer.add_auxvar_dict(var_aux)
+            for position, plan in enumerate(plans):
+                self._write_zone(
+                    writer, plan, var_indices, out_index, position, aux, reference
+                )
+                if writer.current_zone != position:
+                    raise RuntimeError(
+                        f"Zone {plan.zone._title!r} was not written as planned."
+                    )
+            if pending is not None:
+                pending.append((writer, tmp, target))
+                return
+            writer.close()
+            if stage is not None:
+                stage.append((tmp, target))
+                return
+            tmp.replace(target)
+        except BaseException:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            tmp.unlink(missing_ok=True)
+            raise
+
+    @staticmethod
+    def _write_zone(
+        writer: TecplotWriter,
+        plan: _ZonePlan,
+        var_indices: Sequence[int],
+        out_index: Mapping[object, int],
+        position: int,
+        aux: bool,
+        reference: bool = True,
+    ) -> None:
+        """Write one zone as planned, *position* is its index in the file."""
+        zone = plan.zone
+        variables = [zone._vars[var_indices[i]] for i in plan.own]
+        active = [var for var in variables if var._values is not None]
+        data = [cast("npt.NDArray[Any]", var._values) for var in active]
+        common: dict[str, Any] = {
+            "title": zone._title,
+            "value_locations": [var._location for var in variables],
+            "passive_vars": plan.passive,
+            "var_sharing": plan.sharing,
+            "solution_time": zone._solution_time,
+            "strand_id": zone._strand_id,
+            "aux": _zone_aux(zone, aux, reference) or None,
+        }
+        conn = zone._conn
+        shared = plan.con_sharing
+        if conn is None:
+            # The writers take every array as (I, J, K), nodal or cell-centered
+            dims = zone._known_dims()
+            cells = _cell_dims(dims)
+            data = [
+                cast("npt.NDArray[Any]", var._values).reshape(
+                    cells if var._location is ValueLocation.CELL_CENTERED else dims
+                )
+                for var in active
+            ]
+            writer.write_ordered_zone(data=data, dimensions=dims, **common)
+        elif isinstance(conn, NodeMap):
+            extra: dict[str, Any] = {}
+            if shared is None:
+                extra["node_map"] = conn.node_map
+                given = plan.neighbors
+                flat = mode = None
+                if given is not None:
+                    flat, mode = given.face_neighbors, given.face_neighbor_mode
+                if given is not None and flat is not None and mode is not None:
+                    if isinstance(writer, TecplotSzlWriter):
+                        warnings.warn(
+                            f"Zone {zone._title!r}: face-neighbor connections cannot "
+                            "be written to SZPLT and are left out.",
+                            stacklevel=3,
+                        )
+                    else:
+                        if mode in GLOBAL_MODES:
+                            lookup = zone._zone_lookup(given.zone_frame, out_index)
+                            assert lookup is not None  # narrowed: out_index is given
+                            flat = remap_face_neighbor_zones(flat, mode, lookup)
+                        if flat.size:
+                            extra["face_neighbors"] = flat
+                            extra["face_neighbor_mode"] = mode
+            writer.write_fe_zone(
+                data=data,
+                zone_type=zone._zone_type,
+                con_sharing=shared,
+                **extra,
+                **common,
+            )
+        elif isinstance(conn, SectionMaps):
+            writer.write_femixed_zone(
+                data=data,
+                cell_shapes=None if shared is not None else conn.section_shapes,
+                node_maps=None if shared is not None else conn.node_maps,
+                con_sharing=shared,
+                **common,
+            )
+        else:
+            faces: dict[str, Any] = {}
+            if shared is None:
+                # Boundary connections may name the zones written so far and this one
+                lookup = zone._zone_lookup(
+                    conn.zone_frame,
+                    {uid: i for uid, i in out_index.items() if i <= position},
+                )
+                assert lookup is not None  # narrowed: an output index is given
+                view: Any = SimpleNamespace(
+                    title=zone._title,
+                    face_nodes=conn.face_nodes,
+                    face_node_counts=zone.face_node_counts,
+                    face_left_elements=conn.face_left_elements,
+                    face_right_elements=conn.face_right_elements,
+                    num_boundary_faces=conn.num_boundary_faces,
+                    boundary_connection_counts=conn.boundary_connection_counts,
+                    boundary_connection_elements=conn.boundary_connection_elements,
+                    boundary_connection_zones=conn.boundary_connection_zones,
+                )
+                zone_map = {i: int(out) for i, out in enumerate(lookup) if out >= 0}
+                faces = poly_face_kwargs(view, zone_map)
+            writer.write_poly_zone(
+                data=data,
+                zone_type=zone._zone_type,
+                con_sharing=shared,
+                **faces,
+                **common,
+            )

@@ -1069,7 +1069,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 str(dst),
                 "w",
                 title=reader.title,
-                variables=reader.variables,
+                variables=reader.variable_names,
                 file_type=reader.file_type,
             ) as writer:
                 if len(reader.auxdata) > 0:

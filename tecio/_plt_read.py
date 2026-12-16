@@ -1789,7 +1789,7 @@ class TecplotPltReader(TecplotReader):
         return len(self._var_names)
 
     @property
-    def variables(self) -> list[str]:
+    def variable_names(self) -> list[str]:
         """Ordered list of variable name strings."""
         return list(self._var_names)
 

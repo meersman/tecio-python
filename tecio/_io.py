@@ -253,7 +253,7 @@ class AppendWrite:
 
     Example:
         >>> with tecio.open("flow.szplt", "a") as tec:
-        ...     print(tec.variables)  # variable list from the existing file
+        ...     print(tec.variable_names)  # variable list from the existing file
         ...     print(tec.current_zone)  # number of zones already copied
         ...     tec.write_ordered_zone(
         ...         data=[x_new, y_new, p_new],
@@ -475,9 +475,9 @@ class AppendWrite:
         return self._writer.title
 
     @property
-    def variables(self) -> list[str] | None:
+    def variable_names(self) -> list[str] | None:
         """Variable name list of the output file."""
-        return self._writer.variables
+        return self._writer.variable_names
 
     @property
     def current_zone(self) -> int:
@@ -649,7 +649,7 @@ def _open_append(
     # Resolve writer kwargs from the source file when not explicitly supplied.
     title: str = writer_kwargs.pop("title", reader.title)
     file_type: FileType = writer_kwargs.pop("file_type", reader.file_type)
-    variables: list[str] = writer_kwargs.pop("variables", reader.variables)
+    variables: list[str] = writer_kwargs.pop("variables", reader.variable_names)
 
     # Create a sibling temporary file so the rename at close stays on the same
     # filesystem (required for an atomic os.rename on most OSes).
@@ -978,7 +978,7 @@ def get_variable_list(path: str | os.PathLike) -> list[str]:
     if ext in (".dat", ".tec"):
         return _peek_dat_metadata(path).variable_names
     with _HANDLERS[ext]["r"](str(path)) as r:
-        return list(r.variables)
+        return list(r.variable_names)
 
 
 def get_zone_list(path: str | os.PathLike) -> list[str]:
@@ -1152,4 +1152,4 @@ def peek(path: str | os.PathLike) -> FileSummary:
             ZoneSummary(zone.title, zone.zone_type, zone.num_nodes, zone.num_elements)
             for zone in r.zones
         ]
-        return FileSummary(r.title, r.file_type, list(r.variables), zones)
+        return FileSummary(r.title, r.file_type, list(r.variable_names), zones)

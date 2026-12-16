@@ -641,12 +641,12 @@ class TecplotSzlReader(TecplotReader):
         """Number of variables in the dataset.
 
         Queried directly. Cheaper than the base class's default of
-        ``len(self.variables)``, which would need :attr:`zone` built first.
+        ``len(self.variable_names)``, which would need :attr:`zone` built first.
         """
         return libtecio.tec_data_set_get_num_vars(self._check_handle())
 
     @property
-    def variables(self) -> list[str]:
+    def variable_names(self) -> list[str]:
         """Ordered list of variable name strings.
 
         Variable names are dataset-global in SZL, so this queries them

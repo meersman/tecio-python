@@ -293,12 +293,12 @@ class TestAppendWrite:
         _write_simple_szplt(path)
 
         with tecio.open(str(path), "a") as w:
-            original_vars = w.variables
+            original_vars = w.variable_names
             x = np.linspace(0.0, 1.0, 10, dtype=np.float32)
             w.write_ordered_zone(data=[x, x], title="z2")
 
         with tecio.open(str(path), "r") as r:
-            assert r.variables == original_vars
+            assert r.variable_names == original_vars
 
     def test_title_preserved_by_default(self, tmp_path: Path) -> None:
         """Original dataset title is preserved when not overridden."""
@@ -370,14 +370,14 @@ class TestAppendWrite:
         shutil.copy(_ONERA["szplt"], src)
 
         with tecio.open(str(src), "r") as r:
-            orig_vars = r.variables
+            orig_vars = r.variable_names
             # r.zones[0].num_nodes
 
         np.zeros(10, dtype=np.float32)
         with tecio.open(str(src), "a") as w:
             assert w.current_zone == 1  # two Onera zones copied
             # Append a new tiny zone (all non-Onera variables passive).
-            n_vars = len(w.variables)
+            n_vars = len(w.variable_names)
             passive_vars = set(range(3, n_vars))  # everything except x, y, z
             pts = np.zeros((10, 3), dtype=np.float32)
             nodes = np.array([[i, i + 1] for i in range(9)], dtype=np.int32)
@@ -391,7 +391,7 @@ class TestAppendWrite:
 
         with tecio.open(str(src), "r") as r:
             assert r.num_zones == 3
-            assert r.variables == orig_vars
+            assert r.variable_names == orig_vars
 
     def test_append_preserves_zone_aux_data(self, tmp_path: Path) -> None:
         """Zone-level aux data from the original file survives append."""
@@ -400,7 +400,7 @@ class TestAppendWrite:
 
         with tecio.open(str(src), "a") as w:
             x = np.zeros(5, dtype=np.float32)
-            n_vars = len(w.variables)
+            n_vars = len(w.variable_names)
             passive_vars = set(range(3, n_vars))  # everything except x, y, z
             nodes = np.array([[0, 1], [1, 2], [2, 3], [3, 4]], dtype=np.int32)
             w.write_fe_zone(
@@ -475,7 +475,7 @@ class TestAppendReadWrite:
             assert rw.title == "MyTitle"
             assert rw.file_type == FileType.FULL
             assert rw.num_vars == 2
-            assert rw.variables == ["x", "c"]
+            assert rw.variable_names == ["x", "c"]
 
     def test_num_zones_reports_original_count(self, tmp_path: Path) -> None:
         """``num_zones`` reports the count before any new zones are appended."""
@@ -548,7 +548,7 @@ class TestAppendReadWrite:
             titles = [rw.zones[i].title for i in range(rw.num_zones)]
             assert titles == ["FluidVolume", "WingSurface"]
 
-            n_vars = len(rw.variables)
+            n_vars = len(rw.variable_names)
             passive_vars = set(range(3, n_vars))  # everything except x, y, z
             nodes = np.array([[0, 1], [1, 2]], dtype=np.int32)
             xyz = np.zeros(3, dtype=np.float32)
@@ -609,7 +609,7 @@ class TestGetVariableAndZoneList:
         assert tecio.get_zone_list(str(path)) == ["zone_1", "zone_2", "zone_3"]
 
         with tecio.open(str(path), "r") as r:
-            assert tecio.get_variable_list(str(path)) == list(r.variables)
+            assert tecio.get_variable_list(str(path)) == list(r.variable_names)
             assert tecio.get_zone_list(str(path)) == [z.title for z in r.zones]
 
     def test_dat_unnamed_zone_returns_empty_string(self, tmp_path: Path) -> None:
@@ -702,7 +702,7 @@ class TestPeekAndScalarQueries:
         with tecio.open(str(path), "r") as r:
             assert summary.title == r.title
             assert summary.file_type == r.file_type
-            assert summary.variable_names == list(r.variables)
+            assert summary.variable_names == list(r.variable_names)
             assert [z.title for z in summary.zones] == [z.title for z in r.zones]
             assert [z.zone_type for z in summary.zones] == [
                 z.zone_type for z in r.zones

@@ -245,11 +245,16 @@ def _stage_float_array(buf: io.StringIO, arr: npt.NDArray, fmt: str) -> None:
     """
     flat = np.asarray(arr).ravel()
     vpl = _VALUES_PER_LINE
+    # Integers keep every digit, scientific notation would round a large one
+    text = str if flat.dtype.kind in "iu" else None
     for start in range(0, flat.size, vpl):
         chunk = flat[start : start + vpl]
-        buf.write(
-            _DATA_INDENT + _VALUE_SEP.join(format(float(v), fmt) for v in chunk) + "\n"
+        values = (
+            [text(int(v)) for v in chunk]
+            if text is not None
+            else [format(float(v), fmt) for v in chunk]
         )
+        buf.write(_DATA_INDENT + _VALUE_SEP.join(values) + "\n")
 
 
 def _stage_point_rows(
@@ -269,11 +274,18 @@ def _stage_point_rows(
     """
     if not cols:
         return
-    # Stack into a (n_points, n_vars) matrix then write row by row.
+    # Stack into a (n_points, n_vars) matrix then write row by row. Integer columns
+    # keep every digit, scientific notation would round a large one.
+    is_int = [col.dtype.kind in "iu" for col in cols]
     matrix = np.column_stack(cols) if len(cols) > 1 else cols[0].reshape(-1, 1)
     for row in matrix:
         buf.write(
-            _DATA_INDENT + _VALUE_SEP.join(format(float(v), fmt) for v in row) + "\n"
+            _DATA_INDENT
+            + _VALUE_SEP.join(
+                str(int(v)) if integer else format(float(v), fmt)
+                for v, integer in zip(row, is_int, strict=True)
+            )
+            + "\n"
         )
 
 
@@ -397,11 +409,11 @@ class TecplotDatWriter(TecplotWriter):
         """
         if not var_names:
             raise ValueError("Write requires at least one variable name.")
-        self.variables = var_names
+        self.variable_names = var_names
         self._fp = open(self.path, "w", encoding="utf-8", newline="\n")  # noqa: SIM115
         self._write_file_header()
         self._opened = True
-        self._meta.set_variables(self.variables)
+        self._meta.set_variables(self.variable_names)
 
     def close(self) -> None:
         """Flush and close the output file (safe to call more than once).
@@ -447,6 +459,7 @@ class TecplotDatWriter(TecplotWriter):
         strand_id: int = 0,
         aux: dict[str, Any] | None = None,
         datapacking: DataPacking | str = DataPacking.BLOCK,
+        dimensions: tuple[int, int, int] | None = None,
     ) -> None:
         """Write a complete IJK-ordered zone.
 
@@ -484,6 +497,11 @@ class TecplotDatWriter(TecplotWriter):
                 ``0`` (static) if not defined.
             aux (dict[str, str | float | int]):
                 Zone-level auxiliary data as ``{name: value}`` string pairs.
+            dimensions (tuple[int, int, int] | None):
+                Number of nodes along I, J and K. By default they are inferred from
+                the data. Pass them for a zone with only cell-centered variables,
+                such as one of a SOLUTION file, so that an axis of one cell is not
+                taken to have two nodes when it has one.
             datapacking (DataPacking | str):
                 In :attr:`~tecio.DataPacking.POINT` format, the values for all variables
                 are given for the first point, then the second point, and so on. In
@@ -550,6 +568,7 @@ class TecplotDatWriter(TecplotWriter):
             var_sharing=var_sharing,
             dataset_variables=self._check_variables(),
             meta=self._meta,
+            dimensions=dimensions,
             on_error=self._handle_zone_error,
         )
         if prepared is None:

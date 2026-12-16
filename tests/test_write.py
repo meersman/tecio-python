@@ -1558,7 +1558,7 @@ class TestWriteFEMixedZone:
             w.write_femixed_zone(data=[x, y], cell_shapes=shapes, node_maps=maps)
 
         with tecio.open(str(path), "r") as r:
-            assert r.variables == ["V1", "V2"]
+            assert r.variable_names == ["V1", "V2"]
             assert [zone.title for zone in r.zones] == [
                 "FEMixed_Zone_0",
                 "FEMixed_Zone_1",
@@ -3180,7 +3180,11 @@ class TestWritePolyPlt:
         with (
             tecio.open(str(reference), "r") as r,
             tecio.open(
-                str(copy), "w", title=r.title, variables=r.variables, precision="double"
+                str(copy),
+                "w",
+                title=r.title,
+                variables=r.variable_names,
+                precision="double",
             ) as w,
         ):
             _copy_zones(r, w)

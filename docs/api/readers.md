@@ -49,9 +49,8 @@ x, y, z = r.zones[0].get_array(["x", "y", "z"])  # tuple, for unpacking
 ```
 
 A single key (index or name) returns one array; a list of names returns a
-tuple in the order given. Returns `None` for a passive or shared variable
-(shared resolves to the source zone's real data automatically, `None` only
-means "no data at all"); raises `KeyError` for an unknown name or
+tuple in the order given. Returns `None` for a passive variable; shared variables resolve to
+their source zone's data. Raises `KeyError` for an unknown name or
 `IndexError` for an out-of-range index. There's deliberately no cross-zone
 accessor, to pull one variable across many zones, iterate explicitly so the
 outer axis stays in your code:
@@ -224,9 +223,7 @@ interface above.
    TecplotDatReader
 ```
 
-:::{versionadded} 0.4.0
-Read only `TecplotPltReader` support for several legacy PLT binary versions
-(v7.5, v10.7, v11.1). Note that v7.5 PLT files have no fields for passive
-variables, strand/ solution-time, cell-centered data, or auxilary data. See
-{doc}`legacy_plt_versions` for the full version-by-version comparison.
-:::
+`TecplotPltReader` also provides read-only support for several legacy PLT
+binary versions (v7.5, v10.7, v11.1). Version 7.5 does not represent passive
+variables, strands, solution times, cell-centered values, or auxiliary data.
+See {doc}`legacy_plt_versions` for a comparison of supported versions.

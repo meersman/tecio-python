@@ -1,0 +1,76 @@
+﻿tecio.Dataset
+=============
+
+.. currentmodule:: tecio
+
+.. autoclass:: Dataset
+   :members:
+
+   
+   
+   .. rubric:: Attributes
+
+   .. autosummary::
+   
+      ~Dataset.auxdata
+      ~Dataset.dimension
+      ~Dataset.file_type
+      ~Dataset.grid
+      ~Dataset.labels
+      ~Dataset.num_auxdata_items
+      ~Dataset.num_vars
+      ~Dataset.num_zones
+      ~Dataset.reference
+      ~Dataset.title
+      ~Dataset.units
+      ~Dataset.var_auxdata
+      ~Dataset.variable_names
+      ~Dataset.zones
+   
+   
+
+   
+   
+   
+   .. rubric:: Methods
+
+   .. autosummary::
+   
+      ~Dataset.add_variable
+      ~Dataset.add_zone
+      ~Dataset.branch_connectivity
+      ~Dataset.branch_sharing
+      ~Dataset.copy
+      ~Dataset.create_fe_zone
+      ~Dataset.create_femixed_zone
+      ~Dataset.create_ordered_zone
+      ~Dataset.create_poly_zone
+      ~Dataset.delete_variables
+      ~Dataset.delete_zones
+      ~Dataset.from_dataframe
+      ~Dataset.from_dict
+      ~Dataset.get_var_auxdata
+      ~Dataset.get_zone_auxdata
+      ~Dataset.isel
+      ~Dataset.merge
+      ~Dataset.merge_connectivity
+      ~Dataset.merge_grids
+      ~Dataset.nondimensionalize
+      ~Dataset.pop_variable
+      ~Dataset.pop_zone
+      ~Dataset.redimensionalize
+      ~Dataset.rename_variable
+      ~Dataset.reorder_variables
+      ~Dataset.resolve_face_connections
+      ~Dataset.select
+      ~Dataset.set_grid
+      ~Dataset.set_passive
+      ~Dataset.set_reference_constant
+      ~Dataset.set_reference_property
+      ~Dataset.set_reference_variable
+      ~Dataset.share_connectivity
+      ~Dataset.share_variables
+      ~Dataset.validate
+      ~Dataset.write
+   
+   

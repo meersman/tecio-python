@@ -485,6 +485,65 @@ def _normalize_passive_and_sharing(
     return passive, sharing
 
 
+# Integers a file type holds exactly: its own range, or what a float represents
+_INT_RANGE: dict[DataType, tuple[int, int]] = {
+    DataType.INT32: (-(2**31), 2**31 - 1),
+    DataType.INT16: (-(2**15), 2**15 - 1),
+    DataType.BYTE: (0, 2**8 - 1),
+    DataType.FLOAT: (-(2**24), 2**24),
+    DataType.DOUBLE: (-(2**53), 2**53),
+}
+
+
+def integer_range_problem(
+    arr: npt.NDArray, data_type: DataType, name: str
+) -> str | None:
+    """Return what is wrong with writing integer *arr* as *data_type*, if anything.
+
+    A cast to a narrower integer type wraps around silently, and a float holds only
+    the integers up to ``2**24`` (FLOAT) or ``2**53`` (DOUBLE) exactly, as in PLT
+    files, which store every variable as a float. The check is one pass over an
+    array whose own type is wider than that.
+    """
+    limits = _INT_RANGE.get(data_type)
+    if limits is None or arr.dtype.kind not in "iu" or arr.size == 0:
+        return None
+    low, high = limits
+    info = np.iinfo(arr.dtype)
+    if info.min >= low and info.max <= high:
+        return None
+    first, last = int(arr.min()), int(arr.max())
+    if first >= low and last <= high:
+        return None
+    return (
+        f"Variable {name!r} holds integers from {first} to {last}, outside the range "
+        f"{low} to {high} that {data_type.name} holds exactly, so they would not be "
+        "stored as they are. Use a smaller range, or convert the data to float64 "
+        "(exact up to 2**53) with astype or dtype='float64'."
+    )
+
+
+def check_integer_ranges(
+    arrays: Sequence[npt.NDArray],
+    variable_types: Sequence[DataType],
+    names: Sequence[str],
+) -> None:
+    """Check that integer arrays are written exactly.
+
+    Args:
+        arrays: Data of the active variables.
+        variable_types: The data type each array is written as.
+        names: The name of each variable, for the message.
+
+    Raises:
+        ValueError: If an integer array has a value its type cannot hold exactly.
+    """
+    for arr, data_type, name in zip(arrays, variable_types, names, strict=True):
+        problem = integer_range_problem(arr, data_type, name)
+        if problem is not None:
+            raise ValueError(problem)
+
+
 @dataclass
 class PreparedOrderedZone:
     """Validated, normalized inputs for writing one ordered (IJK) zone.
@@ -514,6 +573,7 @@ def prepare_ordered_zone(
     dataset_variables: Sequence[str],
     meta: WriterMeta,
     on_error: Callable[[], None] | None = None,
+    dimensions: tuple[int, int, int] | None = None,
 ) -> PreparedOrderedZone | None:
     """Validate and normalize inputs for writing an ordered (IJK) zone.
 
@@ -546,6 +606,9 @@ def prepare_ordered_zone(
                            raised, for a format needing extra cleanup on failure (DAT's
                            partial-file deletion; SZL/PLT need none, the C library
                            handles it, so they pass None).
+        dimensions:        Number of nodes along I, J and K, instead of deriving them
+                           from the arrays. Needed for a zone with only cell-centered
+                           data, where an axis of one cell may have one node or two.
 
     Returns:
         A :class:`PreparedOrderedZone` with everything else needed to proceed to the
@@ -610,7 +673,7 @@ def prepare_ordered_zone(
         # Determine validation reference shape. NODAL local or shared variable arrays
         # give shape dimensions directly; CELL_CENTERED is only used as a fallback
         # (ambiguous for a degenerate axis).
-        nodal_shape: tuple[int, ...] | None = None
+        nodal_shape: tuple[int, ...] | None = dimensions
         ndims: int | None = None
         cell_fallback: tuple[int, ...] | None = None
         cell_fallback_ndims: int | None = None
@@ -649,7 +712,11 @@ def prepare_ordered_zone(
 
         if nodal_shape is None:
             if cell_fallback is not None:
-                nodal_shape = tuple(n + 1 for n in cell_fallback)
+                # Only the axes the array has hold cells
+                nodal_shape = tuple(
+                    n + 1 if i < (cell_fallback_ndims or 3) else 1
+                    for i, n in enumerate(cell_fallback)
+                )
                 ndims = cell_fallback_ndims
             else:
                 raise ValueError("Could not determine zone dimensions.")
@@ -694,6 +761,9 @@ def prepare_ordered_zone(
                     f"expected {cell_shape}."
                 )
 
+        check_integer_ranges(
+            arrays, variable_types, [dataset_variables[i] for i in active_var_idx]
+        )
         variable_types_global = [DataType.DOUBLE] * len(dataset_variables)
         value_locations_global = [ValueLocation.NODAL] * len(dataset_variables)
         for local_idx, var_idx in enumerate(active_var_idx):
@@ -839,6 +909,9 @@ def _prepare_zone_variables(
                 f"values, expected {num_cells}."
             )
 
+    check_integer_ranges(
+        arrays, variable_types, [dataset_variables[i] for i in active_var_idx]
+    )
     variable_types_global = [DataType.DOUBLE] * len(dataset_variables)
     value_locations_global = [ValueLocation.NODAL] * len(dataset_variables)
     for local_idx, var_idx in enumerate(active_var_idx):
@@ -1816,7 +1889,8 @@ class TecplotWriter(ABC):
     Attributes:
         path: Output file path.
         title: Dataset title string.
-        variables: Variable name list, or ``None`` if the file has not been opened yet.
+        variable_names: Variable name list, or ``None`` if the file has not been opened
+            yet.
         file_type: File type (FULL, GRID, or SOLUTION).
         current_zone: 0-based index of the most recently written zone. ``-1`` before
             any zone has been written; updated only after a zone-writing method
@@ -1835,7 +1909,7 @@ class TecplotWriter(ABC):
     ) -> None:
         self.path: str = str(path)
         self.title: str = title
-        self.variables: list[str] | None = variables
+        self.variable_names: list[str] | None = variables
         self.file_type: FileType = file_type
         self.current_zone: int = -1
         self.auxdataset: dict[str, str] = {}
@@ -1846,8 +1920,8 @@ class TecplotWriter(ABC):
             file_type=self.file_type,
             file_format=self._file_format,
         )
-        if self.variables is not None:
-            self._open(self.variables)
+        if self.variable_names is not None:
+            self._open(self.variable_names)
 
     @property
     @abstractmethod
@@ -1894,12 +1968,12 @@ class TecplotWriter(ABC):
         Raises:
             RuntimeError: If the variable names have not been set yet.
         """
-        if self.variables is None:
+        if self.variable_names is None:
             raise RuntimeError(
                 "Attempted to access variable name list before they were set. "
                 "Ensure variables are set on initialization or zone write."
             )
-        return self.variables
+        return self.variable_names
 
     @property
     def meta(self) -> WriterMeta:
@@ -1989,6 +2063,7 @@ class TecplotWriter(ABC):
         strand_id: int = 0,
         aux: dict[str, Any] | None = None,
         datapacking: DataPacking | str = DataPacking.BLOCK,
+        dimensions: tuple[int, int, int] | None = None,
     ) -> None:
         """Write a complete structured zone."""
 
