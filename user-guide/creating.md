@@ -33,15 +33,15 @@ coordinates and solution values. The following example also creates a
 cell-centered scalar field:
 
 ```python
-x, y = np.meshgrid(np.arange(4.), np.arange(3.), indexing="ij")
+x, y = np.meshgrid(np.arange(4.0), np.arange(3.0), indexing="ij")
 p = 101325.0 + 100.0 * x
 zone = ds.create_ordered_zone(title="plate", data={"x": x, "y": y, "p": p})
 ds.set_grid(x="x", y="y")
 
 zone["q"] = np.hypot(x, y)  # create a new nodal variable
-zone["q"] = 0.0             # replace existing values with a constant
+zone["q"] = 0.0  # replace existing values with a constant
 zone.add_variable("c", 2.0, location="cell")
-zone.set_passive("q")        # remove the values, retaining the variable name
+zone.set_passive("q")  # remove the values, retaining the variable name
 ```
 
 Each variable name has an entry in every zone. A new variable is passive in
@@ -92,12 +92,10 @@ but operations that require the mesh cannot proceed.
 
 ```python
 mesh = tecio.Dataset()
-triangle = mesh.create_fe_zone(
-    zone_type="FETRIANGLE", num_nodes=4, num_elements=2
-)
-triangle["x"] = np.array([0., 1., 1., 0.])
-triangle["y"] = np.array([0., 0., 1., 1.])
-triangle["c"] = np.array([1., 2.])  # cell-centered, two elements
+triangle = mesh.create_fe_zone(zone_type="FETRIANGLE", num_nodes=4, num_elements=2)
+triangle["x"] = np.array([0.0, 1.0, 1.0, 0.0])
+triangle["y"] = np.array([0.0, 0.0, 1.0, 1.0])
+triangle["c"] = np.array([1.0, 2.0])  # cell-centered, two elements
 assert triangle.node_map is None
 triangle.node_map = np.array([[0, 1, 2], [0, 2, 3]])
 mesh.set_grid(x="x", y="y")
@@ -233,10 +231,10 @@ surface = mesh.create_fe_zone(
     title="wall",
     node_map=[[0, 1, 2], [0, 2, 3]],
     data={
-        "x": np.array([0., 1., 1., 0.]),
-        "y": np.array([0., 0., 1., 1.]),
+        "x": np.array([0.0, 1.0, 1.0, 0.0]),
+        "y": np.array([0.0, 0.0, 1.0, 1.0]),
         "z": np.zeros(4),
-        "qdot": np.array([200., 220.]),
+        "qdot": np.array([200.0, 220.0]),
     },
     locations={"qdot": "cell"},
 )

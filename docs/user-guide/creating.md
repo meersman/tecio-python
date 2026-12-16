@@ -31,7 +31,7 @@ are omitted with a warning. Neither library is required by tecio.
 An ordered zone can be created from nodal arrays:
 
 ```python
-x, y = np.meshgrid(np.arange(4.), np.arange(3.), indexing="ij")
+x, y = np.meshgrid(np.arange(4.0), np.arange(3.0), indexing="ij")
 zone = ds.create_ordered_zone(data={"x": x, "y": y})
 ```
 
@@ -82,9 +82,7 @@ For example, establish the number of nodes and elements before assigning
 connectivity:
 
 ```python
-triangle = ds.create_fe_zone(
-    zone_type="FETRIANGLE", num_nodes=4, num_elements=2
-)
+triangle = ds.create_fe_zone(zone_type="FETRIANGLE", num_nodes=4, num_elements=2)
 ```
 
 For FEMIXED zones, use {meth}`~tecio.Zone.set_sections` to assign cell

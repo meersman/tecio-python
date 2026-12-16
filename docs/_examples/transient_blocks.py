@@ -1,6 +1,7 @@
 """Construct a transient multiblock dataset with shared coordinates."""
 
 import numpy as np
+
 import tecio
 
 ds = tecio.Dataset(title="Transient blocks")

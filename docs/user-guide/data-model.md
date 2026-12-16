@@ -39,10 +39,10 @@ zone has a passive heat-flux variable; its absence does not require a dummy
 array or a separate schema.
 
 ```python
-ds.variable_names               # global variable names
-zone = ds.zones["wall"]          # one Zone
-var = zone.variables["qdot"]    # one Variable
-values = zone["qdot"]           # the data, if present
+ds.variable_names  # global variable names
+zone = ds.zones["wall"]  # one Zone
+var = zone.variables["qdot"]  # one Variable
+values = zone["qdot"]  # the data, if present
 ```
 
 Zero-based integer indices are also supported. Zone and variable

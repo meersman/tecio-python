@@ -93,7 +93,7 @@ ds.add_variable("t0", 300.0)  # a number, float32
 ds.add_variable("id", list(range(ds.num_zones)), dtype="int32")
 ds.add_variable(
     "dynamic_pressure",
-    func=lambda z: 0.5 * z["rho"] * (z["u"]**2 + z["v"]**2),
+    func=lambda z: 0.5 * z["rho"] * (z["u"] ** 2 + z["v"] ** 2),
     location="cell",
     zones=["wing"],
 )
