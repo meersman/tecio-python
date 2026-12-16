@@ -400,12 +400,16 @@ class Variable:
             return
         if isinstance(values, Variable):
             location = location or values._location
-            values = values._values
-        if isinstance(values, PassiveVariable) or values is None:
+            source: npt.ArrayLike | None = values._values
+        elif isinstance(values, PassiveVariable):
+            source = None
+        else:
+            source = values
+        if source is None:
             if self._values is not None:
                 raise ValueError("Use set_passive() to make a variable passive.")
             return
-        self._values = as_values(values)
+        self._values = as_values(source)
         if location is not None:
             self._location = location
 

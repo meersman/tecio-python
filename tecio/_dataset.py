@@ -4230,7 +4230,7 @@ class Dataset:
         zone = plan.zone
         variables = [zone._vars[var_indices[i]] for i in plan.own]
         active = [var for var in variables if var._values is not None]
-        data = [var._values for var in active]
+        data = [cast("npt.NDArray[Any]", var._values) for var in active]
         common: dict[str, Any] = {
             "title": zone._title,
             "value_locations": [var._location for var in variables],

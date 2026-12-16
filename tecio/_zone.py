@@ -1004,7 +1004,8 @@ class Zone:
         self,
         title: str = "",
         zone_type: ZoneType | str = ZoneType.ORDERED,
-        data: Mapping[str, npt.ArrayLike | Variable | PassiveVariable] | None = None,
+        data: Mapping[str, npt.ArrayLike | Variable | PassiveVariable | None]
+        | None = None,
         *,
         locations: Mapping[str, ValueLocation | str] | None = None,
         dimensions: Sequence[int] | None = None,
@@ -1179,7 +1180,7 @@ class Zone:
 
     def _init_data(
         self,
-        data: Mapping[str, npt.ArrayLike | Variable | PassiveVariable],
+        data: Mapping[str, npt.ArrayLike | Variable | PassiveVariable | None],
         locations: Mapping[str, ValueLocation | str],
     ) -> None:
         """Create the variables of *data*, setting the ordered dimensions if needed.
