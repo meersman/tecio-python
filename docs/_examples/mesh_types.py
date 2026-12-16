@@ -1,6 +1,7 @@
 """Write examples of mixed-element and polygonal surface zones."""
 
 import numpy as np
+
 import tecio
 
 # A quadrilateral followed by a triangle, with one value per element.
@@ -9,9 +10,9 @@ zone = mixed.create_femixed_zone(
     cell_shapes=[tecio.FeCellShape.QUADRILATERAL, tecio.FeCellShape.TRIANGLE],
     node_maps=[np.array([[0, 1, 2, 3]]), np.array([[1, 4, 2]])],
     data={
-        "x": np.array([0., 1., 1., 0., 2.]),
-        "y": np.array([0., 0., 1., 1., 0.5]),
-        "p": np.array([100., 150.]),
+        "x": np.array([0.0, 1.0, 1.0, 0.0, 2.0]),
+        "y": np.array([0.0, 0.0, 1.0, 1.0, 0.5]),
+        "p": np.array([100.0, 150.0]),
     },
     locations={"p": "cell"},
 )
@@ -28,9 +29,9 @@ zone = polygons.create_poly_zone(
     face_left_elements=np.array([0, 1, 1, 1, 0, 0, 0]),
     face_right_elements=np.array([-1, -1, -1, -1, -1, -1, 1]),
     data={
-        "x": np.array([0., 1., 2., 0., 1., 2.]),
-        "y": np.array([0., 0., 0., 1., 1., 1.]),
-        "p": np.array([100., 150.]),
+        "x": np.array([0.0, 1.0, 2.0, 0.0, 1.0, 2.0]),
+        "y": np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+        "p": np.array([100.0, 150.0]),
     },
     locations={"p": "cell"},
 )

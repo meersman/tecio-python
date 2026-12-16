@@ -1,6 +1,7 @@
 """Create, analyze and round-trip a small ordered CFD field."""
 
 import numpy as np
+
 import tecio
 
 # Construct an ordered plane with nodal velocity and cell-centered pressure.
