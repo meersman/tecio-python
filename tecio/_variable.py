@@ -35,6 +35,7 @@ from ._auxdata import AuxData
 from ._constants import DataType, ValueLocation
 from ._containers import ZoneList
 from ._located import PassiveVariable
+from ._nondim import carry_state
 from ._szl_write import _infer_data_type
 from ._utils import public_dir
 from ._validate import check_format, check_precision, finish
@@ -157,7 +158,7 @@ class Variable:
             variable is attached to one, defaults to NODAL otherwise.
     """
 
-    __slots__ = ("_name", "_values", "_location", "_zone", "_aux", "__weakref__")
+    __slots__ = ("_name", "_data", "_location", "_zone", "_aux", "__weakref__")
 
     def __init__(
         self,
@@ -167,7 +168,8 @@ class Variable:
         value_location: ValueLocation | str | None = None,
     ) -> None:
         self._name: str = check_name(name)
-        self._values: npt.NDArray[Any] | None = (
+        self._zone: weakref.ReferenceType[Zone] | None = None
+        self._data: npt.NDArray[Any] | None = (
             None if values is None else as_values(values)
         )
         self._location: ValueLocation = (
@@ -175,17 +177,32 @@ class Variable:
             if value_location is None
             else as_value_location(value_location)
         )
-        self._zone: weakref.ReferenceType[Zone] | None = None
         self._aux: AuxData | None = None
+
+    @property
+    def _values(self) -> npt.NDArray[Any] | None:
+        """The stored array, ``None`` if passive."""
+        return self._data
+
+    @_values.setter
+    def _values(self, values: npt.NDArray[Any] | None) -> None:
+        # The dataset keeps track of which zones hold the same array
+        old = self._data
+        self._data = values
+        ref = self._zone
+        zone = ref() if ref is not None else None
+        dataset = zone.dataset if zone is not None else None
+        if dataset is not None and old is not values:
+            dataset._share_move(self, old, values)
 
     @classmethod
     def _passive(cls, name: str, zone: weakref.ReferenceType[Zone]) -> Variable:
         """Return a passive variable owned by *zone*, without validating *name*."""
         var = object.__new__(cls)
         var._name = name
-        var._values = None
-        var._location = ValueLocation.NODAL
         var._zone = zone
+        var._data = None
+        var._location = ValueLocation.NODAL
         var._aux = None
         return var
 
@@ -202,23 +219,28 @@ class Variable:
             copied = memo.get(id(values))
             if copied is None:
                 copied = memo[id(values)] = values.copy()
+                carry_state(values, copied)
             values = copied
         var = object.__new__(type(self))
         var._name = self._name
-        var._values = values
-        var._location = self._location
         var._zone = zone
+        var._data = values
+        var._location = self._location
         var._aux = None
         return var
 
     def __copy__(self) -> Variable:
         """Return a copy that belongs to no zone and references the same data."""
-        return Variable(self._name, self._values, value_location=self._location)
+        var = Variable(self._name, self._values, value_location=self._location)
+        carry_state(self._values, var._values)
+        return var
 
     def __deepcopy__(self, memo: dict[int, Any]) -> Variable:
         """Return a copy that belongs to no zone and owns its data."""
         values = None if self._values is None else self._values.copy()
-        return Variable(self._name, values, value_location=self._location)
+        var = Variable(self._name, values, value_location=self._location)
+        carry_state(self._values, var._values)
+        return var
 
     def __dir__(self) -> list[str]:  # pragma: no cover
         """List only the public attributes and methods.
@@ -442,10 +464,8 @@ class Variable:
 
     def is_shared(self) -> bool:
         """Return True if another zone of the dataset holds the same data array."""
-        return any(
-            other is not self and other._values is self._values
-            for _, other in self._peers()
-        )
+        dataset = self._share_dataset()
+        return dataset is not None and dataset._share_group(self) is not None
 
     def _peers(self) -> list[tuple[int, Variable]]:
         """Return ``(zone index, variable)`` for this variable in every zone."""
@@ -467,14 +487,14 @@ class Variable:
 
     def _sharing_zones(self) -> list[Zone]:
         """Return the zones holding this variable's array, in order, if it is shared."""
-        values = self._values
-        zone = self.zone
-        dataset = zone.dataset if zone is not None else None
-        if values is None or zone is None or dataset is None:
-            return []
-        position = zone._position(self)
-        members = [z for z in dataset._zones if z._vars[position]._values is values]
-        return members if len(members) > 1 else []
+        dataset = self._share_dataset()
+        return [] if dataset is None else dataset._share_zones(self)
+
+    def _share_dataset(self) -> Dataset | None:
+        """Return the dataset of this variable's zone if it has data, else ``None``."""
+        ref = self._zone
+        zone = ref() if ref is not None else None
+        return zone.dataset if zone is not None and self._data is not None else None
 
     def validate(
         self,
@@ -573,7 +593,9 @@ class Variable:
         """Give this variable its own copy of data shared with other zones."""
         if self.is_shared():
             assert self._values is not None  # narrowed: passive data is never shared
-            self._values = self._values.copy()
+            copied = self._values.copy()
+            carry_state(self._values, copied)
+            self._values = copied
 
 
 class Sharing:

@@ -325,7 +325,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         with tecio_open(str(src), "r") as reader:
             num_vars: int = reader.num_vars
-            all_var_names: list[str] = reader.variables
+            all_var_names: list[str] = reader.variable_names
 
             # Resolve and validate zone filter.
             if args.zones is not None:

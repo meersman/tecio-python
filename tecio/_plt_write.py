@@ -285,17 +285,17 @@ class TecplotPltWriter(TecplotWriter):
         Args:
             var_names: Ordered list of variable name strings.
         """
-        self.variables = var_names
+        self.variable_names = var_names
         libtecio.tecini142(
             filename=self.path,
-            variables=self.variables,
+            variables=self.variable_names,
             title=self.title,
             file_format=FileFormat.PLT,
             file_type=self.file_type,
             vis_double=self.precision,
         )
         self._opened = True
-        self._meta.set_variables(self.variables)
+        self._meta.set_variables(self.variable_names)
 
     def close(self) -> None:
         """Finalize and close the PLT file (safe to call more than once).
@@ -335,6 +335,7 @@ class TecplotPltWriter(TecplotWriter):
         strand_id: int = 0,
         aux: dict[str, Any] | None = None,
         datapacking: DataPacking | str = DataPacking.BLOCK,
+        dimensions: tuple[int, int, int] | None = None,
     ) -> None:
         """Write a complete IJK-ordered zone.
 
@@ -378,6 +379,11 @@ class TecplotPltWriter(TecplotWriter):
                 ``0`` (static) if not defined.
             aux (dict[str, str | float | int]):
                 Zone-level auxiliary data as ``{name: value}`` string pairs.
+            dimensions (tuple[int, int, int] | None):
+                Number of nodes along I, J and K. By default they are inferred from
+                the data. Pass them for a zone with only cell-centered variables,
+                such as one of a SOLUTION file, so that an axis of one cell is not
+                taken to have two nodes when it has one.
             datapacking (DataPacking | str):
                 In :attr:`~tecio.DataPacking.POINT` format, the values for all variables
                 are given for the first point, then the second point, and so on. In
@@ -455,6 +461,7 @@ class TecplotPltWriter(TecplotWriter):
             var_sharing=var_sharing,
             dataset_variables=self._check_variables(),
             meta=self._meta,
+            dimensions=dimensions,
         )
         if prepared is None:
             return

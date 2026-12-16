@@ -344,7 +344,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         with tecio_open(str(src), "r") as reader:
             # Propagate dataset-level metadata to the writer.
             title: str = reader.title
-            variables: list[str] = reader.variables
+            variables: list[str] = reader.variable_names
             file_type = reader.file_type
 
             with tecio_open(

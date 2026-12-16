@@ -757,7 +757,7 @@ def _run_strip_or_export(args: argparse.Namespace, src: Path) -> int:
                     str(strip_dst),
                     "w",
                     title=reader.title,
-                    variables=reader.variables,
+                    variables=reader.variable_names,
                     file_type=reader.file_type,
                 ) as writer:
                     for zone in reader.zones:
@@ -856,7 +856,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         with tecio_open(str(src), "r") as reader:
-            var_names: list[str] = reader.variables
+            var_names: list[str] = reader.variable_names
             num_vars: int = reader.num_vars
             num_zones: int = reader.num_zones
 

@@ -1282,7 +1282,7 @@ class TestTecelretyp:
         out = tmp_path / f"out{dataset.suffix}"
         assert tecelretyp([str(dataset), "-o", str(out)]) == 0
         with tecio.open(str(dataset), "r") as a, tecio.open(str(out), "r") as b:
-            assert b.variables == a.variables
+            assert b.variable_names == a.variable_names
             assert b.num_zones == a.num_zones
             for za, zb in zip(a.zones, b.zones, strict=True):
                 assert zb.title == za.title

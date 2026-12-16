@@ -479,6 +479,14 @@ class DatasetReference:
             "set_reference_property",
         )
 
+    def nondimensional(self) -> dict[str, tuple[float, str]]:
+        """Return the variables that are nondimensional, with their scale and method.
+
+        The state belongs to the data, so a variable counts only if it is
+        nondimensional in every zone that has data for it.
+        """
+        return self._dataset._nondim
+
     def available(self) -> dict[str, dict[str, str]]:
         """Return the items that are not set, with a one-line description each.
 

@@ -55,13 +55,21 @@ import warnings
 import weakref
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast, overload
 
 import numpy as np
 import numpy.typing as npt
 
 from ._auxdata import AuxData
-from ._constants import DataType, FaceNeighborMode, FeCellShape, ValueLocation, ZoneType
+from ._constants import (
+    DataType,
+    FaceNeighborMode,
+    FeCellShape,
+    FileType,
+    ValueLocation,
+    ZoneType,
+)
 from ._containers import VariableList, select_variable_arrays
 from ._elements import _FACE_NODES, CELL_SHAPE_DIMENSION, cell_face_neighbors
 from ._located import (
@@ -71,6 +79,7 @@ from ._located import (
     SharingWarning,
     guard_array,
 )
+from ._nondim import carry_state
 from ._reader import _NODES_PER_ELEM, reshape_face_connections
 from ._reference import (
     ZONE_PROPERTIES,
@@ -239,6 +248,74 @@ def _fit_all(
         else:
             return False
     return True
+
+
+# Zone types the writers of a format refuse
+_UNSUPPORTED_ZONES: dict[str, frozenset[ZoneType]] = {
+    "szplt": frozenset({ZoneType.FEPOLYGON, ZoneType.FEPOLYHEDRON}),
+    "plt": frozenset({ZoneType.FEMIXED}),
+    "dat": frozenset({ZoneType.FEMIXED}),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _Pick:
+    """What an index selects along one axis of an ordered zone.
+
+    Attributes:
+        nodes: The selected node indices.
+        cells: The cells they hold values for, one fewer than the nodes unless a
+            single node is selected, where it is the cell next to it.
+        drop: The axis goes, it was selected by an integer.
+    """
+
+    nodes: range
+    cells: range
+    drop: bool
+
+    def index(self, nodal: bool) -> slice:
+        """Return the slice of the nodal or the cell-centered axis."""
+        picked = self.nodes if nodal else self.cells
+        stop = picked.stop if picked.stop >= 0 else None
+        return slice(picked.start, stop, picked.step)
+
+
+def _pick(axis: str, size: int, key: int | slice, squeeze: bool) -> _Pick:
+    """Return what *key* selects along an axis of *size* nodes.
+
+    A slice selects nodes, and the cells between them: the cell above each selected
+    node but the last (below it going down). A single node selects the cell above
+    it, the last node the cell below it.
+
+    Raises:
+        IndexError: If an integer is out of range.
+        ValueError: If a slice selects nothing.
+        TypeError: If *key* is not an integer or a slice.
+    """
+    if isinstance(key, (bool, np.bool_)) or not isinstance(
+        key, (int, np.integer, slice)
+    ):
+        raise TypeError(
+            f"The index of axis {axis!r} must be an integer or a slice, got {key!r}"
+        )
+    cell = max(size - 2, 0)
+    if isinstance(key, slice):
+        nodes = range(size)[key]
+        if not nodes:
+            raise ValueError(f"The slice {key} selects no nodes of axis {axis!r}.")
+        if len(nodes) == 1:
+            return _Pick(
+                nodes, range(min(nodes[0], cell), min(nodes[0], cell) + 1), False
+            )
+        cells = nodes[:-1] if nodes.step > 0 else nodes[1:]
+        return _Pick(nodes, cells, False)
+    index = int(key) + size if key < 0 else int(key)
+    if not 0 <= index < size:
+        raise IndexError(
+            f"Index {key} is out of range for axis {axis!r} of size {size}."
+        )
+    at = min(index, cell)
+    return _Pick(range(index, index + 1), range(at, at + 1), squeeze)
 
 
 @dataclass
@@ -830,6 +907,33 @@ def _as_face_map(
 # ======================================================================================
 
 
+# Zone titles named in a message about shared data
+_TITLES = 5
+
+
+def _sharing_note(var: Variable, role: str) -> str:
+    """Return what to say about changing the shared data of *var* in place."""
+    name = var._name
+    members = var._sharing_zones()
+    if role == "source":
+        titles = ", ".join(repr(z._title) for z in members[:_TITLES])
+        if len(members) > _TITLES:
+            titles += f" and {len(members) - _TITLES} more"
+        return (
+            f"Variable {name!r} is shared by zones {titles}. An in-place change "
+            f"applies to all of them, call branch_sharing({name!r}) first to change "
+            "the zones individually."
+        )
+    zone = var.zone
+    title = None if zone is None else zone._title
+    source = members[0]._title if members else "?"
+    return (
+        f"Variable {name!r} of zone {title!r} shares its data with zone {source!r}, "
+        f"so it cannot be changed in place. Assign a new array, zone[{name!r}] = ..., "
+        f"or call branch_sharing({name!r}) first."
+    )
+
+
 class Zone:
     """One zone held in memory: metadata, variables, and connectivity.
 
@@ -1275,7 +1379,10 @@ class Zone:
     def zone_index(self) -> int | None:
         """0-based index of this zone in its dataset, or ``None`` without one."""
         dataset = self.dataset
-        return None if dataset is None else dataset._zones.index(self)
+        if dataset is None:
+            return None
+        index = dataset._order().get(id(self))
+        return dataset._zones.index(self) if index is None else index
 
     # -- Metadata ----------------------------------------------------------------------
 
@@ -1609,27 +1716,11 @@ class Zone:
         if values is None:
             return PassiveVariable(var._name, self._title, self.zone_index)
         self._require_initialized()
-        role, note = None, ""
-        if self.dataset is not None:
-            members = var._sharing_zones()
-            if members:
-                name = var._name
-                if members[0] is self:
-                    titles = ", ".join(repr(z._title) for z in members)
-                    role = "source"
-                    note = (
-                        f"Variable {name!r} is shared by zones {titles}. An in-place "
-                        "change applies to all of them, call branch_sharing("
-                        f"{name!r}) first to change the zones individually."
-                    )
-                else:
-                    role = "sharer"
-                    note = (
-                        f"Variable {name!r} of zone {self._title!r} shares its data "
-                        f"with zone {members[0]._title!r}, so it cannot be changed in "
-                        f"place. Assign a new array, zone[{name!r}] = ..., or call "
-                        f"branch_sharing({name!r}) first."
-                    )
+        role = None
+        dataset = self.dataset
+        if dataset is not None:
+            role = dataset._share_role(var)
+        note = partial(_sharing_note, var, role) if role else ""
         return Located.wrap(values, var._location, self, var._name, role, note)
 
     def __setitem__(
@@ -1871,7 +1962,9 @@ class Zone:
             others = [z for z in var._sharing_zones() if z is not self]
         self._commit(plan)
         if others:
-            titles = ", ".join(repr(z._title) for z in others)
+            titles = ", ".join(repr(z._title) for z in others[:_TITLES])
+            if len(others) > _TITLES:
+                titles += f" and {len(others) - _TITLES} more"
             warnings.warn(
                 f"Variable {var._name!r} of zone {self._title!r} no longer shares "
                 f"its data with zone(s) {titles}.",
@@ -1983,7 +2076,10 @@ class Zone:
         """
         fmt, kind = check_format(format), check_precision(precision)
         chosen = self._vars if variables is None else self._select(variables)
-        problems = self._problems(chosen, fmt, kind) + self._writable_problems(chosen)
+        dataset = self.dataset
+        solution = dataset is not None and dataset.file_type is FileType.SOLUTION
+        problems = self._problems(chosen, fmt, kind)
+        problems += self._writable_problems(chosen, solution)
         return finish(problems, raise_errors)
 
     def _select(self, variables: Iterable[int | str] | int | str) -> list[Variable]:
@@ -2014,10 +2110,24 @@ class Zone:
             problems.extend(var._problems(fmt, precision))
         return problems
 
-    def _writable_problems(self, variables: Sequence[Variable]) -> list[str]:
-        """Return a problem if *variables* lack the nodal variables the zone needs."""
+    def _format_problem(self, fmt: str | None) -> str | None:
+        """Return why a file of format *fmt* cannot hold this zone, if it cannot."""
+        if fmt is None or self._zone_type not in _UNSUPPORTED_ZONES.get(fmt, ()):
+            return None
+        return (
+            f"Zone {self._title!r} is a {self._zone_type.name} zone, which "
+            f"{fmt.upper()} files cannot hold."
+        )
+
+    def _writable_problems(
+        self, variables: Sequence[Variable], solution: bool = False
+    ) -> list[str]:
+        """Return a problem if *variables* lack the nodal variables the zone needs.
+
+        A SOLUTION file takes the grid from its GRID file, so it needs none.
+        """
         active = [var for var in variables if var._values is not None]
-        if not active or not self.is_initialized or self._conn_missing():
+        if solution or not active or not self.is_initialized or self._conn_missing():
             return []
         nodal = sum(var._location is ValueLocation.NODAL for var in active)
         needed = max(1, self.cell_dimension)
@@ -2079,15 +2189,17 @@ class Zone:
         dataset = self.dataset
         if dataset is None:
             return None
-        position = next(
-            (i for i, var in enumerate(self._vars) if var._name == name),
-            len(self._vars),
-        )
-        for zone in dataset._zones:
-            if zone is self or position >= len(zone._vars):
-                continue
-            var = zone._vars[position]
-            if var._values is arr and zone._dims is not None:
+        group = dataset._shares.get((id(arr), name))
+        if group is None:
+            return None
+        for var in group.members.values():
+            zone = var.zone
+            if (
+                zone is not None
+                and zone is not self
+                and var._data is arr
+                and zone._dims is not None
+            ):
                 return zone._dims, var._location
         return None
 
@@ -2807,6 +2919,128 @@ class Zone:
             for zone in dataset._zones
         ):
             self._conn = conn.copy()
+
+    # -- Slicing -----------------------------------------------------------------------
+
+    def isel(
+        self,
+        indexers: Mapping[str, int | slice] | None = None,
+        *,
+        squeeze: bool = True,
+        deep: bool = False,
+        **indexers_kwargs: int | slice,
+    ) -> Zone:
+        """Return the part of an ordered zone selected by node indices.
+
+        The axes are ``i``, ``j`` and ``k``, an index is an integer or a slice of
+        the nodes of that axis, as in :meth:`xarray.Dataset.isel`. An axis that is
+        not named is kept whole. Nodal variables are cut at the selected nodes.
+        Cell-centered variables keep the cells between them: ``i=slice(10, 50)``
+        keeps cells 10 to 48. A single node, from an integer or a slice, keeps the
+        cell above it, the one below it for the last node. A step larger than one
+        keeps the cell above each selected node as it is, the values are not
+        averaged.
+
+        Args:
+            indexers: ``{"i": index, ...}``. May be combined with keywords.
+            squeeze: An integer index removes the axis, so ``k=-1`` of an IJK zone
+                gives an IJ zone and ``i=0`` gives a zone of the old J and K. With
+                ``False``, or for a slice of one node, the axis is kept with one
+                node and the data is the same.
+            deep: Copy the data. By default the arrays are views of the data of this
+                zone wherever a slice allows it, so writing to one changes the
+                other and a small slice keeps the whole array alive. Strided views
+                are stored and written as they are.
+            **indexers_kwargs: ``i=...``, ``j=...``, ``k=...``.
+
+        Returns:
+            A new zone that belongs to no dataset. The title, solution time, strand
+            and auxiliary data are copied, as are the boundary properties, which
+            are those of the whole zone, set them again for a slice at another
+            boundary. Passive variables stay passive. The nondimensional state of
+            the data is kept.
+
+        Raises:
+            TypeError: If the zone is not ordered, or an index is not an integer
+                or a slice.
+            ValueError: If the zone has no dimensions yet, an axis is not ``i``,
+                ``j`` or ``k``, or a slice selects nothing.
+            IndexError: If an integer is out of range.
+
+        Example:
+            >>> plane = zone.isel(k=-1)  # the last K plane, an IJ zone
+            >>> coarse = zone.isel(i=slice(None, None, 2), j=slice(10, 50))
+            >>> line = zone.isel(i=0, j=0)  # the K line
+        """
+        return self._isel(indexers, indexers_kwargs, squeeze, deep, {})
+
+    def _isel(
+        self,
+        indexers: Mapping[str, int | slice] | None,
+        keywords: Mapping[str, int | slice],
+        squeeze: bool,
+        deep: bool,
+        memo: dict[tuple[Any, ...], npt.NDArray[Any]],
+    ) -> Zone:
+        """Return the zone :meth:`isel` describes.
+
+        The arrays cut from the same array in the same way are the same array while
+        the *memo* is shared, so zones that share data still do.
+
+        Raises:
+            TypeError: If the zone is not ordered.
+            ValueError: If the zone has no dimensions, or an axis is wrong.
+        """
+        if self._zone_type is not ZoneType.ORDERED:
+            raise TypeError(
+                f"Only ordered zones can be indexed, zone {self._title!r} is "
+                f"{self._zone_type.name}."
+            )
+        dims = self._dims
+        if dims is None:
+            raise ValueError(
+                f"Zone {self._title!r} has no dimensions yet, set its data first."
+            )
+        keys: dict[str, int | slice] = {}
+        for source in (indexers or {}, keywords):
+            for name, key in source.items():
+                axis = str(name).lower()
+                if axis not in ("i", "j", "k"):
+                    raise ValueError(f"Unknown axis {name!r}, use 'i', 'j' or 'k'.")
+                if axis in keys:
+                    raise ValueError(f"Axis {axis!r} is indexed twice.")
+                keys[axis] = key
+        picks = tuple(
+            _pick(axis, size, keys.get(axis, slice(None)), squeeze)
+            for axis, size in zip("ijk", dims, strict=True)
+        )
+        kept = [len(p.nodes) for p in picks if not p.drop]
+        new_dims = _pad3(tuple(kept))
+        node_shape = _natural(new_dims)
+        cell_shape = tuple(_cell_dims(new_dims)[a] for a in _active_axes(new_dims))
+
+        zone = self._copy(None)
+        zone._uid = object()
+        zone._dims = new_dims
+        node_index = tuple(p.index(True) for p in picks)
+        cell_index = tuple(p.index(False) for p in picks)
+        for var in zone._vars:
+            values = var._values
+            if values is None:
+                continue
+            nodal = var._location is ValueLocation.NODAL
+            key = (id(values), nodal, tuple((p.nodes, p.cells, p.drop) for p in picks))
+            cut = memo.get(key)
+            if cut is None:
+                form = dims if nodal else _cell_dims(dims)
+                view = values.reshape(form)[node_index if nodal else cell_index]
+                cut = view.reshape(node_shape if nodal else cell_shape)
+                if deep:
+                    cut = cut.copy()
+                carry_state(values, cut)
+                memo[key] = cut
+            var._values = cut
+        return zone
 
     # -- Copying -----------------------------------------------------------------------
 

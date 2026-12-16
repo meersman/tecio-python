@@ -181,7 +181,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"File Type              : {tec.file_type}")
         print(f"Dataset Title          : {tec.title}")
         print(f"Num Vars               : {tec.num_vars}")
-        print(f"Variables              : {tec.variables}")
+        print(f"Variables              : {tec.variable_names}")
         print(f"Num Zones              : {tec.num_zones}")
         print(f"Dataset Aux Items      : {tec.num_auxdata_items}")
 

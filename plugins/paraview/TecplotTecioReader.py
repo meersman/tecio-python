@@ -305,7 +305,7 @@ def _resolve_common_var(reader: _TecioReader, key: str) -> str | None:
             f"[1, {reader.num_vars}]; ignoring."
         )
         return None
-    return reader.variables[index - 1]
+    return reader.variable_names[index - 1]
 
 
 def _coerce_aux_value(value: str) -> int | float | str:
@@ -745,7 +745,7 @@ class TecplotReader(VTKPythonAlgorithmBase):
     def _sync_selections(self, reader: _TecioReader) -> None:
         """(Re)populate the array and zone selections for a newly opened file."""
         self._array_selection.RemoveAllArrays()
-        for name in reader.variables:
+        for name in reader.variable_names:
             self._array_selection.AddArray(name)
 
         self._zone_selection.RemoveAllArrays()
@@ -808,7 +808,7 @@ class TecplotReader(VTKPythonAlgorithmBase):
             reader = self._get_reader()
         except Exception:  # noqa: BLE001 - domain refresh must not raise into the UI
             reader = None
-        names = list(reader.variables) if reader is not None else []
+        names = list(reader.variable_names) if reader is not None else []
         return ["(auto)", *names]
 
     def _set_axis_override(self, axis: str, value: str) -> None:
@@ -919,7 +919,7 @@ class TecplotReader(VTKPythonAlgorithmBase):
             tuple: Tuple of variable names for ``(u, v, w)``, with ``None`` for an
                 unresolved component.
         """
-        names = list(reader.variables)
+        names = list(reader.variable_names)
 
         def override(axis: str) -> str | None:
             value = getattr(self, f"_{axis}_override")
@@ -957,7 +957,7 @@ class TecplotReader(VTKPythonAlgorithmBase):
             tuple: Tuple of variable names for ``(x, y, z)``, with ``None`` for an
                 unresolved axis.
         """
-        names = list(reader.variables)
+        names = list(reader.variable_names)
 
         def override(axis: str) -> str | None:
             value = getattr(self, f"_{axis}_override")
@@ -1148,7 +1148,7 @@ class TecplotReader(VTKPythonAlgorithmBase):
         self, field_data: vtkFieldData, reader: _TecioReader
     ) -> None:
         """Attach variable-level aux data to *field_data*, prefixed by variable name."""
-        names = reader.variables
+        names = reader.variable_names
         for i in range(reader.num_vars):
             aux = reader.get_var_auxdata(i)
             if not len(aux):

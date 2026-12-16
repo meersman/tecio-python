@@ -362,7 +362,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         with tecio_open(str(src), "r") as reader:
             num_vars: int = reader.num_vars
-            var_names: list[str] = reader.variables
+            var_names: list[str] = reader.variable_names
 
             if args.dry_run:
                 # Scan only — report and exit without writing.

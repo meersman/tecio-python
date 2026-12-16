@@ -952,7 +952,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         with tecio_open(str(src), "r") as reader:
             num_vars: int = reader.num_vars
-            var_names: list[str] = reader.variables
+            var_names: list[str] = reader.variable_names
 
             # Materialise zone list to build the time filter before opening
             # the writer (which requires the variable list at open time for

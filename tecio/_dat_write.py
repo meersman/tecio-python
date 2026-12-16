@@ -409,11 +409,11 @@ class TecplotDatWriter(TecplotWriter):
         """
         if not var_names:
             raise ValueError("Write requires at least one variable name.")
-        self.variables = var_names
+        self.variable_names = var_names
         self._fp = open(self.path, "w", encoding="utf-8", newline="\n")  # noqa: SIM115
         self._write_file_header()
         self._opened = True
-        self._meta.set_variables(self.variables)
+        self._meta.set_variables(self.variable_names)
 
     def close(self) -> None:
         """Flush and close the output file (safe to call more than once).
@@ -459,6 +459,7 @@ class TecplotDatWriter(TecplotWriter):
         strand_id: int = 0,
         aux: dict[str, Any] | None = None,
         datapacking: DataPacking | str = DataPacking.BLOCK,
+        dimensions: tuple[int, int, int] | None = None,
     ) -> None:
         """Write a complete IJK-ordered zone.
 
@@ -496,6 +497,11 @@ class TecplotDatWriter(TecplotWriter):
                 ``0`` (static) if not defined.
             aux (dict[str, str | float | int]):
                 Zone-level auxiliary data as ``{name: value}`` string pairs.
+            dimensions (tuple[int, int, int] | None):
+                Number of nodes along I, J and K. By default they are inferred from
+                the data. Pass them for a zone with only cell-centered variables,
+                such as one of a SOLUTION file, so that an axis of one cell is not
+                taken to have two nodes when it has one.
             datapacking (DataPacking | str):
                 In :attr:`~tecio.DataPacking.POINT` format, the values for all variables
                 are given for the first point, then the second point, and so on. In
@@ -562,6 +568,7 @@ class TecplotDatWriter(TecplotWriter):
             var_sharing=var_sharing,
             dataset_variables=self._check_variables(),
             meta=self._meta,
+            dimensions=dimensions,
             on_error=self._handle_zone_error,
         )
         if prepared is None:

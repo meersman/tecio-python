@@ -366,7 +366,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         with tecio_open(str(src), "r") as reader:
-            var_names: list[str] = reader.variables
+            var_names: list[str] = reader.variable_names
             num_vars: int = reader.num_vars
 
             # Resolve every -v occurrence into {var_index: (scale, offset)}.

@@ -28,7 +28,7 @@ import numpy as np
 import pytest
 
 import tecio
-from tecio import Dataset, ReferenceWarning
+from tecio import Dataset, ReferenceWarning, SharingWarning, ValueLocation
 
 FORMATS: list[str] = ["szplt", "plt", "dat"]
 
@@ -600,6 +600,115 @@ class TestNondimensional:
         with pytest.raises(ValueError, match="set_reference_constant"):
             no_scale.nondimensionalize("p")
 
+    def test_state_belongs_to_the_arrays(self, ext: str, output_path: Callable) -> None:
+        """The scale is kept with the arrays, wherever they go.
+
+        Demonstrates:
+        - Data that replaces nondimensional data is dimensional
+        - Datasets that share arrays agree, also when they are scaled in place
+        - Copies, selections and files carry the state with the data
+        - A variable that is nondimensional in some zones only cannot be scaled
+          back or written until the zones agree
+        """
+        ds = Dataset()
+        z = ds.create_ordered_zone(
+            title="z", data={"x": np.arange(3.0), "p": np.array([10.0, 20, 30])}
+        )
+        ds.nondimensionalize("p", by=10.0)
+        np.testing.assert_array_equal(z["p"], [1.0, 2.0, 3.0])
+
+        # Replaced data is dimensional, so there is nothing to scale back
+        z["p"] = np.array([10.0, 20, 30])
+        with pytest.raises(ValueError, match="not nondimensional"):
+            ds.redimensionalize("p")
+        ds.nondimensionalize("p", by=10.0)
+
+        # A shallow copy shares the arrays and so the state, also in place
+        other = ds.copy()
+        ds.redimensionalize("p")
+        assert other.reference.nondimensional() == {"p": (10.0, "value")}
+        other.redimensionalize("p")
+        np.testing.assert_array_equal(other.zones[0]["p"], [10.0, 20, 30])
+        shared = ds.copy()
+        ds.nondimensionalize("p", by=5.0, inplace=True)
+        assert shared.reference.nondimensional() == {"p": (5.0, "value")}
+        np.testing.assert_array_equal(shared.zones[0]["p"], [2.0, 4.0, 6.0])
+
+        # Selecting, deep copies and files keep the state
+        for part in (ds.select(variables=["p"]), ds.copy(deep=True)):
+            assert part.reference.nondimensional() == {"p": (5.0, "value")}
+        path = output_path(f"state.{ext}")
+        ds.write(path)
+        assert Dataset(path).reference.nondimensional() == {"p": (5.0, "value")}
+
+        # Zones that disagree
+        ds.create_ordered_zone(
+            title="y", data={"x": np.arange(3.0), "p": np.array([10.0, 20, 30])}
+        )
+        with pytest.raises(ValueError, match="not in one state"):
+            ds.redimensionalize("p")
+        with pytest.raises(ValueError, match="not in one state"):
+            ds.write(path)
+        with pytest.raises(ValueError, match="not in one state"):
+            ds.merge(ds.select(zones=[0]), join="outer")
+        ds.write(path, zones=["z"])
+        ds.write(path, zones=["y"])
+        assert Dataset(path).reference.nondimensional() == {}
+
+    def test_passive_data_has_no_state(self, ext: str, output_path: Callable) -> None:
+        """A variable without data in a zone does not disagree with data elsewhere.
+
+        Demonstrates:
+        - Merging a nondimensional variable into zones where it is passive, and the
+          other way round, adds the zones with their own state
+        - The same holds for files, whether the variable is passive in the file or
+          in the dataset
+        - Data that is dimensional in one place and nondimensional in another still
+          raises
+        """
+        x = np.arange(3.0)
+        scaled = Dataset({"x": x, "p": np.array([10.0, 20, 30])})
+        scaled.nondimensionalize("p", by=10.0)
+        passive = Dataset({"x": x, "p": x})
+        passive.set_passive("p")
+
+        for first, second in ((scaled, passive), (passive, scaled)):
+            ds = first.copy()
+            ds.merge(second)
+            assert ds.num_zones == 2
+        both = scaled.copy()
+        both.merge(passive)
+        assert both.reference.nondimensional() == {"p": (10.0, "value")}
+        assert both.validate(raise_errors=False) == []
+
+        path = output_path(f"passive.{ext}")
+        passive.write(path, variables=["x"])
+        files = scaled.copy()
+        files.merge(path)
+        assert files.num_zones == 2
+        files_first = Dataset(path)
+        files_first.merge(scaled)
+        assert files_first.reference.nondimensional() == {"p": (10.0, "value")}
+
+        dimensional = Dataset({"x": x, "p": np.array([10.0, 20, 30])})
+        with pytest.raises(ValueError, match="nondimensional"):
+            scaled.copy().merge(dimensional)
+
+    def test_statistics_skip_zones_without_values(self) -> None:
+        """A zone of missing values does not decide the scale, whatever its place."""
+        x = np.arange(3.0)
+        for order in (0, 1):
+            ds = Dataset()
+            data = [np.full(3, np.nan), np.array([5.0, 6.0, 7.0])]
+            for step, values in enumerate(data[::1] if order == 0 else data[::-1]):
+                ds.create_ordered_zone(data={"x": x + 3 * step, "p": values})
+            scales = {}
+            for method in ("min", "max", "mean", "median"):
+                copy = ds.copy(deep=True)
+                copy.nondimensionalize("p", by=method)
+                scales[method] = copy._nondim["p"][0]
+            assert scales == {"min": 5.0, "max": 7.0, "mean": 6.0, "median": 6.0}
+
 
 # ======================================================================================
 # Writing the grid apart, selecting, loading
@@ -628,21 +737,24 @@ class TestWriteOptions:
         path = output_path(f"auto.{ext}")
         ds.write(path, variables=["P"])
         with tecio.open(str(path)) as r:
-            assert r.variables == ["X", "Y", "P"]
+            assert r.variable_names == ["X", "Y", "P"]
         assert _file_aux(path)["Common.XVar"] == "1"
         ds.write(path, variables=["P"], grid=False)
         with tecio.open(str(path)) as r:
-            assert r.variables == ["P"]
+            assert r.variable_names == ["P"]
         ds.write(path, variables=["X", "Y"])
         with tecio.open(str(path)) as r:
-            assert r.variables == ["X", "Y"]
+            assert r.variable_names == ["X", "Y"]
 
         solution, grid = output_path(f"solution.{ext}"), output_path(f"grid.{ext}")
         ds.write(solution, grid=grid)
         with tecio.open(str(grid)) as r:
-            assert r.variables == ["X", "Y"] and r.file_type is tecio.FileType.GRID
+            assert r.variable_names == ["X", "Y"] and r.file_type is tecio.FileType.GRID
         with tecio.open(str(solution)) as r:
-            assert r.variables == ["P", "Q"] and r.file_type is tecio.FileType.SOLUTION
+            assert (
+                r.variable_names == ["P", "Q"]
+                and r.file_type is tecio.FileType.SOLUTION
+            )
             np.testing.assert_allclose(
                 r.zones[0].get_array("Q").ravel(), ds.zones[0]["Q"]
             )
@@ -669,6 +781,243 @@ class TestWriteOptions:
                 file_type=tecio.FileType.SOLUTION,
                 grid_file=None,
             )
+
+    def test_transient_grid_and_solution_files(
+        self, ext: str, output_path: Callable
+    ) -> None:
+        """Zones that share one grid, written apart and loaded together.
+
+        Demonstrates:
+        - A GRID file has as many zones as its SOLUTION file, so a grid shared by
+          several zones is written once for each, with a ``SharingWarning``
+        - Loading the GRID file and then the SOLUTION file joins them zone by zone
+          and the zones that held the same grid share it again
+        - A SOLUTION file that does not have the zones of its GRID file is an error
+        """
+        ds = Dataset()
+        first = ds.create_ordered_zone(
+            title="t0", data={"X": np.arange(3.0), "P": np.zeros(3)}
+        )
+        for step in (1, 2):
+            ds.create_ordered_zone(
+                title=f"t{step}",
+                data={"X": first.variables["X"], "P": np.full(3, float(step))},
+            )
+        ds.set_grid("X")
+        solution, grid = output_path(f"solution.{ext}"), output_path(f"grid.{ext}")
+        with pytest.warns(SharingWarning, match="2 zone.* share the grid"):
+            ds.write(solution, grid=grid)
+        with tecio.open(str(grid)) as r:
+            assert r.variable_names == ["X"] and len(r.zones) == 3
+        with tecio.open(str(solution)) as r:
+            assert r.variable_names == ["P"] and len(r.zones) == 3
+
+        back = Dataset([grid, solution])
+        assert back.variable_names == ["X", "P"]
+        assert [zone.title for zone in back.zones] == ["t0", "t1", "t2"]
+        for step, zone in enumerate(back.zones):
+            np.testing.assert_array_equal(zone["X"], np.arange(3.0))
+            np.testing.assert_array_equal(zone["P"], np.full(3, float(step)))
+            assert zone.variables["X"].is_shared()
+        assert back.grid == ("X",)
+
+        # Another SOLUTION file for the same grid adds zones that share it
+        later = output_path(f"later.{ext}")
+        with pytest.warns(SharingWarning):
+            ds.write(later, grid=output_path(f"grid2.{ext}"))
+        with tecio.open(str(solution)) as r:
+            assert len(r.zones) == 3
+        both = Dataset([grid, solution, later])
+        assert both.num_zones == 6
+        assert all(zone.variables["X"].is_shared() for zone in both.zones)
+
+        # A SOLUTION file for another number of zones does not belong to the grid
+        short = Dataset()
+        short.create_ordered_zone(
+            title="one", data={"X": np.arange(3.0), "P": np.zeros(3)}
+        )
+        short.set_grid("X")
+        other_solution = output_path(f"other.{ext}")
+        short.write(other_solution, grid=output_path(f"grid3.{ext}"))
+        with pytest.raises(ValueError, match="zones of its GRID file"):
+            Dataset([grid, other_solution])
+
+        # A zone without grid data cannot be written to a GRID file
+        ds.create_ordered_zone(title="empty", data={"P": np.zeros(3)})
+        with pytest.raises(ValueError, match="fewer zones than"):
+            ds.write(solution, grid=grid)
+
+    def test_solution_files_keep_their_own_metadata(
+        self, ext: str, output_path: Callable
+    ) -> None:
+        """Loading a GRID file and SOLUTION files takes the time from the solution.
+
+        Demonstrates:
+        - The grid and the connectivity come from the GRID file
+        - Solution time, strand and zone properties come from each SOLUTION file
+        - Zone auxiliary data of both files is combined, the SOLUTION file wins
+          where both have the name
+        - Grid and solution together are a whole dataset, not a GRID file
+        """
+        grid_ds = Dataset()
+        z = grid_ds.create_ordered_zone(title="z", data={"x": np.arange(4.0)})
+        z.auxdata["a"] = "grid"
+        z.auxdata["only_grid"] = "g"
+        grid = output_path(f"grid.{ext}")
+        grid_ds.write(grid, file_type=tecio.FileType.GRID)
+
+        solutions = []
+        for step in (1, 2):
+            ds = Dataset()
+            zone = ds.create_ordered_zone(
+                title="z",
+                data={"x": np.arange(4.0), "p": np.arange(4.0) + step},
+                solution_time=10.0 * step,
+                strand_id=step,
+            )
+            zone.auxdata["a"] = f"solution {step}"
+            ds.set_grid("x")
+            path = output_path(f"solution_{step}.{ext}")
+            ds.write(path, grid=output_path(f"grid_{step}.{ext}"))
+            solutions.append(path)
+
+        back = Dataset([grid, *solutions])
+        assert back.file_type is tecio.FileType.FULL
+        assert [(z.solution_time, z.strand_id) for z in back.zones] == [
+            (10.0, 1),
+            (20.0, 2),
+        ]
+        assert [dict(z.auxdata) for z in back.zones] == [
+            {"a": "solution 1", "only_grid": "g"},
+            {"a": "solution 2", "only_grid": "g"},
+        ]
+        assert list(back.zones[0].variables["x"].sharing.zones) == list(back.zones)
+        np.testing.assert_array_equal(back.zones[1]["p"], np.arange(4.0) + 2)
+
+    def test_cell_centered_solution_file(self, ext: str, output_path: Callable) -> None:
+        """A SOLUTION file needs no nodal variable, its grid is in the GRID file.
+
+        Demonstrates:
+        - ``write(solution, grid=grid)`` with only cell-centered solution data
+        - The zone keeps its dimensions, also with an axis of one node
+        - A dataset to be plotted on its own still needs nodal variables, unless
+          its file type is SOLUTION
+        - ``validate(writable=True, grid=path)`` checks the pair without writing
+        """
+        for shape, cells in (((3,), (2,)), ((3, 4), (2, 3)), ((1, 4, 3), (3, 2))):
+            nodes = tuple(n for n in shape if n > 1)
+            coordinates = ["x", "y", "z"][: len(nodes)]
+            ds = Dataset()
+            ds.create_ordered_zone(
+                title="z",
+                dimensions=shape,
+                data={
+                    name: np.arange(float(np.prod(nodes))).reshape(nodes)
+                    for name in coordinates
+                },
+            )
+            ds.zones[0].add_variable(
+                "p",
+                np.arange(float(np.prod(cells))).reshape(cells),
+                location="cell_centered",
+            )
+            ds.set_grid(*coordinates)
+            solution, grid = (
+                output_path(f"s_{len(shape)}.{ext}"),
+                output_path(f"g_{len(shape)}.{ext}"),
+            )
+            assert ds.validate(writable=True, grid=grid, raise_errors=False) == []
+            ds.write(solution, grid=grid)
+            with tecio.open(str(solution)) as r:
+                assert r.variable_names == ["p"]
+                assert r.file_type is tecio.FileType.SOLUTION
+            back = Dataset([grid, solution])
+            zone = back.zones[0]
+            assert zone.shape == nodes and zone["p"].shape == cells
+            assert zone.variables["p"].value_location is ValueLocation.CELL_CENTERED
+            np.testing.assert_array_equal(zone["p"], ds.zones[0]["p"])
+
+        # On its own the dataset needs the coordinates, as a SOLUTION file it does not
+        only_p = {"variables": ["p"], "grid": False, "raise_errors": False}
+        problems = ds.validate(writable=True, **only_p)
+        assert any("nodal variable" in p for p in problems)
+        ds.file_type = tecio.FileType.SOLUTION
+        assert ds.validate(writable=True, **only_p) == []
+
+    def test_paired_output_is_all_or_nothing(
+        self, ext: str, output_path: Callable, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Both files are checked first, staged, and moved in place together.
+
+        Demonstrates:
+        - A problem in either file is found before anything is written
+        - A write that fails part way leaves both existing files as they were
+        - A failure while moving the files in place puts the first one back
+        - ``validate(writable=True, grid=path)`` reports the problems of the pair
+        """
+        ds = Dataset()
+        x = np.arange(3.0)
+        for step in range(2):
+            ds.create_ordered_zone(
+                title=f"z{step}", data={"x": x, "p": np.full(3, float(step))}
+            )
+        ds.set_grid("x")
+        solution, grid = output_path(f"s.{ext}"), output_path(f"g.{ext}")
+        with pytest.warns(SharingWarning):
+            ds.write(solution, grid=grid)
+        before = {path: Path(path).read_bytes() for path in (solution, grid)}
+        listing = sorted(Path(solution).parent.iterdir())
+
+        def untouched() -> None:
+            assert {p: Path(p).read_bytes() for p in (solution, grid)} == before
+            assert sorted(Path(solution).parent.iterdir()) == listing
+
+        # Found before anything is written
+        newer = ds.copy(deep=True)
+        newer.zones[1]["p"] = np.full(3, 5.0)
+        newer.delete_variables("p")
+        with pytest.raises(ValueError, match="no variables besides the grid"):
+            newer.write(solution, grid=grid)
+        untouched()
+        found = newer.validate(writable=True, grid=grid, raise_errors=False)
+        assert any("no variables besides the grid" in p for p in found)
+
+        # Fails while the second file is written
+        calls: list[str] = []
+        write_zone = Dataset._write_zone
+
+        def failing(writer, plan, *args, **kwargs):  # type: ignore[no-untyped-def]
+            calls.append(plan.zone.title)
+            if len(calls) == 3:  # two grid zones, then the first solution zone
+                raise RuntimeError("disk full")
+            return write_zone(writer, plan, *args, **kwargs)
+
+        monkeypatch.setattr(Dataset, "_write_zone", staticmethod(failing))
+        replaced = ds.copy(deep=True)
+        replaced.zones[0]["p"] = np.full(3, 100.0)
+        with pytest.warns(SharingWarning), pytest.raises(RuntimeError, match="disk"):
+            replaced.write(solution, grid=grid)
+        assert len(calls) == 3
+        untouched()
+        monkeypatch.undo()
+
+        # Fails while the files are moved in place
+        first = Path(grid).with_name("staged.tmp")
+        first.write_bytes(b"new")
+        staged = [
+            (first, Path(grid)),
+            (Path(grid).with_name("missing.tmp"), Path(solution)),
+        ]
+        with pytest.raises(FileNotFoundError):
+            Dataset._commit(staged)
+        untouched()
+
+        # A write that works replaces both
+        with pytest.warns(SharingWarning):
+            replaced.write(solution, grid=grid)
+        assert Path(solution).read_bytes() != before[solution]
+        assert Path(grid).read_bytes() == before[grid]
+        assert sorted(Path(solution).parent.iterdir()) == listing
 
     def test_select_and_load(self, ext: str, output_path: Callable) -> None:
         """A part of a dataset without copying, and the loading function.

@@ -55,7 +55,7 @@ Reading a file:
 
 ```python
 with tecio.open("sine.szplt", "r") as tec:
-    print(tec.variables)  # ['x', 'y']
+    print(tec.variable_names)  # ['x', 'y']
     x = tec.zones[0].variables[0].values
     y = tec.zones[0].variables[1].values
     # or

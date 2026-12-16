@@ -573,6 +573,7 @@ def prepare_ordered_zone(
     dataset_variables: Sequence[str],
     meta: WriterMeta,
     on_error: Callable[[], None] | None = None,
+    dimensions: tuple[int, int, int] | None = None,
 ) -> PreparedOrderedZone | None:
     """Validate and normalize inputs for writing an ordered (IJK) zone.
 
@@ -605,6 +606,9 @@ def prepare_ordered_zone(
                            raised, for a format needing extra cleanup on failure (DAT's
                            partial-file deletion; SZL/PLT need none, the C library
                            handles it, so they pass None).
+        dimensions:        Number of nodes along I, J and K, instead of deriving them
+                           from the arrays. Needed for a zone with only cell-centered
+                           data, where an axis of one cell may have one node or two.
 
     Returns:
         A :class:`PreparedOrderedZone` with everything else needed to proceed to the
@@ -669,7 +673,7 @@ def prepare_ordered_zone(
         # Determine validation reference shape. NODAL local or shared variable arrays
         # give shape dimensions directly; CELL_CENTERED is only used as a fallback
         # (ambiguous for a degenerate axis).
-        nodal_shape: tuple[int, ...] | None = None
+        nodal_shape: tuple[int, ...] | None = dimensions
         ndims: int | None = None
         cell_fallback: tuple[int, ...] | None = None
         cell_fallback_ndims: int | None = None
@@ -708,7 +712,11 @@ def prepare_ordered_zone(
 
         if nodal_shape is None:
             if cell_fallback is not None:
-                nodal_shape = tuple(n + 1 for n in cell_fallback)
+                # Only the axes the array has hold cells
+                nodal_shape = tuple(
+                    n + 1 if i < (cell_fallback_ndims or 3) else 1
+                    for i, n in enumerate(cell_fallback)
+                )
                 ndims = cell_fallback_ndims
             else:
                 raise ValueError("Could not determine zone dimensions.")
@@ -1881,7 +1889,8 @@ class TecplotWriter(ABC):
     Attributes:
         path: Output file path.
         title: Dataset title string.
-        variables: Variable name list, or ``None`` if the file has not been opened yet.
+        variable_names: Variable name list, or ``None`` if the file has not been opened
+            yet.
         file_type: File type (FULL, GRID, or SOLUTION).
         current_zone: 0-based index of the most recently written zone. ``-1`` before
             any zone has been written; updated only after a zone-writing method
@@ -1900,7 +1909,7 @@ class TecplotWriter(ABC):
     ) -> None:
         self.path: str = str(path)
         self.title: str = title
-        self.variables: list[str] | None = variables
+        self.variable_names: list[str] | None = variables
         self.file_type: FileType = file_type
         self.current_zone: int = -1
         self.auxdataset: dict[str, str] = {}
@@ -1911,8 +1920,8 @@ class TecplotWriter(ABC):
             file_type=self.file_type,
             file_format=self._file_format,
         )
-        if self.variables is not None:
-            self._open(self.variables)
+        if self.variable_names is not None:
+            self._open(self.variable_names)
 
     @property
     @abstractmethod
@@ -1959,12 +1968,12 @@ class TecplotWriter(ABC):
         Raises:
             RuntimeError: If the variable names have not been set yet.
         """
-        if self.variables is None:
+        if self.variable_names is None:
             raise RuntimeError(
                 "Attempted to access variable name list before they were set. "
                 "Ensure variables are set on initialization or zone write."
             )
-        return self.variables
+        return self.variable_names
 
     @property
     def meta(self) -> WriterMeta:
@@ -2054,6 +2063,7 @@ class TecplotWriter(ABC):
         strand_id: int = 0,
         aux: dict[str, Any] | None = None,
         datapacking: DataPacking | str = DataPacking.BLOCK,
+        dimensions: tuple[int, int, int] | None = None,
     ) -> None:
         """Write a complete structured zone."""
 

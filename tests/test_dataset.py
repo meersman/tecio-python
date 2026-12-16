@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import copy
 import sys
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 
@@ -47,6 +48,7 @@ from tecio import (
     Zone,
     ZoneType,
 )
+from tecio._dataset import _GridMatcher
 
 FORMATS: list[str] = ["szplt", "plt", "dat"]
 _RTOL = 1e-6
@@ -127,7 +129,7 @@ class TestBuild:
         ds.write(path)
 
         with tecio.open(str(path)) as r:
-            assert r.title == "plate" and r.variables == ["x", "y", "p", "q"]
+            assert r.title == "plate" and r.variable_names == ["x", "y", "p", "q"]
             assert dict(r.auxdata) == {
                 "solver": "demo",
                 "Common.XVar": "1",
@@ -324,6 +326,173 @@ class TestBuild:
             assert [zone.title for zone in r.zones] == ["shared"]
         assert [p.name for p in Path(path).parent.iterdir()] == ["skipped.szplt"]
 
+    def test_validate_for_writing(self, ext: str, output_path: Callable) -> None:
+        """``validate(writable=True)`` asks what ``write`` asks, with the same input.
+
+        Demonstrates:
+        - Consistent data is not necessarily writable: an empty dataset and a zone
+          with nothing of its own to write validate without ``writable``
+        - The zones, variables and grid variables are chosen as in ``write``
+        - Every case agrees with what ``write`` does
+        """
+        path = output_path(f"checked.{ext}")
+        assert Dataset().validate(raise_errors=False) == []
+        assert Dataset().validate(raise_errors=False, writable=True, format=ext)
+
+        ds = Dataset()
+        first = ds.create_ordered_zone(
+            title="a", data={"x": np.arange(3.0), "p": np.zeros(3)}
+        )
+        ds.create_ordered_zone(
+            title="b", data={"x": first.variables["x"], "p": first.variables["p"]}
+        )
+        ds.set_grid("x")
+        assert ds.validate(raise_errors=False, format=ext) == []
+
+        # Every case is checked by validate and then written, both must agree
+        cases: list[dict] = [
+            {},
+            {"variables": ["p"]},
+            {"variables": ["p"], "grid": False},
+            {"zones": ["a"]},
+            {"zones": ["b"]},  # alone, it holds the arrays itself
+            {"skip_empty_zones": True},
+        ]
+        outcomes = []
+        for case in cases:
+            problems = ds.validate(
+                raise_errors=False, writable=True, format=ext, **case
+            )
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    ds.write(path, **case)
+            except ValueError:
+                assert problems, case
+                outcomes.append(False)
+            else:
+                assert not problems, (case, problems)
+                outcomes.append(True)
+        assert outcomes == [False, False, False, True, True, True]
+        with pytest.raises(ValueError, match="no data of their own"):
+            ds.validate(writable=True, format=ext)
+
+        # A variable in two nondimensional states is inconsistent, so not writable
+        other = Dataset()
+        other.create_ordered_zone(title="a", data={"x": np.arange(3.0)})
+        other.create_ordered_zone(title="b", data={"x": np.arange(3.0)})
+        other.nondimensionalize("x", by=2.0)
+        other.zones[0]["x"] = np.arange(3.0)
+        for writable in (False, True):
+            found = other.validate(raise_errors=False, writable=writable)
+            assert any("not in one state" in p for p in found), writable
+        assert other.validate(zones=["b"], raise_errors=False) == []
+
+    def test_validate_a_grid_and_solution_pair(self, tmp_path: Path) -> None:
+        """The split into a GRID and a SOLUTION file is checked without writing.
+
+        Demonstrates:
+        - ``validate(writable=True, grid=path)`` finds what ``write(grid=path)``
+          would refuse, and the extension of the path is the format
+        - The problems of the pair: no grid, nothing but the grid, a zone with
+          solution data and no grid data, and what the format cannot hold
+        - Nothing is created
+        """
+        x = np.arange(3.0)
+        ds = Dataset()
+        ds.create_ordered_zone(title="a", data={"x": x, "p": x * 2})
+        grid = tmp_path / "grid.szplt"
+
+        def problems(data: Dataset, **kwargs: object) -> list[str]:
+            return data.validate(writable=True, grid=grid, raise_errors=False, **kwargs)
+
+        assert any("no grid" in p for p in problems(ds))
+        ds.set_grid("x")
+        assert problems(ds) == []
+        assert any(
+            "no variables besides the grid" in p for p in problems(ds, variables=["x"])
+        )
+
+        # A zone that has solution data and none for the grid
+        ds.create_ordered_zone(title="b", data={"p": x})
+        assert any("fewer zones" in p for p in problems(ds))
+
+        # Both files are held to what their format can store
+        mixed = Dataset()
+        mixed.create_femixed_zone(
+            title="mixed",
+            cell_shapes=[tecio.FeCellShape.QUADRILATERAL, tecio.FeCellShape.TRIANGLE],
+            node_maps=[np.array([[0, 1, 2, 3]]), np.array([[1, 4, 2]])],
+            data={
+                "x": np.array([0.0, 1.0, 1.0, 0.0, 2.0]),
+                "y": np.array([0.0, 0.0, 1.0, 1.0, 0.5]),
+                "p": np.array([1.0, 2.0]),
+            },
+            locations={"p": "cell_centered"},
+        )
+        mixed.set_grid("x", "y")
+        assert mixed.validate(writable=True, grid=grid, raise_errors=False) == []
+        found = mixed.validate(
+            writable=True, grid=tmp_path / "grid.plt", raise_errors=False
+        )
+        assert found and "FEMIXED" in found[0]
+        with pytest.raises(ValueError, match="no grid"):
+            Dataset({"x": x, "p": x}).validate(writable=True, grid=grid)
+        assert not list(tmp_path.iterdir())
+
+    def test_format_limits_and_strict_writing(
+        self, ext: str, output_path: Callable
+    ) -> None:
+        """What a format cannot hold, and writing with no warning allowed.
+
+        Demonstrates:
+        - ``validate(format=...)`` reports the zone types a format cannot hold, which
+          ``write`` refuses with ``NotImplementedError``
+        - Without a format only what holds for every format is checked
+        - ``write(strict=True)`` raises the first warning instead of emitting it, and
+          leaves no file, also for a grid and a solution file
+        """
+        mixed = Dataset()
+        mixed.create_femixed_zone(
+            title="mixed",
+            cell_shapes=[tecio.FeCellShape.QUADRILATERAL, tecio.FeCellShape.TRIANGLE],
+            node_maps=[np.array([[0, 1, 2, 3]]), np.array([[1, 4, 2]])],
+            data={
+                "x": np.array([0.0, 1.0, 1.0, 0.0, 2.0]),
+                "y": np.array([0.0, 0.0, 1.0, 1.0, 0.5]),
+            },
+        )
+        assert mixed.validate(raise_errors=False) == []
+        problems = mixed.validate(raise_errors=False, format=ext)
+        assert bool(problems) == (ext != "szplt")
+        if problems:
+            assert "FEMIXED" in problems[0]
+            with pytest.raises(NotImplementedError, match="FEMIXED"):
+                mixed.write(output_path(f"mixed.{ext}"))
+
+        ds = Dataset()
+        first = ds.create_ordered_zone(
+            title="a", data={"x": np.arange(3.0), "p": np.zeros(3)}
+        )
+        ds.create_ordered_zone(
+            title="b", data={"x": first.variables["x"], "p": np.ones(3)}
+        )
+        ds.set_grid("x")
+        solution, grid = output_path(f"s.{ext}"), output_path(f"g.{ext}")
+        with pytest.warns(tecio.SharingWarning):
+            ds.write(solution, grid=grid)
+        solution.unlink()
+        grid.unlink()
+        with pytest.raises(tecio.SharingWarning, match="share the grid"):
+            ds.write(solution, grid=grid, strict=True)
+        assert not solution.exists() and not grid.exists()
+        assert not [p for p in solution.parent.iterdir() if p.name.startswith(".")]
+        ds.write(solution, grid=False, strict=True)  # nothing to warn about
+
+        # The filter is undone, so a later warning is a warning again
+        with pytest.warns(tecio.SharingWarning):
+            ds.write(solution, grid=grid)
+
     def test_invalid_input_is_rejected(self) -> None:
         """Mistakes raise before anything is changed.
 
@@ -483,7 +652,7 @@ class TestSharing:
         subset = output_path("subset.dat")
         ds.write(subset, zones=["b"], variables=["v", "x"])
         with tecio.open(str(subset)) as r:
-            assert r.variables == ["v", "x"] and r.auxdata["Common.XVar"] == "2"
+            assert r.variable_names == ["v", "x"] and r.auxdata["Common.XVar"] == "2"
             assert [zone.title for zone in r.zones] == ["b"]
             assert r.zones[0].variables["x"].shared_zone is None  # owner not written
             np.testing.assert_allclose(r.zones[0].get_array("x").ravel(), x, rtol=_RTOL)
@@ -657,6 +826,132 @@ class TestSharing:
             assert r.zones[2].variables["p"].shared_zone == 1
             assert r.zones[3].shared_connectivity is None
 
+    def test_grid_match_does_not_depend_on_the_origin(self) -> None:
+        """A displaced grid is a different grid wherever the origin is.
+
+        Demonstrates:
+        - The tolerance is a fraction of the size of the grid, not of its coordinates
+        - The same grid far from the origin still matches itself
+        """
+        for origin in (0.0, 1e9):
+            x = np.array([0.0, 1.0, 2.0]) + origin
+            ds = Dataset({"x": x, "p": np.zeros(3)})
+            ds.merge(Dataset({"x": x + 0.1, "p": np.ones(3)}))
+            ds.merge(Dataset({"x": x.copy(), "p": np.full(3, 2.0)}))
+            ds.set_grid("x")
+            assert ds.merge_grids() == 1, origin
+            sharing = [zone.variables["x"].is_shared() for zone in ds.zones]
+            assert sharing == [True, False, True], origin
+
+            sharing = [zone.variables["x"].is_shared() for zone in ds.zones]
+            assert sharing == [True, False, True], origin
+
+    def test_grid_tolerance_is_optional(self) -> None:
+        """Grids are the same grid only when equal, unless a tolerance is given.
+
+        Demonstrates:
+        - A difference far below the data type resolution still separates grids
+        - ``rtol`` is a fraction of the largest extent of the grid
+        - ``merge(grid_rtol=...)`` passes it on
+        """
+        x = np.array([0.0, 1.0, 2.0])
+        near = x + 1e-12
+
+        def build() -> Dataset:
+            ds = Dataset({"x": x, "p": np.zeros(3)})
+            ds.merge(Dataset({"x": near, "p": np.ones(3)}))
+            ds.set_grid("x")
+            return ds
+
+        assert build().merge_grids() == 0
+        assert build().merge_grids(rtol=1e-6) == 1
+        ds = build()
+        ds.merge(Dataset({"x": x.copy(), "p": np.ones(3)}), merge_grids=True)
+        assert [z.variables["x"].is_shared() for z in ds.zones] == [True, False, True]
+        ds = build()
+        ds.merge(
+            Dataset({"x": near.copy(), "p": np.ones(3)}),
+            merge_grids=True,
+            grid_rtol=1e-6,
+        )
+        assert [z.variables["x"].is_shared() for z in ds.zones] == [True] * 3
+
+    def test_failed_merge_leaves_the_dataset_as_it_was(self) -> None:
+        """A merge that raises changes nothing, so it can be corrected and repeated."""
+        x = np.arange(3.0)
+        left = Dataset({"x": x, "p": x, "q": x * 2})
+        left.set_grid("x")
+        zone = left.zones[0]
+        right = Dataset({"x": x, "p": x})
+        right.nondimensionalize("p", by=100.0)
+        with pytest.raises(ValueError, match="nondimensional"):
+            left.merge(right, join="inner")
+        assert list(left.variable_names) == ["x", "p", "q"]
+        assert left.zones[0] is zone and len(left.zones) == 1
+        assert [v.name for v in zone.variables] == ["x", "p", "q"]
+        np.testing.assert_array_equal(zone["q"], x * 2)
+        assert left.grid == ("x",)
+
+        right.redimensionalize("p")
+        left.merge(right, join="inner")
+        assert list(left.variable_names) == ["x", "p"] and len(left.zones) == 2
+
+    def test_failed_grid_matching_leaves_the_dataset_as_it_was(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Merging and matching the grids is one step, which is done or not at all.
+
+        Demonstrates:
+        - A merge that asks for grid matching but has no grid variables adds nothing
+        - A failure part way through the matching puts back the arrays and the
+          connectivity that were already replaced, in this and the added zones
+        - ``merge_grids`` alone is the same
+        """
+        ds = Dataset({"a": np.arange(3.0)})
+        with pytest.raises(ValueError, match="no grid variables"):
+            ds.merge(Dataset({"a": np.arange(3.0)}), merge_grids=True)
+        assert ds.num_zones == 1
+
+        ds = Dataset()
+        for step in range(3):
+            ds.create_ordered_zone(
+                title=f"z{step}", data={"x": np.arange(3.0), "p": np.full(3, step)}
+            )
+        ds.set_grid("x")
+        before = [zone.get_array("x") for zone in ds.zones]
+        added = Dataset({"x": np.arange(3.0), "p": np.ones(3)})
+        added.set_grid("x")
+
+        original = _GridMatcher.__call__
+        calls: list[int] = []
+        fail_at = [3]
+
+        def failing(self, source, zone):  # type: ignore[no-untyped-def]
+            calls.append(1)
+            if len(calls) == fail_at[0]:
+                raise RuntimeError("matching failed")
+            return original(self, source, zone)
+
+        monkeypatch.setattr(_GridMatcher, "__call__", failing)
+        with pytest.raises(RuntimeError, match="matching"):
+            ds.merge(added, merge_grids=True)
+        assert ds.num_zones == 3 and calls == [1, 1, 1]
+        assert all(
+            zone.get_array("x") is array
+            for zone, array in zip(ds.zones, before, strict=True)
+        )
+        assert not any(zone.variables["x"].is_shared() for zone in ds.zones)
+
+        calls.clear()
+        fail_at[0] = 2
+        with pytest.raises(RuntimeError, match="matching"):
+            ds.merge_grids()
+        assert [zone.get_array("x") for zone in ds.zones] == before
+        assert not any(zone.variables["x"].is_shared() for zone in ds.zones)
+        monkeypatch.undo()
+        assert ds.merge_grids() == 2
+        assert all(zone.variables["x"].is_shared() for zone in ds.zones)
+
 
 # ======================================================================================
 # Editing
@@ -714,7 +1009,7 @@ class TestEdit:
         with pytest.warns(EmptyZoneWarning):  # "extra" has no "p"
             ds.write(path, skip_empty_zones=True)
         with tecio.open(str(path)) as r:
-            assert r.variables == ["p"] and r.num_zones == 2
+            assert r.variable_names == ["p"] and r.num_zones == 2
             assert dict(r.auxdata) == {"Common.PressureVar": "1", "Common.CVar": "1"}
             np.testing.assert_allclose(r.zones[1].get_array("p").ravel(), 2.0)
 

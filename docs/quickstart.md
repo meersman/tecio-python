@@ -35,7 +35,7 @@ Reading the file back follows the same pattern:
 ```python
 with tecio.open("line.szplt", "r") as r:
     print(r.title)  # 'Sine Curve'
-    print(r.variables)  # ['x', 'y']
+    print(r.variable_names)  # ['x', 'y']
 
     zone = r.zones[0]
     x_read = zone.variables[0].values  # NumPy array, shape (256, 1, 1)

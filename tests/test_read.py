@@ -131,7 +131,7 @@ class TestReadDump:
         print(f"File Type         : {r.file_type}")
         print(f"Dataset Title     : {r.title}")
         print(f"Num Vars          : {r.num_vars}")
-        print(f"Variables         : {r.variables}")
+        print(f"Variables         : {r.variable_names}")
         print(f"Num Zones         : {r.num_zones}")
         print(f"Dataset Aux Items : {r.num_auxdata_items}")
 
@@ -226,9 +226,9 @@ class TestContainers:
 
         assert isinstance(zone.variables, tecio.VariableList)
         assert len(zone.variables) == r.num_vars
-        assert zone.variables.names() == r.variables
+        assert zone.variables.names() == r.variable_names
 
-        first_name = r.variables[0]
+        first_name = r.variable_names[0]
         assert zone.variables[0].name == zone.variables[first_name].name == first_name
 
         # Name lookup is exact and case-sensitive.
@@ -317,7 +317,7 @@ class TestGetArray:
         """
         r = tecio.open(str(onera_file), "r")
         zone = r.zones[0]
-        names = r.variables
+        names = r.variable_names
 
         for i, name in enumerate(names[: min(3, len(names))]):
             expected = zone.variables[i].values
@@ -614,7 +614,7 @@ class TestReadPoly:
         """
         with tecio.open(str(sphere_file), "r") as r:
             assert r.title == "Finite-Element Data"
-            assert r.variables == ["X", "Y", "Z", "Cycling"]
+            assert r.variable_names == ["X", "Y", "Z", "Cycling"]
             assert r.num_zones == 1
 
             zone = r.zones[0]
@@ -714,7 +714,7 @@ class TestReadPoly:
         """
         with tecio.open(str(sphere_file), "r") as r:
             zone = r.zones[0]
-            x, y, z, cycling = (zone.get_array(name) for name in r.variables)
+            x, y, z, cycling = (zone.get_array(name) for name in r.variable_names)
             for values in (x, y, z, cycling):
                 assert values.shape == (5202,)
                 assert values.dtype == np.float64
@@ -757,7 +757,7 @@ def test_read_poly_plt_matches_dat(tests_dir: Path) -> None:
             "face_right_elements",
         ):
             np.testing.assert_array_equal(getattr(a, name), getattr(b, name))
-        for name in plt.variables:
+        for name in plt.variable_names:
             np.testing.assert_allclose(a.get_array(name), b.get_array(name), rtol=1e-8)
 
 
@@ -808,7 +808,7 @@ class TestReadFEMixed:
             )
 
         with tecio.open(str(path), "r") as r:
-            assert r.variables == ["x", "y", "z", "p"]
+            assert r.variable_names == ["x", "y", "z", "p"]
             assert r.num_zones == 1
 
             zone = r.zones[0]

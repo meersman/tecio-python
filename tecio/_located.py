@@ -21,7 +21,7 @@ import contextlib
 import contextvars
 import warnings
 import weakref
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -139,7 +139,8 @@ def _inplace_method(name: str) -> Callable[[Any, Any], Any]:
             # A new array, which the zone stores when it is assigned back
             return plain(self, other)
         result = in_place(self, other)
-        if role == "source":
+        if role == "source" and not isinstance(self, Located):
+            # A located array warns where its ufunc is called
             warnings.warn(self._note, SharingWarning, stacklevel=2)
         return result
 
@@ -155,20 +156,40 @@ class _Guard:
     """
 
     _role: str | None
-    _note: str
+    _note_source: str | Callable[[], str]
     _stored: npt.NDArray[Any] | None
+
+    @property
+    def _note(self) -> str:
+        """What to say about writing to shared data, made when it is needed."""
+        source = self._note_source
+        return str(source() if callable(source) else source)
 
     def _set_guard(
         self,
         stored: npt.NDArray[Any],
         role: str | None,
-        note: str,
+        note: str | Callable[[], str],
     ) -> None:
         self._stored = stored
         self._role = role
-        self._note = note
+        self._note_source = note
         if role == "sharer":
             cast("np.ndarray", self).flags.writeable = False
+
+    def _begin_write(self) -> bool:
+        """Check that this array may be written to.
+
+        Returns:
+            Whether the write is to be reported with a warning, for the owner of
+            shared data.
+
+        Raises:
+            ValueError: If the array is shared from another zone.
+        """
+        if self._role == "sharer":
+            raise ValueError(self._note)
+        return self._role == "source"
 
     def _guarded_setitem(self, key: Any, value: Any) -> None:
         role = self._role
@@ -189,7 +210,7 @@ class SharedArray(_Guard, np.ndarray):
 
     def __array_finalize__(self, obj: Any) -> None:
         self._role = None
-        self._note = ""
+        self._note_source = ""
         self._stored = None
 
     def __setitem__(self, key: Any, value: Any) -> None:
@@ -214,13 +235,96 @@ def guard_array(
 # Located arrays
 # --------------------------------------------------------------------------------------
 
+# NumPy functions that write into their first argument
+_MUTATORS: frozenset[Callable[..., Any]] = frozenset({
+    np.copyto,
+    np.put,
+    np.place,
+    np.putmask,
+    np.fill_diagonal,
+    np.put_along_axis,
+})
+# NumPy functions that keep every value where it is, so the result is still located.
+# Any other function gives a plain array, since its values may no longer be in the
+# order, or the number, of the zone's nodes or cells.
+_ELEMENTWISE: frozenset[Callable[..., Any]] = frozenset({
+    np.copy,
+    np.clip,
+    np.round,
+    np.around,
+    np.nan_to_num,
+    np.real,
+    np.imag,
+    np.conj,
+    np.where,
+})
+# Methods that reorder, reshape or select values, and so give a plain array
+_PLAIN_METHODS: tuple[str, ...] = (
+    "reshape",
+    "transpose",
+    "swapaxes",
+    "ravel",
+    "flatten",
+    "squeeze",
+    "repeat",
+    "take",
+    "compress",
+    "diagonal",
+    "searchsorted",
+)
+# Methods that change the array in place
+_WRITING_METHODS: tuple[str, ...] = ("sort", "put", "partition")
+
+
+def _located_in(item: Any) -> Iterator[Located]:
+    """Yield the located arrays in *item*, also inside lists, tuples and mappings."""
+    if isinstance(item, Located):
+        yield item
+    elif isinstance(item, (list, tuple)):
+        for sub in item:
+            yield from _located_in(sub)
+    elif isinstance(item, dict):
+        for sub in item.values():
+            yield from _located_in(sub)
+
+
+def _plain(item: Any) -> Any:
+    """Return *item* with every located array in it as a plain view."""
+    if isinstance(item, Located):
+        return item.view(np.ndarray)
+    if isinstance(item, (list, tuple)):
+        return type(item)(_plain(sub) for sub in item)
+    if isinstance(item, dict):
+        return {key: _plain(sub) for key, sub in item.items()}
+    return item
+
+
+def _mixed(locations: Iterable[ValueLocation | None]) -> ValueError:
+    """Return the error for values at different locations."""
+    names = sorted(loc.name for loc in locations if loc is not None)
+    return ValueError(
+        f"Cannot combine values at {names[0]} and {names[1]}, convert one "
+        "with as_nodal() or as_cell_centered()."
+    )
+
 
 class Located(_Guard, np.ndarray):
     """A NumPy view of a zone's variable data that knows its value location.
 
     Everything works as for an :class:`numpy.ndarray`. Arithmetic keeps the location,
-    slices, masks and reductions give plain arrays and scalars. Values at different
-    locations cannot be combined, convert one first.
+    slices, masks, reductions and everything that moves or reshapes the values
+    (``T``, ``reshape``, ``ravel``, ``np.sort``, ``np.dot``, ``np.concatenate``, ...)
+    give plain arrays and scalars. Values at different locations cannot be combined,
+    in arithmetic or by a NumPy function, convert one first.
+
+    Writes into data that zones share are guarded, whether made by an operator, a
+    ufunc with ``out=`` or ``at``, item assignment, ``fill``, ``sort``, ``put``,
+    ``partition``, ``np.copyto`` or ``np.put``: the owner of the data warns, a zone
+    that shares it raises. A view that was taken as a plain array before the data was
+    shared (``np.asarray(zone["p"])``, ``.view(np.ndarray)``, ``.base``) writes to the
+    same memory and cannot be guarded, as with any NumPy array. Values of unrelated
+    zones with the same shape and location can be combined, as the difference between
+    two time steps is.
 
     Example:
         >>> q = zone["p"].as_nodal() * zone["x"]
@@ -236,7 +340,7 @@ class Located(_Guard, np.ndarray):
         self._zone = getattr(obj, "_zone", None)
         self._name = getattr(obj, "_name", None)
         self._role = None
-        self._note = ""
+        self._note_source = ""
         self._stored = None
 
     @classmethod
@@ -247,7 +351,7 @@ class Located(_Guard, np.ndarray):
         zone: Zone | None = None,
         name: str | None = None,
         role: str | None = None,
-        note: str = "",
+        note: str | Callable[[], str] = "",
     ) -> Located:
         """Return *values* as a located array that views the same memory."""
         out = values.view(cls)
@@ -274,11 +378,12 @@ class Located(_Guard, np.ndarray):
         located += [o for o in outs if isinstance(o, Located)]
         locations = {i._loc for i in located if i._loc is not None}
         if len(locations) > 1:
-            names = sorted(loc.name for loc in locations)
-            raise ValueError(
-                f"Cannot combine values at {names[0]} and {names[1]}, convert one "
-                "with as_nodal() or as_cell_centered()."
-            )
+            raise _mixed(locations)
+        # Every array this call writes into: out=, and the first argument of at()
+        written = [o for o in outs if isinstance(o, Located)]
+        if method == "at" and isinstance(inputs[0], Located):
+            written.append(inputs[0])
+        report = [o for o in written if o._begin_write()]
         plain = [i.view(np.ndarray) if isinstance(i, Located) else i for i in inputs]
         if outs:
             kwargs["out"] = tuple(
@@ -296,27 +401,84 @@ class Located(_Guard, np.ndarray):
                 np.copyto(kwargs["out"][0], result, casting="unsafe")
         else:
             result = getattr(ufunc, method)(*plain, **kwargs)
+        for item in report:
+            warnings.warn(item._note, SharingWarning, stacklevel=2)
+        wrap = None
+        if method == "__call__" and locations and ufunc.signature is None:
+            first = located[0]
+            location = next(iter(locations))
+            zone = next((i._zone for i in located if i._zone is not None), None)
+            shape = first.shape
+
+            def wrap(item: Any) -> Any:
+                if isinstance(item, np.ndarray) and item.shape == shape:
+                    out = item.view(Located)
+                    out._loc = location
+                    out._zone = zone
+                    out._name = None
+                    return out
+                return item
+
         if outs:
-            return outs[0] if len(outs) == 1 else outs
-        if method != "__call__" or not locations:
+            # The arrays given come back as they are, an output left as None is new
+            made = result if isinstance(result, tuple) else (result,)
+            given = tuple(
+                o if o is not None else (wrap(r) if wrap else r)
+                for o, r in zip(outs, made, strict=True)
+            )
+            return given[0] if len(given) == 1 else given
+        if wrap is None:
             return result
-        first = located[0]
-        location = next(iter(locations))
-        zone = next((i._zone for i in located if i._zone is not None), None)
-        shape = first.shape
-
-        def wrap(item: Any) -> Any:
-            if isinstance(item, np.ndarray) and item.shape == shape:
-                out = item.view(Located)
-                out._loc = location
-                out._zone = zone
-                out._name = None
-                return out
-            return item
-
         if isinstance(result, tuple):
             return tuple(wrap(item) for item in result)
         return wrap(result)
+
+    def __array_function__(
+        self,
+        func: Callable[..., Any],
+        types: Iterable[type],
+        args: Iterable[Any],
+        kwargs: Mapping[str, Any],
+    ) -> Any:
+        args = tuple(args)
+        located = list(_located_in((args, dict(kwargs))))
+        locations = {i._loc for i in located if i._loc is not None}
+        if len(locations) > 1:
+            raise _mixed(locations)
+        report = False
+        if func in _MUTATORS and args and isinstance(args[0], Located):
+            report = args[0]._begin_write()
+        result = func(*_plain(args), **_plain(dict(kwargs)))
+        if report:
+            warnings.warn(args[0]._note, SharingWarning, stacklevel=2)
+        if (
+            func in _ELEMENTWISE
+            and len(locations) == 1
+            and isinstance(result, np.ndarray)
+            and result.shape == located[0].shape
+        ):
+            return located[0]._like(result, locations.pop())
+        return result
+
+    def _like(self, values: npt.NDArray[Any], location: ValueLocation) -> Located:
+        """Return *values*, which hold this array's values in place, as located."""
+        out = values.view(Located)
+        out._loc = location
+        out._zone = self._zone
+        out._name = None
+        return out
+
+    @property
+    def T(self) -> Any:  # noqa: N802
+        """The transpose, a plain array: the values are no longer in zone order."""
+        return self.view(np.ndarray).T
+
+    def fill(self, value: Any) -> None:
+        """Fill with *value*, see :meth:`numpy.ndarray.fill`."""
+        report = self._begin_write()
+        self.view(np.ndarray).fill(value)
+        if report:
+            warnings.warn(self._note, SharingWarning, stacklevel=2)
 
     def __getitem__(self, key: Any) -> Any:
         # A slice or a mask is no longer a whole variable
@@ -397,6 +559,35 @@ class Located(_Guard, np.ndarray):
         zone = self._owner_zone()
         out = nodal_to_cell(zone, self.view(np.ndarray))
         return Located.wrap(out, ValueLocation.CELL_CENTERED, zone, self._name)
+
+
+def _plain_method(name: str) -> Callable[..., Any]:
+    def method(self: Located, *args: Any, **kwargs: Any) -> Any:
+        return getattr(self.view(np.ndarray), name)(*args, **kwargs)
+
+    method.__name__ = name
+    method.__doc__ = f"A plain array, see :meth:`numpy.ndarray.{name}`."
+    return method
+
+
+def _writing_method(name: str) -> Callable[..., Any]:
+    def method(self: Located, *args: Any, **kwargs: Any) -> Any:
+        report = self._begin_write()
+        result = getattr(self.view(np.ndarray), name)(*args, **kwargs)
+        if report:
+            warnings.warn(self._note, SharingWarning, stacklevel=2)
+        return result
+
+    method.__name__ = name
+    method.__doc__ = f"Guarded for shared data, see :meth:`numpy.ndarray.{name}`."
+    return method
+
+
+for _name in _PLAIN_METHODS:
+    setattr(Located, _name, _plain_method(_name))
+for _name in _WRITING_METHODS:
+    setattr(Located, _name, _writing_method(_name))
+del _name
 
 
 # --------------------------------------------------------------------------------------

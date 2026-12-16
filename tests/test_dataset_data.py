@@ -327,6 +327,110 @@ class TestLocated:
         with pytest.raises(ValueError, match="method"):
             mixed["h"].as_nodal("volume")
 
+    def test_guards_and_numpy_functions(self) -> None:
+        """What a located array guards, what it refuses, and what it gives up.
+
+        Demonstrates:
+        - Every way of writing in place into shared data is guarded alike: the owner
+          warns, a sharer raises, for ufuncs with ``out=`` and ``at``, ``fill``,
+          ``sort``, ``np.copyto`` and item assignment
+        - Values at two locations cannot be combined by any NumPy function
+        - What reorders, reshapes or selects values gives a plain array, since the
+          result is no longer one value per node or cell of the zone
+        - A result that is not the shape of the zone is plain, as are ``np.dot`` and
+          ``@``
+        - Plain views taken before the data was shared cannot be guarded
+        """
+        ds = Dataset()
+        a = ds.create_ordered_zone(
+            title="a",
+            data={
+                "x": np.arange(6.0).reshape(3, 2),
+                "p": np.ones((3, 2)),
+                "c": np.ones((2, 1)),
+            },
+            locations={"c": "cell_centered"},
+        )
+        b = ds.create_ordered_zone(
+            title="b", data={"x": a.variables["x"], "p": np.full((3, 2), 2.0)}
+        )
+
+        writes = {
+            "out": lambda z: np.add(z["x"], 1.0, out=z["x"]),
+            "at": lambda z: np.add.at(z["x"], [0], 1.0),
+            "fill": lambda z: z["x"].fill(0.0),
+            "sort": lambda z: z["x"].sort(),
+            "copyto": lambda z: np.copyto(z["x"], 5.0),
+            "item": lambda z: z["x"].__setitem__(0, 7.0),
+        }
+        for write in writes.values():
+            with pytest.raises(ValueError, match="in place"):
+                write(b)
+            with pytest.warns(SharingWarning, match="shared|share"):
+                write(a)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            np.add(a["p"], 1.0, out=a["p"])  # not shared, nothing to say
+            a["p"].fill(1.0)
+        with pytest.warns(SharingWarning) as caught:
+            a["x"] += 1.0
+        assert len(caught) == 1  # the operator and its ufunc warn once
+
+        # Mixing locations is refused whatever the function
+        for mix in (
+            lambda: np.concatenate([a["p"], a["c"]]),
+            lambda: np.where(a["p"] > 0, a["p"], a["c"]),
+            lambda: np.dot(a["p"], a["c"]),
+            lambda: np.hypot(a["p"], a["c"]),
+        ):
+            with pytest.raises(ValueError, match="Cannot combine"):
+                mix()
+
+        # Values that are moved, reshaped or reduced are no longer a variable
+        p = a["p"]
+        for moved in (
+            p.T,
+            p.reshape(-1),
+            p.ravel(),
+            np.ravel(p),
+            p.squeeze(),
+            np.sort(p, axis=0),
+            np.stack([p, p]),
+            p @ p.T,
+            np.dot(p, p.T),
+            p + np.ones((3, 1, 1)),
+            p.sum(axis=0, keepdims=True),
+        ):
+            assert type(moved) is np.ndarray
+
+        # Values that stay where they are keep the location
+        for kept in (p + p, p * 2.0, np.sqrt(p), np.clip(p, 0, 1), np.copy(p)):
+            assert isinstance(kept, Located)
+            assert kept.location is ValueLocation.NODAL and kept.shape == p.shape
+        assert np.where(p > 0, p, p).location is ValueLocation.NODAL
+        assert not isinstance(np.sort(p, axis=0), Located)
+
+        # Time steps of one mesh, or of another with the same size, combine freely
+        assert isinstance(a["p"] - b["p"], Located)
+
+        # Outputs left as None are made, as NumPy does, the others come back as given
+        spare = np.zeros((3, 2))
+        fractional, integral = np.modf(p + 0.5, out=(None, spare))
+        assert isinstance(fractional, Located) and integral is spare
+        np.testing.assert_allclose(fractional, 0.5)
+        mine, other = np.zeros((3, 2)), np.zeros((3, 2))
+        both = np.modf(p + 0.5, out=(mine, other))
+        assert both[0] is mine and both[1] is other
+
+        # A plain view of the owner taken before sharing is beyond the guard
+        c = ds.create_ordered_zone(title="c", data={"x": np.arange(6.0).reshape(3, 2)})
+        plain = np.asarray(c["x"])
+        d = ds.create_ordered_zone(title="d", data={"x": c.variables["x"]})
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            plain[0, 0] = -1.0  # reaches the shared data, nothing is said
+        assert d["x"][0, 0] == -1.0
+
 
 # ======================================================================================
 # Sharing
@@ -362,7 +466,7 @@ class TestSharing:
 
         with pytest.raises(ValueError, match="in place"):
             b["x"][0] = 9.0
-        with pytest.raises(ValueError, match="read-only"):
+        with pytest.raises(ValueError, match="in place"):
             b["x"].fill(0.0)
 
         with pytest.warns(SharingWarning, match="no longer shares"):
@@ -390,6 +494,95 @@ class TestSharing:
         assert b.variables["x"].sharing.source is a
         b["z"] = a["x"][:]  # a slice is a copy of the idea, not sharing
         assert not b.variables["z"].sharing
+
+    def test_sharing_is_known_without_searching_the_zones(self) -> None:
+        """The dataset follows which zones hold an array, whatever is done to them.
+
+        Demonstrates:
+        - ``zone[name]`` finds the role of its variable, source, sharer or neither,
+          without walking the zones of the dataset
+        - The answer agrees with a search of the zones after zones are added,
+          inserted, removed or replaced, arrays assigned or branched, variables
+          renamed or removed, and datasets selected, copied and merged
+        """
+
+        def search(ds: Dataset) -> None:
+            """Compare what each variable says with the zones that hold its array."""
+            for index, name in enumerate(ds.variable_names):
+                for zone in ds.zones:
+                    var = zone.variables[name]
+                    holders = [
+                        z for z in ds.zones if z.variables[index].values is var.values
+                    ]
+                    if var.is_passive():
+                        assert not var.sharing
+                        continue
+                    shared = len(holders) > 1
+                    assert list(var.sharing.zones) == (holders if shared else [])
+                    assert var.is_shared() == shared
+                    note = zone[name]._role
+                    expected = None
+                    if shared:
+                        expected = "source" if holders[0] is zone else "sharer"
+                    assert note == expected, (zone.title, name)
+
+        ds = Dataset()
+        x, y = np.arange(4.0), np.arange(4.0) * 2
+        for step in range(4):
+            ds.create_ordered_zone(
+                title=f"z{step}",
+                data={"x": x, "y": y if step % 2 else y.copy(), "p": np.full(4, step)},
+            )
+        search(ds)
+        ds.add_zone(ds.zones[3], index=0)  # inserted in front, it holds x first now
+        search(ds)
+        assert ds.zones[0].variables["x"].sharing.source is ds.zones[0]
+        ds.delete_zones("z1")
+        search(ds)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ds.zones[0]["x"] = x + 1  # a sharer is branched, the source is left
+            ds.zones[2]["y"] = ds.zones[3].get_array("y")
+        search(ds)
+        ds.zones[1].branch_sharing("x")
+        search(ds)
+        ds.rename_variable("x", "xx")
+        search(ds)
+        ds.delete_variables("y")
+        search(ds)
+        ds.merge(ds.select(zones=[0, 1]))
+        search(ds)
+        search(ds.copy())
+        search(ds.copy(deep=True))
+        search(ds.isel(i=slice(0, 2)))
+        with pytest.raises(ValueError, match="no grid variables"):
+            ds.merge(Dataset({"zzz": np.arange(3.0)}), merge_grids=True)
+        search(ds)
+        replaced = ds.zones[1].copy()
+        ds.zones[1] = replaced
+        search(ds)
+
+        # Reading a variable does not look at the other zones
+        ds = Dataset()
+        shared = np.arange(3.0)
+        for step in range(50):
+            ds.create_ordered_zone(data={"x": shared, "p": np.full(3, step)})
+
+        class Counting(list):
+            walked = 0
+
+            def __iter__(self):  # type: ignore[no-untyped-def]
+                Counting.walked += 1
+                return super().__iter__()
+
+        everyone = list(ds.zones)
+        everyone[0]["x"]  # the order of the zones is worked out once
+        ds._zones = Counting(ds._zones)
+        for _ in range(3):
+            for zone in everyone:
+                zone["x"]
+                zone["p"]
+        assert Counting.walked == 0
 
     def test_connectivity_sharing_guards(self) -> None:
         """Shared connectivity follows the same rules.

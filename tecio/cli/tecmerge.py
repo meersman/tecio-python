@@ -566,14 +566,14 @@ def _build_var_union(
     union_set: dict[str, int] = {}  # name -> position in union_vars
 
     for reader in readers:
-        for name in reader.variables:
+        for name in reader.variable_names:
             if name not in union_set:
                 union_set[name] = len(union_vars)
                 union_vars.append(name)
 
     index_maps: list[list[int | None]] = []
     for reader in readers:
-        local_names = reader.variables
+        local_names = reader.variable_names
         local_map: dict[str, int] = {n: i for i, n in enumerate(local_names)}
         row: list[int | None] = [local_map.get(uname) for uname in union_vars]
         index_maps.append(row)
