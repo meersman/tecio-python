@@ -42,7 +42,32 @@ html[data-theme="dark"] figure.tecio-diagram img {
     border-color: var(--pst-color-primary);
 }
 
-/* The theme-aware, body-fitted mesh mark pairs with the landing-page introduction. */
+/* Project identity: the compact mark in the sidebar, the detailed mark
+   next to the real page heading and introduction on the home page. */
+.navbar-brand.logo {
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    gap: 0.25rem;
+}
+.navbar-brand.logo img.logo__image {
+    width: 44px;
+    height: 44px;
+    object-fit: contain;
+    margin: 0;
+    background: transparent !important;
+    filter: none !important;
+}
+.navbar-brand.logo .logo__title {
+    margin: 0;
+}
+html[data-theme="light"] .navbar-brand.logo img.logo__image {
+    color-scheme: light;
+}
+html[data-theme="dark"] .navbar-brand.logo img.logo__image {
+    color-scheme: dark;
+}
+
 .tecio-home-intro {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr);
@@ -64,6 +89,39 @@ html[data-theme="dark"] figure.tecio-diagram img {
 }
 .tecio-home-lead > p:last-child {
     margin-bottom: 0;
+}
+/* Keep the H1 in the document tree for Sphinx navigation and accessibility.
+   Only the homepage's title and introductory content use the two columns. */
+@media (min-width: 481px) {
+    section#tecio:has(> .tecio-home-intro) {
+        display: grid;
+        grid-template-columns: clamp(100px, 12vw, 160px) minmax(0, 1fr);
+        column-gap: 1.25rem;
+        align-items: start;
+    }
+    section#tecio:has(> .tecio-home-intro) > * {
+        grid-column: 1 / -1;
+        min-width: 0;
+    }
+    section#tecio:has(> .tecio-home-intro) > h1 {
+        grid-column: 2;
+        grid-row: 1;
+        align-self: end;
+        margin: 0 0 0.65rem;
+    }
+    section#tecio > .tecio-home-intro {
+        display: contents;
+    }
+    section#tecio .tecio-home-logo {
+        grid-column: 1;
+        grid-row: 1 / span 2;
+        align-self: center;
+    }
+    section#tecio .tecio-home-lead {
+        grid-column: 2;
+        grid-row: 2;
+        align-self: start;
+    }
 }
 @media (max-width: 480px) {
     .tecio-home-intro {

@@ -1,11 +1,10 @@
 """Round-trip a grid and cell-centered-only solution as a pair of files."""
 
 import numpy as np
-
 import tecio
 
 ds = tecio.Dataset(title="Thin ordered plane")
-x, y = np.meshgrid(np.arange(4.0), np.arange(2.0), indexing="ij")
+x, y = np.meshgrid(np.arange(4.), np.arange(2.), indexing="ij")
 zone = ds.create_ordered_zone(
     title="block",
     data={"x": x, "y": y, "p": np.full((3, 1), 101325.0)},

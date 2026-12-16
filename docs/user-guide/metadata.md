@@ -5,6 +5,22 @@ arrays. Tecplot stores auxiliary data as key-value strings at the dataset,
 zone, or variable level. Variable auxiliary data belongs to the dataset-wide
 variable name, not a particular time step.
 
+```{figure} ../_static/dataset/metadata-ownership.svg
+:alt: Dataset auxiliary data, grid and reference mappings, and variable metadata are dataset-wide. Each zone has its own auxiliary data and reference properties. The pressure variables in two zones access the same variable auxiliary-data mapping, but retain their own arrays.
+:class: dark-light tecio-diagram
+:width: 100%
+
+Metadata scopes in a dataset. Grid and reference quantities are exposed
+separately from ordinary auxiliary data and written using recognized Tecplot
+auxiliary-data keys. Each variable name has one auxiliary-data mapping,
+regardless of how many zones contain the variable.
+```
+
+The diagram shows the metadata associated with one pressure variable. Its
+auxiliary data is shared across zones by name; the pressure arrays themselves
+are independent unless explicitly shared. Dataset and zone auxiliary data
+are separate mappings.
+
 ```python
 ds.auxdata["Case"] = "Mach 4.82"
 zone = ds.zones[0]

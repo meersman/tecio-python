@@ -63,9 +63,8 @@ relationship; array identity establishes sharing.
 ```
 
 ```python
-zone = ds.create_ordered_zone(
-    strand_id=1, solution_time=0.1, data={"x": x, "y": y, "p": p}
-)
+zone = ds.create_ordered_zone(strand_id=1, solution_time=0.1,
+                              data={"x": x, "y": y, "p": p})
 ```
 
 See {doc}`../examples/transient-blocks` for a complete multiblock example.

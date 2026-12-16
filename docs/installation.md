@@ -31,7 +31,7 @@ See {doc}`api/cli` for the available commands.
 |---|---|---|
 | Python | 3.10+ | Python runtime |
 | [NumPy](https://numpy.org/) | 2.0+ | Numerical arrays and operations |
-| [SciPy](https://scipy.org/) (optional) | — | Export to MATLAB `.mat` files |
+| [SciPy](https://scipy.org/) (optional) | 1.13+ | Export to MATLAB `.mat` files |
 
 NumPy is installed automatically. To install the optional SciPy dependency
 for `tec2mat`, use the `mat` extra:
@@ -42,6 +42,31 @@ pip install "tecio-python[mat]"
 
 For a pipx installation, use `pipx install "tecio-python[mat]"`, or add
 SciPy to an existing installation with `pipx inject tecio-python scipy`.
+
+### SciPy compatibility
+
+[SciPy 1.13.0](https://docs.scipy.org/doc/scipy-1.13.0/release/1.13.0-notes.html)
+introduced support for NumPy 2.0. Newer Python and NumPy releases may
+require a newer version of SciPy. The following table shows compatible
+ranges for representative SciPy patch releases, restricted to the
+Python and NumPy versions required by tecio.
+
+| SciPy release | Python versions | NumPy versions |
+|---|---|---|
+| [1.13.1](https://pypi.org/project/scipy/1.13.1/) | 3.10–3.12 | `>=2.0, <2.3` |
+| [1.14.1](https://pypi.org/project/scipy/1.14.1/) | 3.10–3.13 | `>=2.0, <2.3` |
+| [1.15.3](https://pypi.org/project/scipy/1.15.3/) | 3.10–3.13 | `>=2.0, <2.5` |
+| [1.16.3](https://pypi.org/project/scipy/1.16.3/) | 3.11–3.14 | `>=2.0, <2.6` |
+| [1.17.1](https://pypi.org/project/scipy/1.17.1/) | 3.11–3.14 | `>=2.0, <2.7` |
+| [1.18.0](https://pypi.org/project/scipy/1.18.0/) | 3.12–3.14 | `>=2.0, <2.8` |
+
+These ranges describe SciPy's published requirements and Python wheel
+support, not a tecio test matrix. NumPy itself must also support the
+selected Python version (for example, Python 3.13 requires NumPy 2.1
+or later). In most cases pip resolves a compatible combination
+automatically. See the
+[SciPy toolchain roadmap](https://docs.scipy.org/doc/scipy/dev/toolchain.html)
+and the release metadata for other versions.
 
 (locating-tecio)=
 ## TecIO shared library

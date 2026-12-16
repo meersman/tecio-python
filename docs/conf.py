@@ -1,6 +1,7 @@
 # Configuration file for the Sphinx documentation builder.
 # ruff: noqa D100 D103
 
+import re
 import shutil
 import sys
 import tomllib
@@ -103,12 +104,14 @@ source_suffix = {
 
 html_theme = "sphinx_book_theme"
 html_title = "tecio"
+html_logo = "_static/tecio-favicon.svg"
 html_favicon = "_static/tecio-favicon.svg"
 html_static_path = ["_static"]
 html_css_files = ["tecio.css"]
 html_last_updated_fmt = "%m-%d-%Y"
 
 html_theme_options = {
+    "logo": {"text": "tecio"},
     "repository_url": "https://github.com/meersman/tecio",
     "use_repository_button": True,
     "repository_branch": "main",
@@ -122,3 +125,14 @@ html_theme_options = {
 }
 
 html_extra_path = ["_static/googlec97c014dabffcdf6.html"]
+
+
+def _standalone_changelog_headings(app, docname, source):
+    """Promote release headings only on standalone changelog pages."""
+    if docname.startswith("changelog/v"):
+        source[0] = re.sub(r"^#(?=#{1,5} )", "", source[0], flags=re.MULTILINE)
+
+
+def setup(app):
+    """Keep the source fragments nested under the combined changelog."""
+    app.connect("source-read", _standalone_changelog_headings)

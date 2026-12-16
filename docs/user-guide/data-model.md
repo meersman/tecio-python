@@ -1,17 +1,25 @@
 # The data model
 
-Tecplot organizes scientific data into a collection of *zones*. Depending on
-the application, a zone can describe a block of a structured or unstructured
-mesh, a boundary surface, a line of sampled data, or the solution at one
-instant in time. The {class}`~tecio.Dataset` class preserves this model in
-memory rather than imposing a single rectangular array on the data.
+A {class}`~tecio.Dataset` represents sampled scalar, vector, and tensor
+fields in one, two, or three spatial dimensions. The fields may be
+stationary or evolve in time, and the underlying grids may be structured
+or unstructured, fixed or moving, and single-block or multiblock.
+This model is particularly suited to CFD data, but can also represent
+experimental measurements, sampled functions, and other scientific data.
+
+Rather than requiring a common grid, tecio organizes data into *zones*.
+A zone represents a collection of values on one topology. Its meaning
+depends on the data and metadata: it can represent a block of a mesh,
+a boundary, a solution at one time, or an individual curve in a line
+plot. A dataset can contain any mixture of these zones.
 
 ## Objects and relationships
 
-A dataset has a title, a file type, an ordered list of variable names,
-and a collection of zones. It also holds auxiliary data and reference
-quantities. A zone holds its own topology, time information, and variable
-objects. A variable describes an array at one location in one zone.
+A dataset defines an ordered list of variable names and holds its
+collection of zones, title, file type, auxiliary data, and reference
+quantities. Each zone holds its own topology, time information, and
+variable objects. A variable represents the values of a scalar
+quantity or field component at one location in one zone.
 
 ```{figure} ../_static/dataset/data-model.svg
 :alt: A dataset owns variable names and two zones. Heat flux is passive in the interior zone and active in the wall zone.
@@ -19,8 +27,7 @@ objects. A variable describes an array at one location in one zone.
 :width: 100%
 
 The dataset-wide variable schema and the zone-local data are separate.
-An auxiliary-data mapping may be associated with the dataset, a zone,
-or a variable name.
+Each zone has the same variable slots, but a slot may be passive.
 ```
 
 | Object | Responsibility |
@@ -39,15 +46,36 @@ zone has a passive heat-flux variable; its absence does not require a dummy
 array or a separate schema.
 
 ```python
-ds.variable_names  # global variable names
-zone = ds.zones["wall"]  # one Zone
-var = zone.variables["qdot"]  # one Variable
-values = zone["qdot"]  # the data, if present
+ds.variable_names               # global variable names
+zone = ds.zones["wall"]          # one Zone
+var = zone.variables["qdot"]    # one Variable
+values = zone["qdot"]           # the data, if present
 ```
 
 Zero-based integer indices are also supported. Zone and variable
 objects retain links to their parents. Variable-level auxiliary data is
-associated with the dataset-wide variable name.
+associated with the dataset-wide variable name. See {doc}`metadata` for a
+map of dataset, variable, and zone metadata, including grid assignments and
+reference quantities.
+
+## Combining zones
+
+A multiblock mesh may be represented by one zone per block. For a
+transient multiblock solution, a zone represents one block at one time;
+zones belonging to the same physical block are associated using their
+strand ID. Static geometry can coexist with transient fields, and
+different zones may have different topologies and resolutions.
+
+```{figure} ../_static/dataset/zone-collection.svg
+:alt: Four zones in a single dataset, including a volume, a wall, a line and a later volume solution.
+:class: dark-light tecio-diagram
+:width: 100%
+
+Different topologies, resolutions, and times can coexist in one dataset.
+```
+
+For more on time-dependent solutions and shared grid data, see
+{doc}`sharing`.
 
 ## Topology and physical coordinates
 
@@ -84,10 +112,13 @@ For an ordered plane of four by three nodes, a nodal variable has shape
 surface of four nodes and two triangles, the respective shapes are
 `(4,)` and `(2,)`.
 
-A velocity vector, for example, is typically represented by three scalar
-variables. Their association with a physical vector can be described
-through the reference metadata; there is no separate component axis
-required by the Tecplot variable model.
+Each Tecplot variable stores one scalar field or field component.
+A velocity vector can be represented by the variables `u`, `v`, and
+`w`, and a stress tensor by variables for its independent components.
+Reference metadata can identify quantities such as the velocity
+components. There is no separate vector or tensor component axis in
+the variable model; numerical operations on the components are performed
+with NumPy.
 
 ## Life cycle of a zone
 

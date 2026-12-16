@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="697" viewBox="0 0 940 697" role="img" aria-labelledby="title desc">
+  <title id="title">Metadata ownership in a Tecplot dataset</title>
+  <desc id="desc">The dataset has title, file type, auxiliary data, grid assignments and reference variables, constants and properties. Variable auxiliary data is stored once for each dataset-wide name, shown for pressure p. Two zones access the same pressure metadata; their pressure arrays and zone auxiliary and reference data are distinct.</desc>
+  <defs>
+    <marker id="own" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" class="arrow-head"/></marker>
+    <marker id="meta" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" class="meta-head"/></marker>
+    <style>
+      text { font-family:system-ui,sans-serif; font-size:18px; fill:#172637; }
+      .head { font-size:24px; font-weight:700; }
+      .label { font-size:19px; font-weight:600; }
+      .sub { font-size:17px; fill:#465b70; }
+      .code { font-size:17px; }
+      .variable { font-size:19px; font-style:italic; }
+      .frame { fill:#fbfcfd; stroke:#9aaebe; stroke-width:1.2; }
+      .active { fill:#e9f2fa; stroke:#a1bad4; stroke-width:1; }
+      .metadata { fill:#fbf2e2; stroke:#d6b27b; stroke-width:1; }
+      .line { fill:none; stroke:#77899b; stroke-width:1.5; marker-end:url(#own); }
+      .lookup { fill:none; stroke:#ad742b; stroke-width:1.6; stroke-dasharray:5 3; marker-end:url(#meta); }
+      .arrow-head { fill:#77899b; }
+      .meta-head { fill:#ad742b; }
+      .meta-label { fill:#8b5b1d; font-size:17px; }
+      @media (prefers-color-scheme:dark) {
+        text { fill:#e8eef5; }
+        .sub { fill:#b6c5d5; }
+        .frame { fill:#202a35; stroke:#63768a; }
+        .active { fill:#253d55; stroke:#6086ac; }
+        .metadata { fill:#473b28; stroke:#a5834e; }
+        .line { stroke:#849aaf; }
+        .lookup { stroke:#e5b96f; }
+        .arrow-head { fill:#a0b3c7; }
+        .meta-head { fill:#e5b96f; }
+        .meta-label { fill:#f3bd69; }
+      }
+    </style>
+  </defs>
+  <!-- One dataset owns the variable schema and all dataset-level metadata. -->
+  <rect class="frame" x="24" y="18" width="892" height="338" rx="4"/>
+  <text class="head" x="46" y="50">Dataset</text>
+  <text class="code" x="46" y="83">title<tspan x="147">"Flow solution"</tspan></text>
+  <text class="code" x="46" y="108">file_type<tspan x="147">FULL</tspan></text>
+  <rect class="active" x="46" y="125" width="356" height="90" rx="3"/>
+  <text class="label" x="60" y="152">ds.auxdata</text>
+  <text class="code" x="60" y="180">Case = "Mach 4.82"</text>
+  <text class="sub" x="60" y="201">Application-specific key–value data</text>
+
+  <rect class="active" x="424" y="65" width="470" height="150" rx="3"/>
+  <text class="label" x="440" y="91">Grid and reference quantities</text>
+  <text class="code" x="440" y="117">ds.grid<tspan x="653">("x", "y")</tspan></text>
+  <text class="code" x="440" y="143">ds.reference.variable<tspan x="653">pressure → "p"</tspan></text>
+  <text class="code" x="440" y="169">ds.reference.constant<tspan x="653">gamma = 1.4</tspan></text>
+  <text class="code" x="440" y="195">ds.reference.property<tspan x="653">incompressible = False</tspan></text>
+
+  <text class="label" x="46" y="248">Global variable names</text>
+  <g text-anchor="middle">
+    <rect class="active" x="46" y="259" width="69" height="33" rx="2"/><text class="variable" x="80.5" y="281">x</text>
+    <rect class="active" x="121" y="259" width="69" height="33" rx="2"/><text class="variable" x="155.5" y="281">y</text>
+    <rect class="metadata" x="196" y="259" width="69" height="33" rx="2"/><text class="variable" x="230.5" y="281">p</text>
+    <rect class="active" x="271" y="259" width="90" height="33" rx="2"/><text class="variable" x="316" y="281">qdot</text>
+  </g>
+  <path class="lookup" d="M230.5 292V314H421"/>
+  <rect class="metadata" x="424" y="228" width="470" height="111" rx="3"/>
+  <text class="label" x="440" y="254">Auxiliary data for variable name "p"</text>
+  <text class="code" x="440" y="280">Units = "Pa"<tspan x="634">Label = "Static pressure"</tspan></text>
+  <text class="code" x="440" y="315">ds.get_var_auxdata("p")</text>
+
+  <!-- Solid connectors show dataset-to-zone ownership. Dashed connectors
+       show access to the same variable-level metadata, not array sharing. -->
+  <path class="line" d="M235 356V411"/>
+  <path class="line" d="M705 356V411"/>
+
+  <g>
+    <rect class="frame" x="24" y="414" width="426" height="252" rx="4"/>
+    <text class="head" x="43" y="446">Zone: interior</text>
+    <text class="sub" x="43" y="468">Topology, time, and variables</text>
+    <rect class="metadata" x="43" y="480" width="400" height="40" rx="3"/>
+    <text class="variable" x="56" y="506">p</text>
+    <text class="code" x="86" y="506">Zone-local values, location, dtype</text>
+    <text class="label" x="43" y="550">zone.auxdata</text>
+    <text class="code" x="43" y="575">Block = "interior"</text>
+    <text class="label" x="43" y="609">zone.reference.property</text>
+    <text class="code" x="43" y="634">is_boundary = False</text>
+  </g>
+  <g>
+    <rect class="frame" x="490" y="414" width="426" height="252" rx="4"/>
+    <text class="head" x="509" y="446">Zone: wall</text>
+    <text class="sub" x="509" y="468">Topology, time, and variables</text>
+    <rect class="metadata" x="497" y="480" width="400" height="40" rx="3"/>
+    <text class="variable" x="510" y="506">p</text>
+    <text class="code" x="540" y="506">Zone-local values, location, dtype</text>
+    <text class="label" x="509" y="550">zone.auxdata</text>
+    <text class="code" x="509" y="575">BoundaryName = "wall"</text>
+    <text class="label" x="509" y="609">zone.reference.property</text>
+    <text class="code" x="509" y="634">is_boundary = True</text>
+    <text class="code" x="509" y="655">boundary_condition = "Wall"</text>
+  </g>
+  <path class="lookup" d="M659 339V382H470V495H443"/>
+  <path class="lookup" d="M470 495H497"/>
+  <text class="meta-label" x="481" y="403">Same variable metadata</text>
+  <text class="sub" x="470" y="689" text-anchor="middle">Per-name metadata is shared; each zone retains its own fields and properties.</text>
+</svg>

@@ -1,4 +1,14 @@
-# <img src="docs/_static/tecio-mark.svg" alt="" width="112" valign="middle"> tecio
+<img src="docs/_static/tecio-mark.svg" alt="" align="left" width="160">
+
+<h1>tecio</h1>
+
+<p><strong>Scientific data in Tecplot format, accessible from Python.</strong></p>
+
+<p>Work with structured and unstructured meshes using NumPy arrays, read and
+write native Tecplot files, and automate CFD post-processing, all license
+free.</p>
+
+<br clear="left">
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![CI](https://github.com/meersman/tecio-python/actions/workflows/ci.yml/badge.svg)](https://github.com/meersman/tecio/actions/workflows/ci.yml)
@@ -6,8 +16,6 @@
 [![Docs](https://github.com/meersman/tecio-python/actions/workflows/docs.yml/badge.svg)](https://meersman.github.io/tecio-python)
 [![PyPI](https://img.shields.io/pypi/v/tecio-python)](https://pypi.org/project/tecio-python)
 [![Python](https://img.shields.io/pypi/pyversions/tecio-python)](https://pypi.org/project/tecio-python)
-
-Python interface for reading and writing Tecplot data files.
 
 ## Overview
 

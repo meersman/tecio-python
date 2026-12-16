@@ -95,9 +95,9 @@ genindex
 ```{toctree}
 :hidden:
 :maxdepth: 2
-:caption: Console scripts
+:caption: Command Line Interface
 
-Command reference <api/cli>
+Console Scripts <api/cli>
 ```
 
 ```{toctree}
