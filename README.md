@@ -1,12 +1,14 @@
-<img src="docs/_static/tecio-mark.svg" alt="" align="left" width="160">
+<img src="docs/_static/tecio-mark.svg" alt="tecio logo" align="left" width="200">
 
-<h1>tecio</h1>
+<h3>tecio</h3>
 
-<p><strong>Scientific data in Tecplot format, accessible from Python.</strong></p>
-
-<p>Work with structured and unstructured meshes using NumPy arrays, read and
-write native Tecplot files, and automate CFD post-processing, all license
-free.</p>
+<p>
+  <strong>Scientific data in Tecplot format, accessible from Python.</strong>
+  <br>
+  Work with structured and unstructured meshes using NumPy arrays,
+  read and write native Tecplot files, and automate CFD post-processing
+  without an active Tecplot license.
+</p>
 
 <br clear="left">
 
