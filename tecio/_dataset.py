@@ -540,7 +540,9 @@ class _DatasetZones(ZoneList[Zone]):
 
     def __setitem__(self, index: int, zone: Zone) -> None:
         """Replace the zone at *index*, the replaced zone leaves the dataset."""
-        self._dataset._replace_zone(_as_index(index, len(self._items), "zone"), zone)
+        position = _as_index(index, len(self._items), "zone")
+        self._dataset._check_new_zone(zone, replacing=position)
+        self._dataset._replace_zone(position, zone)
 
     def __delitem__(self, key: int | str | slice) -> None:
         """Remove the zone at an index, the zones of a slice, or of a title."""
@@ -2978,26 +2980,77 @@ class Dataset:
                     )
         return None
 
-    def _check_new_zone(self, zone: Zone) -> None:
-        """Check that a zone about to be added holds each vector and tensor at one place.
+    def _check_new_zone(self, zone: Zone, replacing: int | None = None) -> None:
+        """Check that adding *zone* leaves each vector and tensor at one location.
+
+        The check is against the dataset as it will be: the variables the zone adds,
+        and the vectors and tensors its variable auxiliary data adds, as
+        :meth:`_attach` merges them. A vector or tensor the dataset has already is
+        checked in *zone* only; a new one in the other zones too, but the zone at
+        index *replacing*, which leaves. Reading a file does not check: a file
+        written elsewhere can be loaded and repaired.
 
         Raises:
-            ValueError: If the components of one are at different value locations.
+            ValueError: If the components of a vector or tensor would be at different
+                value locations in a zone.
         """
         if not isinstance(zone, Zone):
             return
         held = {var._name: var for var in zone._vars if var._values is not None}
-        for kind, found in (("vector", self.vectors), ("tensor", self.tensors)):
-            for group, names in found.items():
-                located = {n: held[n]._location for n in names if n in held}
-                if len(set(located.values())) > 1:
-                    where = ", ".join(
-                        f"{n} {loc.name.lower()}" for n, loc in located.items()
+        source = zone.dataset
+        incoming = zone._var_aux if source is None else source._var_aux
+        brought = {
+            var._name: items
+            for var in zone._vars
+            if (items := incoming.get(var._name))
+            and any(keys[0] in items for keys in KINDS.values())
+        }
+        names = list(self._var_names)
+        prospective: dict[str, dict[str, tuple[str, ...]]] = {}
+        if brought:
+            # The zone may add vectors and tensors: find them as _attach merges
+            names += [name for name in held if name not in self._var_pos]
+            aux: dict[str, Mapping[str, str]] = {}
+            for name in names:
+                merged = dict(self._var_aux.get(name, {}))
+                for key, value in brought.get(name, {}).items():
+                    merged.setdefault(key, value)
+                aux[name] = merged
+            for kind in KINDS:
+                prospective[kind] = find_groups(kind, names, aux)[0]
+        others = [z for i, z in enumerate(self._zones) if i != replacing]
+        for kind, current in (("vector", self.vectors), ("tensor", self.tensors)):
+            for group, components in prospective.get(kind, current).items():
+                checked: list[tuple[str, dict[str, ValueLocation]]] = [
+                    (
+                        zone.title,
+                        {n: held[n]._location for n in components if n in held},
                     )
-                    raise ValueError(
-                        f"The components of {kind} {group!r} must be at one value "
-                        f"location in each zone, zone {zone.title!r} has {where}."
-                    )
+                ]
+                if current.get(group) != components:
+                    positions = [
+                        (n, self._var_pos[n]) for n in components if n in self._var_pos
+                    ]
+                    checked += [
+                        (
+                            other.title,
+                            {
+                                n: other._vars[i]._location
+                                for n, i in positions
+                                if other._vars[i]._values is not None
+                            },
+                        )
+                        for other in others
+                    ]
+                for title, located in checked:
+                    if len(set(located.values())) > 1:
+                        where = ", ".join(
+                            f"{n} {loc.name.lower()}" for n, loc in located.items()
+                        )
+                        raise ValueError(
+                            f"The components of {kind} {group!r} must be at one value "
+                            f"location in each zone, zone {title!r} has {where}."
+                        )
 
     def _drop_group(self, kind: str, name: str) -> None:
         """Remove the auxiliary data that makes variables components of *name*."""

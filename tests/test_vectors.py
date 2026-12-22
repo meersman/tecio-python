@@ -627,6 +627,74 @@ class TestComponentLocation:
         assert len(ds.zones) == 1
         ds.create_ordered_zone(title="c", data={"x": np.arange(4.0), "u": np.ones(4)})
 
+    def test_replace_zone_refused(self) -> None:
+        ds, zone = self._velocity()
+        bad = tecio.Zone(
+            "b",
+            data={"x": np.arange(4.0), "u": np.ones(4), "v": np.ones(3)},
+            locations={"v": "cell"},
+        )
+        with pytest.raises(ValueError, match="zone 'b' has u nodal, v cell_centered"):
+            ds.zones[0] = bad
+        assert ds.zones[0] is zone
+        np.testing.assert_array_equal(zone.get_array("u"), 1)
+        good = tecio.Zone("c", data={"x": np.arange(4.0), "u": np.ones(4)})
+        ds.zones[0] = good
+        assert ds.zones[0].title == "c"
+
+    def test_replace_inconsistent_zone(self) -> None:
+        """The zone that leaves is not checked: replacing it repairs the dataset."""
+        target = Dataset()
+        target.create_ordered_zone(
+            title="a",
+            data={"x": np.arange(4.0), "u": np.ones(4), "v": np.ones(3)},
+            locations={"v": "cell"},
+        )
+        source = Dataset()
+        zone = source.create_ordered_zone(
+            title="b", data={"x": np.arange(4.0), "u": np.ones(4), "v": np.ones(4)}
+        )
+        source.set_vector("Velocity", ["u", "v"])
+        target.zones[0] = zone
+        assert target.vectors == {"Velocity": ("u", "v")}
+        assert target.validate(raise_errors=False) == []
+
+    def test_zone_brings_vector_that_breaks_others(self) -> None:
+        """A zone whose metadata makes a vector of variables that mix in other zones."""
+        target = Dataset()
+        first = target.create_ordered_zone(
+            title="a",
+            data={"x": np.arange(4.0), "u": np.ones(4), "v": np.ones(3)},
+            locations={"v": "cell"},
+        )
+        source = Dataset()
+        zone = source.create_ordered_zone(
+            title="b", data={"x": np.arange(4.0), "u": np.ones(4), "v": np.ones(4)}
+        )
+        source.set_vector("Velocity", ["u", "v"])
+        with pytest.raises(ValueError, match="zone 'a' has u nodal, v cell_centered"):
+            target.add_zone(zone)
+        assert list(target.zones) == [first]
+        assert target.vectors == {}
+        assert not target.get_var_auxdata("u")
+        assert target.validate(raise_errors=False) == []
+
+    def test_zone_brings_vector_consistent(self) -> None:
+        target = Dataset()
+        target.create_ordered_zone(
+            title="a",
+            data={"x": np.arange(4.0), "u": np.ones(3), "v": np.ones(3)},
+            locations={"u": "cell", "v": "cell"},
+        )
+        source = Dataset()
+        zone = source.create_ordered_zone(
+            title="b", data={"x": np.arange(4.0), "u": np.ones(4), "v": np.ones(4)}
+        )
+        source.set_vector("Velocity", ["u", "v"])
+        target.add_zone(zone)
+        assert target.vectors == {"Velocity": ("u", "v")}
+        assert target.validate(raise_errors=False) == []
+
     def test_incomplete_group_is_scalars(self, tmp_path: Path) -> None:
         """Two components of a 3-D vector loaded: they are scalars, free to move."""
         ds, zone = self._velocity()
