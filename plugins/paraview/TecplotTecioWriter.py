@@ -148,6 +148,7 @@ from vtkmodules.vtkCommonDataModel import (
     vtkRectilinearGrid,
     vtkStructuredGrid,
     vtkUnstructuredGrid,
+    vtkWedge,
 )
 from vtkmodules.vtkCommonExecutionModel import vtkStreamingDemandDrivenPipeline
 from vtkmodules.vtkFiltersCore import vtkAppendFilter
@@ -176,9 +177,40 @@ except Exception as exc:  # pragma: no cover - environment-dependent  # noqa: BL
 _EXTENSIONS = "szplt plt bin dat tec"
 _FILE_DESCRIPTION = "Tecplot 360 Data Files"
 
+
+def _wedge_order() -> tuple[int, ...] | None:
+    """Return how this VTK numbers the nodes of a Tecplot prism, ``None`` if as Tecplot.
+
+    Tecplot numbers a prism with its first triangle counterclockwise as seen from the
+    second, node ``i + 3`` above node ``i``. VTK 9.7 numbers a wedge the same way;
+    earlier VTK, as its ``vtkWedge`` documentation still says, with the first triangle
+    the other way around (VTK merge request 12988). Asking VTK whether the faces of a
+    wedge in Tecplot's order point out works for development builds too.
+
+    Returns:
+        ``(0, 2, 1, 3, 5, 4)``, which turns either order into the other, or ``None``.
+    """
+    wedge = vtkWedge()
+    corners = ((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (0, 1, 1))
+    for i, corner in enumerate(corners):
+        wedge.GetPointIds().SetId(i, i)
+        wedge.GetPoints().InsertPoint(i, corner)
+    center = np.mean(corners, axis=0)
+    face = wedge.GetFace(0)
+    p = np.array([corners[face.GetPointId(k)] for k in range(3)], dtype=float)
+    normal = np.cross(p[1] - p[0], p[2] - p[0])
+    outward = float(np.dot(normal, p.mean(axis=0) - center)) > 0
+    return None if outward else (0, 2, 1, 3, 5, 4)
+
+
+#: Node order of a Tecplot prism as a VTK wedge of this VTK, ``None`` if the same
+_WEDGE_ORDER = _wedge_order()
+
+
 # The classic cells: cell dimension, nodes per cell, and the Tecplot zone type and
 # FEMIXED cell shape they become. Wedges and pyramids have no classic zone type. The
-# node order of every one of them is the same in VTK and Tecplot.
+# node order of every one of them is the same in VTK and Tecplot, but a wedge before
+# VTK 9.7, see _WEDGE_ORDER and _cell_nodes.
 _CELLS: dict[int, tuple[int, int, Any, Any]] = (
     {
         VTK_LINE: (1, 2, ZoneType.FELINESEG, FeCellShape.BAR),
@@ -855,9 +887,16 @@ def _cell_nodes(
     offsets: npt.NDArray[np.int64],
     cells: npt.NDArray[np.int64],
     width: int,
+    vtk_type: int | None = None,
 ) -> npt.NDArray[np.int64]:
-    """Return the ``(len(cells), width)`` point ids of cells of one size."""
-    return connectivity[offsets[cells][:, None] + np.arange(width)]
+    """Return the ``(len(cells), width)`` point ids of cells of one size.
+
+    The nodes of wedges, *vtk_type* ``VTK_WEDGE``, are put in Tecplot's prism order.
+    """
+    nodes = connectivity[offsets[cells][:, None] + np.arange(width)]
+    if vtk_type == VTK_WEDGE and _WEDGE_ORDER:
+        nodes = nodes[:, list(_WEDGE_ORDER)]
+    return nodes
 
 
 def _add_fe_zones(
@@ -931,6 +970,7 @@ def _add_fe_zones(
                         offsets,
                         cells[types[cells] == vtk_type],
                         _CELLS[vtk_type][1],
+                        vtk_type,
                     )
                     for vtk_type in group.types
                 ]
@@ -947,7 +987,11 @@ def _add_fe_zones(
                 for vtk_type in group.types:
                     rows = types[cells] == vtk_type
                     nodes = _cell_nodes(
-                        connectivity, offsets, cells[rows], _CELLS[vtk_type][1]
+                        connectivity,
+                        offsets,
+                        cells[rows],
+                        _CELLS[vtk_type][1],
+                        vtk_type,
                     )
                     node_map[rows] = nodes[:, list(columns[vtk_type])]
                 used = np.unique(node_map)
