@@ -80,7 +80,10 @@ class Var:
         if isinstance(other, Var):
             return _Compare(op, self, other)
         if isinstance(other, (bool, np.bool_)) or not isinstance(other, Real):
-            return NotImplemented  # type: ignore[return-value]
+            raise TypeError(
+                f"var({self.name!r}) compares with a number or another var(), "
+                f"got {other!r}."
+            )
         return _Compare(op, self, float(other))
 
     def __lt__(self, other: object) -> Criterion:
@@ -116,7 +119,8 @@ class Criterion:
     * A variable that is passive in the zone counts as ``nan`` everywhere.
     * A variable compared with another must have the same value location.
     * Combining a nodal result with a cell-centered one makes the nodal one a
-      cell result first, see :meth:`mask`.
+      cell result first, see :meth:`mask`. ``~`` flips the rule for what is
+      inside it, so ``(~c).mask(z, cells="all")`` is ``~c.mask(z, cells="any")``.
     """
 
     __slots__ = ()
@@ -257,7 +261,8 @@ class _Not(Criterion):
         return f"~{self.inner!r}"
 
     def _evaluate(self, zone: Zone, cells: CellRule) -> tuple[Mask, ValueLocation]:
-        values, at = self.inner._evaluate(zone, cells)
+        # A cell is not all true when any is false: the rule flips, as De Morgan
+        values, at = self.inner._evaluate(zone, "any" if cells == "all" else "all")
         return ~values, at
 
 
@@ -294,9 +299,10 @@ def cell_mask(zone: Zone, nodal: Mask, cells: CellRule = "all") -> Mask:
         result = np.asarray(nodal, dtype=bool)
         for axis in range(result.ndim):
             if result.shape[axis] > 1:
-                lower = np.take(result, range(result.shape[axis] - 1), axis=axis)
-                upper = np.take(result, range(1, result.shape[axis]), axis=axis)
-                result = reduce(lower, upper)
+                lower = [slice(None)] * result.ndim
+                upper = list(lower)
+                lower[axis], upper[axis] = slice(None, -1), slice(1, None)
+                result = reduce(result[tuple(lower)], result[tuple(upper)])
         return result
     if zone_type is ZoneType.FEMIXED:
         maps = zone.node_maps or ()

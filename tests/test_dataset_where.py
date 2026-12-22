@@ -119,6 +119,8 @@ class TestCriteria:
             (var("x") > 1) and (var("x") < 2)  # noqa: B015
         with pytest.raises(TypeError, match="no truth value"):
             bool(var("x"))
+        with pytest.raises(TypeError, match="number or another var"):
+            var("x") == "a"  # noqa: B015
         with pytest.raises(TypeError):
             var("x") > "a"  # noqa: B015
         with pytest.raises(TypeError):
@@ -169,6 +171,25 @@ class TestCriteria:
         )
         with pytest.raises(ValueError, match="no value at the nodes"):
             (var("c") < 1).mask(zone, "nodal")
+
+    @pytest.mark.parametrize(
+        "crit",
+        [(var("x") > 0) & (var("c") < 1), var("x") > 0],
+        ids=["mixed", "nodal"],
+    )
+    def test_not_flips_the_cell_rule(self, crit: tecio.Criterion) -> None:
+        """``~`` complements a criterion at the cells, as De Morgan's laws say.
+
+        Demonstrates:
+        - ``where(~c)`` with ``cells="all"`` keeps exactly what blanking ``c``
+          with ``cells="any"`` shows, even when nodal and cell values mix
+        """
+        zone = _block((4, 3, 1)).zones[0]
+        for cells, other in (("all", "any"), ("any", "all")):
+            np.testing.assert_array_equal(
+                (~crit).mask(zone, "cell_centered", cells=cells),
+                ~crit.mask(zone, "cell_centered", cells=other),
+            )
         with pytest.raises(ValueError, match="compares a nodal variable"):
             (var("x") < var("c")).mask(zone)
 
@@ -233,6 +254,24 @@ class TestToFE:
         assert fe.node_map[0].tolist() == first
         assert fe.num_elements == int(np.prod([n - 1 for n in dims if n > 1]))
 
+    @pytest.mark.parametrize("dims", [(4, 3, 1), (3, 1, 4), (1, 3, 4)])
+    def test_surface_normals_agree(self, dims: tuple[int, int, int]) -> None:
+        """A converted surface faces the way the ordered one does.
+
+        Demonstrates:
+        - ``normals`` of the FE zone are those of the ordered zone, cell by cell
+        """
+        ds = Dataset()
+        rng = np.random.default_rng(1)
+        i, j, k = np.meshgrid(*(np.arange(float(n)) for n in dims), indexing="ij")
+        bump = 0.1 * rng.random(dims)
+        ds.create_ordered_zone(data={"x": i + bump, "y": j - bump, "z": k + bump})
+        ds.set_grid(x="x", y="y", z="z")
+        fe = ds.to_fe()
+        ordered = np.stack([n.ravel(order="F") for n in ds.zones[0].normals()], axis=1)
+        converted = np.stack(list(fe.zones[0].normals()), axis=1)
+        np.testing.assert_allclose(converted, ordered, atol=1e-12)
+
     def test_sharing_and_refusals(self) -> None:
         """Zones sharing an array share the converted one, FE zones stay as they are.
 
@@ -258,6 +297,7 @@ class TestToFE:
             ZoneType.FETRIANGLE,
         ]
         assert fe.zones[1].variables["x"].is_shared()
+        assert fe.zones[1].shared_connectivity == 0
         assert ds.to_fe(zones=["t1"]).num_zones == 1
         with pytest.raises(TypeError, match="only ordered"):
             ds.zones["tri"].to_fe()

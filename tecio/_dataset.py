@@ -4520,8 +4520,8 @@ class Dataset:
         """Return a dataset with the selected ordered zones as finite-element zones.
 
         Each zone is converted as by :meth:`Zone.to_fe`. Zones that share an array
-        share the converted array. Other zones of the selection are kept as they
-        are.
+        share the converted array, and zones of the same dimensions share their
+        connectivity. Other zones of the selection are kept as they are.
 
         Args:
             zones: Zones to take, 0-based indices or titles. Defaults to all.
@@ -4536,7 +4536,7 @@ class Dataset:
             >>> fe = ds.to_fe()
         """
         out = self.select(zones)
-        memo: dict[int, npt.NDArray[Any]] = {}
+        memo: dict[Any, Any] = {}
         for index, zone in enumerate(list(out._zones)):
             if zone.zone_type is ZoneType.ORDERED:
                 out._replace_zone(index, ordered_to_fe(zone, memo))

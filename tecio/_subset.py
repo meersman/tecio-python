@@ -206,11 +206,12 @@ def _node_map(node_map: npt.NDArray[np.integer], num_nodes: int) -> Any:
     return NodeMap(node_map, num_nodes)
 
 
-def ordered_to_fe(zone: Zone, memo: dict[int, npt.NDArray[Any]]) -> Zone:
+def ordered_to_fe(zone: Zone, memo: dict[Any, Any]) -> Zone:
     """Return ordered *zone* as a FELINESEG, FEQUADRILATERAL or FEBRICK zone.
 
     Arrays raveled from the same array are the same array while *memo* is shared,
-    so zones that share data still do.
+    so zones that share data still do, and zones of the same dimensions share
+    their connectivity.
 
     Raises:
         TypeError: If the zone is not ordered.
@@ -227,6 +228,31 @@ def ordered_to_fe(zone: Zone, memo: dict[int, npt.NDArray[Any]]) -> Zone:
     axes = [axis for axis, n in enumerate(dims) if n > 1]
     if not axes:
         raise ValueError(f"Zone {zone.title!r} is a single node, it has no cells.")
+    new = _detached(zone)
+    new._zone_type = _FE_TYPE[len(axes)]
+    new._dims = None
+    new._sizes = None
+    conn = memo.get(("connectivity", dims))
+    if conn is None:
+        conn = memo[("connectivity", dims)] = _ordered_node_map(dims, axes)
+    new._conn = conn
+    for var in new._vars:
+        values = var._values
+        if values is None:
+            continue
+        flat = memo.get(id(values))
+        if flat is None:
+            flat = np.asarray(values).ravel(order="F")
+            if not flat.flags.writeable or np.shares_memory(flat, values):
+                flat = flat.copy()
+            carry_state(values, flat)
+            memo[id(values)] = flat
+        var._values = flat
+    return new
+
+
+def _ordered_node_map(dims: tuple[int, int, int], axes: list[int]) -> Any:
+    """Return the connectivity of the cells of an ordered zone of *dims*."""
     strides = (1, dims[0], dims[0] * dims[1])
     cell_counts = [dims[axis] - 1 for axis in axes]
     # First node of each cell, cells numbered as cell-centered arrays are stored
@@ -242,22 +268,4 @@ def ordered_to_fe(zone: Zone, memo: dict[int, npt.NDArray[Any]]) -> Zone:
     node_map = first[:, None] + np.asarray(offsets, dtype=np.int64)
     num_nodes = dims[0] * dims[1] * dims[2]
     index_type = np.int32 if num_nodes <= np.iinfo(np.int32).max else np.int64
-
-    new = _detached(zone)
-    new._zone_type = _FE_TYPE[len(axes)]
-    new._dims = None
-    new._sizes = None
-    new._conn = _node_map(node_map.astype(index_type), num_nodes)
-    for var in new._vars:
-        values = var._values
-        if values is None:
-            continue
-        flat = memo.get(id(values))
-        if flat is None:
-            flat = np.asarray(values).ravel(order="F")
-            if not flat.flags.writeable or np.shares_memory(flat, values):
-                flat = flat.copy()
-            carry_state(values, flat)
-            memo[id(values)] = flat
-        var._values = flat
-    return new
+    return _node_map(node_map.astype(index_type), num_nodes)
