@@ -467,6 +467,30 @@ class TestUnitsAndLabels:
         del ds.units["x"]
         assert "x" not in ds.units
 
+    def test_zone_label(self, ext: str, output_path: Callable) -> None:
+        """A zone label is the zone auxiliary data ``Label``.
+
+        Demonstrates:
+        - ``None`` until set, set and removed with ``None`` or ``del``
+        - It is written with the file and read back
+        """
+        ds = _flow(["x", "p"])
+        zone = ds.zones[0]
+        assert zone.label is None
+        zone.label = "Nose $\\alpha$"
+        assert zone.auxdata["Label"] == "Nose $\\alpha$"
+        with pytest.raises(TypeError, match="string"):
+            zone.label = 5  # type: ignore[assignment]
+
+        path = output_path(f"label.{ext}")
+        ds.write(path)
+        assert Dataset(path).zones[0].label == "Nose $\\alpha$"
+        zone.label = None
+        assert "Label" not in zone.auxdata
+        zone.label = "a"
+        del zone.label
+        assert zone.label is None
+
 
 # ======================================================================================
 # Nondimensionalization

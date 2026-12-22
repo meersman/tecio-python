@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+```{include} changelog/v0.5.2.md
+```
+
+---
+
 ```{include} changelog/v0.5.1.md
 ```
 

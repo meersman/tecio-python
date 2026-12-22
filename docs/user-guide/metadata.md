@@ -96,6 +96,13 @@ ds.units["p"] = "Pa"
 ds.labels["p"] = "Static pressure"
 ```
 
+A zone has a label too, {attr}`Zone.label <tecio.Zone.label>`, stored as the
+zone auxiliary data `Label`. Plot legends use it in place of the title.
+
+```python
+ds.zones["wall"].label = "Nose tip"
+```
+
 ## Nondimensionalization
 
 {meth}`~tecio.Dataset.nondimensionalize` divides variables by a scale and

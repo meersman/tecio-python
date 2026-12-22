@@ -1616,6 +1616,19 @@ class Dataset:
         """Number of zones in the dataset."""
         return len(self._zones)
 
+    @property
+    def solution_times(self) -> tuple[float, ...]:
+        """The distinct solution times of the transient zones, in increasing order.
+
+        Only zones with a strand ID other than 0 are transient, a static zone's
+        solution time is not listed. Empty if no zone is transient.
+
+        Example:
+            >>> for t in ds.solution_times:
+            ...     pressure = [z["p"] for z in ds.zones if z.solution_time == t]
+        """
+        return tuple(sorted({z.solution_time for z in self._zones if z.strand_id > 0}))
+
     def _zone_indices(self, zones: ZoneKeys) -> list[int]:
         """Return the 0-based indices of the zones selected by *zones*."""
         if zones is None:

@@ -32,6 +32,7 @@
       ~Zone.face_nodes
       ~Zone.face_right_elements
       ~Zone.is_initialized
+      ~Zone.label
       ~Zone.node_map
       ~Zone.node_maps
       ~Zone.nodes_per_cell

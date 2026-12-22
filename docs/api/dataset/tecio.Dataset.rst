@@ -21,6 +21,7 @@
       ~Dataset.num_vars
       ~Dataset.num_zones
       ~Dataset.reference
+      ~Dataset.solution_times
       ~Dataset.tensors
       ~Dataset.title
       ~Dataset.units

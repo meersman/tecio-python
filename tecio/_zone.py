@@ -101,6 +101,7 @@ from ._variable import (
     as_values,
     check_name,
 )
+from ._varmeta import LABEL_KEY
 from ._vectors import Tensor, Vector
 from ._writer import _as_cell_shape, _check_section_node_map, count_face_connections
 
@@ -1398,6 +1399,33 @@ class Zone:
         if not isinstance(title, str):
             raise TypeError(f"Zone title must be a string, got {title!r}")
         self._title: str = title
+
+    @property
+    def label(self) -> str | None:
+        """Label of the zone for plot legends, ``None`` if not set.
+
+        Stored as the zone auxiliary data ``Label`` and written with the file, so
+        Tecplot 360 shows it with the dynamic text ``&(AUXZONE[n]:Label)``. A plot
+        uses the title when no label is set. Set ``None``, or delete it, to remove
+        it.
+
+        Example:
+            >>> zone.label = "Nose tip"
+        """
+        return self._auxdata.get(LABEL_KEY)
+
+    @label.setter
+    def label(self, label: str | None) -> None:
+        if label is None:
+            self._auxdata.pop(LABEL_KEY, None)
+            return
+        if not isinstance(label, str):
+            raise TypeError(f"A zone label is a string, got {label!r}.")
+        self._auxdata[LABEL_KEY] = label
+
+    @label.deleter
+    def label(self) -> None:
+        self._auxdata.pop(LABEL_KEY, None)
 
     @property
     def zone_type(self) -> ZoneType:

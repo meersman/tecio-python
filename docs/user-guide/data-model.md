@@ -65,6 +65,8 @@ transient multiblock solution, a zone represents one block at one time;
 zones belonging to the same physical block are associated using their
 strand ID. Static geometry can coexist with transient fields, and
 different zones may have different topologies and resolutions.
+{attr}`~tecio.Dataset.solution_times` lists the times of the transient zones;
+static zones have strand ID 0.
 
 ```{figure} ../_static/dataset/zone-collection.svg
 :alt: Four zones in a single dataset, including a volume, a wall, a line and a later volume solution.
