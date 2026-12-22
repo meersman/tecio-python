@@ -195,6 +195,44 @@ def _array(value: npt.ArrayLike) -> Any:
     return value if isinstance(value, np.ndarray) else np.asarray(value)
 
 
+def _real(value: Any) -> Any:
+    """Return *value* as floating point if it holds integers or booleans.
+
+    Operations work in ``float64`` for such components, so ``30000 * 30000`` in
+    ``int16`` does not wrap around. A located array keeps its location.
+    """
+    return value.astype(np.float64) if value.dtype.kind in "biu" else value
+
+
+def _check_components(kind: str, labels: Iterable[str], parts: Iterable[Any]) -> None:
+    """Check that the components of a vector or tensor are values of the same points.
+
+    Constants go with arrays of any shape.
+
+    Raises:
+        ValueError: If arrays have different shapes, or are at different value
+            locations.
+    """
+    shapes: dict[str, tuple[int, ...]] = {}
+    locations: dict[str, Any] = {}
+    for label, part in zip(labels, parts, strict=True):
+        if part.ndim:
+            shapes[label] = part.shape
+        loc = getattr(part, "_loc", None)
+        if loc is not None:
+            locations[label] = loc
+    if len(set(shapes.values())) > 1:
+        found = ", ".join(f"{label} {shape}" for label, shape in shapes.items())
+        raise ValueError(f"The {kind} components have different shapes: {found}.")
+    if len(set(locations.values())) > 1:
+        found = ", ".join(
+            f"{label} {loc.name.lower()}" for label, loc in locations.items()
+        )
+        raise ValueError(
+            f"The {kind} components are at different value locations: {found}."
+        )
+
+
 def _sum(terms: Iterable[Any]) -> Any:
     """Return the sum of *terms*, adding in place into the first new array."""
     total = None
@@ -348,7 +386,9 @@ class Vector:
     components, a mapping of ``"X"``, ``"Y"``, ``"Z"`` to them, or one array with the
     components along its last axis. Arithmetic with another vector, or with a number
     or an array of numbers for each point, gives a new vector. Assign one to a zone
-    with :meth:`Zone.set_vector <tecio.Zone.set_vector>`.
+    with :meth:`Zone.set_vector <tecio.Zone.set_vector>`. The components are arrays of
+    one shape and value location, or constants. Operations on integer components work
+    in ``float64``.
 
     Example:
         >>> vel = zone.vector("Velocity")
@@ -378,8 +418,9 @@ class Vector:
             parts = [components[..., i] for i in range(components.shape[-1])]
         else:
             parts = list(components)
-        group_labels("vector", len(parts))
+        labels = group_labels("vector", len(parts))
         self._components: tuple[Any, ...] = tuple(_array(part) for part in parts)
+        _check_components("vector", labels, self._components)
 
     # -- Components --------------------------------------------------------------------
 
@@ -421,6 +462,10 @@ class Vector:
         shapes = {np.shape(c) for c in self._components}
         shape = shapes.pop() if len(shapes) == 1 else "mixed"
         return f"Vector({self.dimension} components, shape {shape})"
+
+    def _reals(self) -> tuple[Any, ...]:
+        """Return the components for an operation, integers as ``float64``."""
+        return tuple(_real(c) for c in self._components)
 
     def stack(self) -> npt.NDArray[Any]:
         """Return the components as one array, components along the last axis.
@@ -464,7 +509,7 @@ class Vector:
         """
         length = self.magnitude()
         safe = np.where(length == 0, 1, length)
-        return Vector([np.where(length == 0, 0, c / safe) for c in self._components])
+        return Vector([np.where(length == 0, 0, c / safe) for c in self._reals()])
 
     def dot(self, other: Vector | Components) -> Any:
         """Return the dot product with another vector, at each point.
@@ -476,9 +521,7 @@ class Vector:
             The dot product, an array like the components.
         """
         vector = self._other(other)
-        return _sum(
-            a * b for a, b in zip(self._components, vector._components, strict=True)
-        )
+        return _sum(a * b for a, b in zip(self._reals(), vector._reals(), strict=True))
 
     def cross(self, other: Vector | Components) -> Any:
         """Return the cross product with another vector.
@@ -491,7 +534,7 @@ class Vector:
             product, an array.
         """
         vector = self._other(other)
-        a, b = self._components, vector._components
+        a, b = self._reals(), vector._reals()
         if self.dimension == 2:
             return a[0] * b[1] - a[1] * b[0]
         return Vector([
@@ -508,10 +551,9 @@ class Vector:
         """
         vector = self._other(other)
         n = self.dimension
+        a, b = self._reals(), vector._reals()
         return Tensor({
-            _AXES[i] + _AXES[j]: self._components[i] * vector._components[j]
-            for i in range(n)
-            for j in range(n)
+            _AXES[i] + _AXES[j]: a[i] * b[j] for i in range(n) for j in range(n)
         })
 
     def rotate(self, matrix: npt.ArrayLike) -> Vector:
@@ -525,39 +567,40 @@ class Vector:
             Vector: The rotated vector.
         """
         r = square_matrix(matrix, self.dimension)
+        parts = self._reals()
         return Vector([
-            _sum(r[i, j] * c for j, c in enumerate(self._components) if r[i, j])
+            _sum(r[i, j] * c for j, c in enumerate(parts) if r[i, j])
             if r[i].any()
-            else self._components[i] * 0
+            else parts[i] * 0
             for i in range(self.dimension)
         ])
 
     def __add__(self, other: Vector) -> Vector:
         vector = self._other(other)
         return Vector([
-            a + b for a, b in zip(self._components, vector._components, strict=True)
+            a + b for a, b in zip(self._reals(), vector._reals(), strict=True)
         ])
 
     def __sub__(self, other: Vector) -> Vector:
         vector = self._other(other)
         return Vector([
-            a - b for a, b in zip(self._components, vector._components, strict=True)
+            a - b for a, b in zip(self._reals(), vector._reals(), strict=True)
         ])
 
     def __neg__(self) -> Vector:
-        return Vector([-c for c in self._components])
+        return Vector([-c for c in self._reals()])
 
     def __mul__(self, scale: Any) -> Vector:
         if isinstance(scale, (Vector, Tensor)):
             return NotImplemented
-        return Vector([c * scale for c in self._components])
+        return Vector([c * scale for c in self._reals()])
 
     __rmul__ = __mul__
 
     def __truediv__(self, scale: Any) -> Vector:
         if isinstance(scale, (Vector, Tensor)):
             return NotImplemented
-        return Vector([c / scale for c in self._components])
+        return Vector([c / scale for c in self._reals()])
 
 
 class Tensor:
@@ -567,7 +610,9 @@ class Tensor:
     (``"XX"``, ``"XY"``, ...) to components, a sequence in the order of
     :data:`TENSOR_LABELS` (3 or 6 components for a symmetric 2-D or 3-D tensor, 4 or
     9 for a full one), or one array with the matrix in its last two axes. A symmetric
-    tensor keeps only its upper components, ``tensor["YX"]`` is ``tensor["XY"]``.
+    tensor keeps only its upper components, ``tensor["YX"]`` is ``tensor["XY"]``. The
+    components are arrays of one shape and value location, or constants. Operations on
+    integer components work in ``float64``.
 
     Example:
         >>> stress = zone.tensor("Stress")
@@ -610,6 +655,7 @@ class Tensor:
                 "tecio.TENSOR_LABELS."
             )
         self._parts: dict[str, Any] = {label: _array(parts[label]) for label in order}
+        _check_components("tensor", self._parts, self._parts.values())
 
     # -- Components --------------------------------------------------------------------
 
@@ -656,8 +702,15 @@ class Tensor:
         raise KeyError(key)
 
     def _at(self, i: int, j: int) -> Any:
+        """Return component ``T[i, j]`` for an operation, integers as ``float64``."""
         label = _AXES[i] + _AXES[j]
-        return self._parts[label] if label in self._parts else self._parts[label[::-1]]
+        return _real(
+            self._parts[label] if label in self._parts else self._parts[label[::-1]]
+        )
+
+    def _reals(self) -> dict[str, Any]:
+        """Return the components by label for an operation, integers as ``float64``."""
+        return {label: _real(value) for label, value in self._parts.items()}
 
     def __repr__(self) -> str:
         kind = "symmetric " if self.symmetric else ""
@@ -731,11 +784,12 @@ class Tensor:
         if self.symmetric:
             return Tensor(self)
         labels = TENSOR_LABELS[3 if self.dimension == 2 else 6]
+        parts = self._reals()
         return Tensor({
             label: (
-                self._parts[label]
+                parts[label]
                 if label[0] == label[1]
-                else (self._parts[label] + self._parts[label[::-1]]) / 2
+                else (parts[label] + parts[label[::-1]]) / 2
             )
             for label in labels
         })
@@ -757,7 +811,7 @@ class Tensor:
         mean = self.trace() / self.dimension
         parts = {
             label: value - mean if label[0] == label[1] else value
-            for label, value in self._parts.items()
+            for label, value in self._reals().items()
         }
         return Tensor(parts)
 
@@ -908,26 +962,27 @@ class Tensor:
     def __add__(self, other: Tensor) -> Tensor:
         tensor = self._same(other)
         if self.symmetric and tensor.symmetric:
-            return Tensor({k: v + tensor._parts[k] for k, v in self._parts.items()})
+            other_parts = tensor._reals()
+            return Tensor({k: v + other_parts[k] for k, v in self._reals().items()})
         return self._full(lambda i, j: self._at(i, j) + tensor._at(i, j))
 
     def __sub__(self, other: Tensor) -> Tensor:
         return self + (-self._same(other))
 
     def __neg__(self) -> Tensor:
-        return Tensor({k: -v for k, v in self._parts.items()})
+        return Tensor({k: -v for k, v in self._reals().items()})
 
     def __mul__(self, scale: Any) -> Tensor:
         if isinstance(scale, (Vector, Tensor)):
             return NotImplemented
-        return Tensor({k: v * scale for k, v in self._parts.items()})
+        return Tensor({k: v * scale for k, v in self._reals().items()})
 
     __rmul__ = __mul__
 
     def __truediv__(self, scale: Any) -> Tensor:
         if isinstance(scale, (Vector, Tensor)):
             return NotImplemented
-        return Tensor({k: v / scale for k, v in self._parts.items()})
+        return Tensor({k: v / scale for k, v in self._reals().items()})
 
 
 # --------------------------------------------------------------------------------------

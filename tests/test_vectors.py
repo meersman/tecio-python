@@ -388,6 +388,168 @@ class TestZoneGroups:
         assert zone.variables["W_X"].value_location is ValueLocation.CELL_CENTERED
 
 
+def _line() -> tuple[Dataset, Zone]:
+    """One 1-D ordered zone of 4 nodes and 3 cells."""
+    ds = Dataset()
+    zone = ds.create_ordered_zone(title="a", data={"x": np.arange(4.0)})
+    return ds, zone
+
+
+def _square() -> tuple[Dataset, Zone]:
+    """A triangle zone with as many nodes as cells, 4."""
+    ds = Dataset()
+    zone = ds.create_fe_zone(
+        title="t",
+        zone_type="FETRIANGLE",
+        node_map=[[0, 1, 2], [0, 2, 3], [0, 1, 3], [1, 2, 3]],
+        data={"x": np.array([0.0, 1, 1, 0]), "y": np.array([0.0, 0, 1, 1])},
+        locations={"x": "nodal", "y": "nodal"},
+    )
+    return ds, zone
+
+
+class TestSetGroupChecks:
+    """A set_vector or set_tensor that raises leaves the zone and dataset unchanged."""
+
+    def test_mixed_locations(self) -> None:
+        ds, zone = _line()
+        with pytest.raises(ValueError, match="different shapes"):
+            zone.set_vector("V", [np.ones(4), np.ones(3)])
+        assert ds.variable_names == ["x"]
+        assert ds.vectors == {}
+
+    def test_component_does_not_fit(self) -> None:
+        ds, zone = _line()
+        with pytest.raises(ValueError, match="different shapes"):
+            zone.set_vector("V", [np.ones(4), np.ones(10)])
+        with pytest.raises(ValueError, match="'V_X'.*do not fit"):
+            zone.set_vector("V", [np.ones(10), np.ones(10)])
+        assert ds.variable_names == ["x"]
+        assert ds.vectors == {}
+
+    def test_later_component_fails(self) -> None:
+        """The first component fits, the second fails: neither is written."""
+        ds, zone = _line()
+        with pytest.raises(TypeError, match="numeric"):
+            zone.set_vector("V", [np.ones(4), np.array(["a"] * 4)])
+        with pytest.raises(TypeError, match="numeric"):
+            zone.set_tensor("T", [np.ones(4), np.ones(4), np.array(["a"] * 4)])
+        assert ds.variable_names == ["x"]
+        assert ds.vectors == ds.tensors == {}
+
+    def test_existing_vector_kept(self) -> None:
+        ds, zone = _line()
+        zone.set_vector("V", [np.zeros(4), np.zeros(4)])
+        with pytest.raises(TypeError, match="numeric"):
+            zone.set_vector("V", [np.ones(4), np.array(["a"] * 4)])
+        np.testing.assert_array_equal(zone.get_array("V_X"), 0)
+        np.testing.assert_array_equal(zone.get_array("V_Y"), 0)
+
+    def test_existing_location_kept(self) -> None:
+        ds, zone = _line()
+        zone.set_vector("V", [np.zeros(3), np.zeros(3)])
+        zone.set_vector("V", [np.ones(3), np.ones(3)])
+        assert {v.value_location for v in zone.variables[1:]} == {
+            ValueLocation.CELL_CENTERED
+        }
+
+    def test_located_mixed(self) -> None:
+        """Arrays that fit both locations, located at different ones."""
+        ds, zone = _square()
+        nodal = zone["x"]
+        cell = zone["x"].as_cell_centered()
+        assert nodal.shape == cell.shape
+        with pytest.raises(ValueError, match="different value locations"):
+            zone.set_vector("V", [nodal, cell])
+        with pytest.raises(ValueError, match="NODAL but CELL_CENTERED"):
+            zone.set_vector("V", {"X": nodal, "Y": np.ones(4)}, location="cell")
+        with pytest.raises(ValueError, match="fit both"):
+            zone.set_vector("V", [np.ones(4), np.ones(4)])
+        assert ds.variable_names == ["x", "y"]
+
+    def test_constant_takes_array_location(self) -> None:
+        ds, zone = _line()
+        zone.set_vector("V", [zone["x"].as_cell_centered(), np.ones(3), 0])
+        assert {zone.variables[n].value_location for n in ("V_X", "V_Y", "V_Z")} == {
+            ValueLocation.CELL_CENTERED
+        }
+        np.testing.assert_array_equal(zone.get_array("V_Z"), 0)
+        assert zone.vector("V").dimension == 3
+
+    def test_grid_stays_nodal(self) -> None:
+        ds, zone = _line()
+        zone["y"] = np.zeros(4)
+        ds.set_vector("G", ["x", "y"])
+        ds.set_grid(x="x", y="y")
+        with pytest.raises(ValueError, match="must stay nodal"):
+            zone.set_vector("G", [np.ones(3), np.ones(3)], location="cell")
+        np.testing.assert_array_equal(zone.get_array("x"), np.arange(4.0))
+
+
+class TestComponentChecks:
+    def test_vector_shapes(self) -> None:
+        with pytest.raises(
+            ValueError, match="different shapes: X \\(4,\\), Y \\(3,\\)"
+        ):
+            Vector([np.ones(4), np.ones(3)])
+
+    def test_tensor_shapes(self) -> None:
+        with pytest.raises(ValueError, match="different shapes"):
+            Tensor([np.ones(4), np.ones(4), np.ones(3)])
+
+    def test_constants_broadcast(self) -> None:
+        vector = Vector([np.ones(4), np.zeros(4), 0])
+        np.testing.assert_array_equal(vector.magnitude(), 1)
+        assert Vector((1, 0, 0)).dimension == 3
+
+    def test_located_locations(self) -> None:
+        ds, zone = _square()
+        with pytest.raises(ValueError, match="different value locations"):
+            Vector([zone["x"], zone["y"].as_cell_centered()])
+
+
+class TestIntegerComponents:
+    """Operations on integer components work in float64 instead of wrapping."""
+
+    @pytest.mark.parametrize("dtype", [np.int16, np.int32, np.uint8])
+    def test_magnitude(self, dtype: type) -> None:
+        big = np.iinfo(dtype).max
+        vector = Vector([np.array([big], dtype=dtype)] * 2)
+        np.testing.assert_allclose(vector.magnitude(), [big * np.sqrt(2)])
+        np.testing.assert_allclose(vector.dot(vector), [2.0 * big * big])
+        np.testing.assert_allclose(vector.normalized()["X"], [np.sqrt(0.5)])
+
+    def test_arithmetic(self) -> None:
+        a = Vector([np.array([0], dtype=np.uint8)] * 3)
+        b = Vector([np.array([1], dtype=np.uint8)] * 3)
+        np.testing.assert_array_equal((a - b)["X"], [-1.0])
+        np.testing.assert_array_equal((-b)["Y"], [-1.0])
+        big = Vector([np.array([30000], dtype=np.int16)] * 3)
+        np.testing.assert_array_equal((big + big)["Z"], [60000.0])
+        np.testing.assert_array_equal((big * 2)["Z"], [60000.0])
+        np.testing.assert_array_equal(big.cross(b * 2)["X"], [0.0])
+        assert big.outer(big)["XY"][0] == 9e8
+
+    def test_tensor(self) -> None:
+        big = np.array([30000], dtype=np.int16)
+        tensor = Tensor([big, big, big, big, big, big])
+        np.testing.assert_allclose(tensor.norm(), [30000 * 3.0])
+        np.testing.assert_allclose(tensor.trace(), [90000.0])
+        np.testing.assert_allclose(tensor.determinant(), [0.0])
+        np.testing.assert_allclose(tensor.deviatoric()["XX"], [0.0])
+        assert tensor.invariants()[1][0] == 0
+
+    def test_components_keep_dtype(self) -> None:
+        ds, zone = _line()
+        counts = [np.arange(4, dtype=np.int16), np.arange(4, dtype=np.int16)]
+        zone.set_vector("N", counts)
+        assert zone.get_array("N_X").dtype == np.int16
+        vector = zone.vector("N")
+        assert vector["X"].dtype == np.int16
+        zone.set_vector("N", vector)
+        assert zone.get_array("N_Y").dtype == np.int16
+
+
 class TestRotate:
     def test_grid_vectors_tensors(self) -> None:
         ds = _flow()
