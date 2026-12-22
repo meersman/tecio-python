@@ -156,8 +156,6 @@ class TestDefaults:
         ds.set_grid(x="x")
         assert ds.plot().get_ylabel() == "y"
         assert ds.plot("p").get_ylabel() == "p"
-        with pytest.raises(NotImplementedError, match="Coloring"):
-            _waves().plot("y")
 
 
 # ======================================================================================
@@ -366,8 +364,7 @@ class TestLine:
         assert len(ds.plot.line().get_lines()) == 2
         with pytest.raises(ValueError, match="not a line zone"):
             ds.plot.line(zones=["sheet"])
-        with pytest.raises(NotImplementedError, match="Only line plots"):
-            ds.plot(zones=["sheet"])
+        ds.plot(zones=["sheet"])  # a mesh plot
         with pytest.raises(ValueError, match="Unknown kind"):
             ds.plot(kind="pie")
         zone = ds.zones["sin"]
@@ -434,6 +431,249 @@ def test_import_does_not_load_matplotlib() -> None:
     """``import tecio`` works without matplotlib, it is loaded to draw."""
     code = "import sys, tecio; assert 'matplotlib' not in sys.modules"
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+# ======================================================================================
+# Contour, mesh and surface plots
+# ======================================================================================
+
+
+def _annulus(n: int = 6, m: int = 9) -> Dataset:
+    """Return a half annulus, ordered, with nodal ``p`` and cell-centered ``c``.
+
+    Returns:
+        The dataset, grid ``x`` and ``y`` set.
+    """
+    r, t = np.meshgrid(np.linspace(1, 2, n), np.linspace(0, np.pi, m), indexing="ij")
+    ds = Dataset()
+    zone = ds.create_ordered_zone(
+        title="ring", data={"x": r * np.cos(t), "y": r * np.sin(t), "p": r * np.cos(t)}
+    )
+    zone["c"] = zone["p"].as_cell_centered()
+    ds.set_grid(x="x", y="y")
+    return ds
+
+
+def _block(dims: tuple[int, int, int] = (4, 5, 3)) -> Dataset:
+    """Return one ordered block in 3-D with nodal ``q``.
+
+    Returns:
+        The dataset, grid ``x``, ``y``, ``z`` set.
+    """
+    i, j, k = np.meshgrid(*(np.arange(float(n)) for n in dims), indexing="ij")
+    ds = Dataset()
+    ds.create_ordered_zone(title="block", data={"x": i, "y": j, "z": k, "q": i + j * k})
+    ds.set_grid(x="x", y="y", z="z")
+    return ds
+
+
+def _artists(ax, kind: type) -> list:
+    return [a for a in ax.get_children() if isinstance(a, kind)]
+
+
+class TestFields:
+    """``contour``, ``mesh`` and ``surface`` plots of surface and volume zones."""
+
+    def test_auto(self) -> None:
+        """``ds.plot`` picks the kind: mesh in 2-D, surface in 3-D, contour with a
+        variable.
+
+        Demonstrates:
+        - A contour plot has one color bar labeled with the variable
+        - The axes of a grid have equal scales
+        """
+        from matplotlib.collections import LineCollection
+        from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+        ds = _annulus()
+        ds.units["p"] = "Pa"
+        ax = ds.plot()
+        assert _artists(ax, LineCollection) and len(ax.figure.axes) == 1
+        ax = ds.plot("p")
+        assert len(ax.figure.axes) == 2 and ax.figure.axes[1].get_ylabel() == "p [Pa]"
+        assert ax.get_aspect() == 1.0
+        assert _artists(_block().plot(), Poly3DCollection)
+        with pytest.raises(ValueError, match="shows no variable"):
+            ds.plot("p", kind="mesh")
+
+    def test_structured_and_unstructured(self) -> None:
+        """Ordered zones contour on their grid, FE zones on triangles.
+
+        Demonstrates:
+        - Nodal values make filled contours, cell values flat cells
+        - ``levels``, ``vmin``, ``vmax`` and ``cmap`` set the colors
+        """
+        from matplotlib.collections import PolyCollection, QuadMesh
+        from matplotlib.contour import QuadContourSet
+        from matplotlib.tri import TriContourSet
+
+        ds = _annulus()
+        assert _artists(ds.plot("p"), QuadContourSet)
+        assert _artists(ds.plot("c"), QuadMesh)
+        fe = ds.to_fe()
+        assert _artists(fe.plot("p"), TriContourSet)
+        cells = _artists(fe.plot("c", cmap="magma"), PolyCollection)
+        assert len(cells[0].get_array()) == 5 * 8
+        assert cells[0].cmap.name == "magma"
+        ax = fe.plot.contour("p", levels=[-1.0, 0.0, 1.0], vmin=-1, vmax=1)
+        assert ax.figure.axes[1].get_ylim() == pytest.approx((-1.0, 1.0))
+
+    def test_one_color_range(self) -> None:
+        """All zones share the color range of a call, two calls two color bars.
+
+        Demonstrates:
+        - The range spans every zone, not each its own
+        - A second variable on the same axes gets its own color bar and colormap
+        """
+        ds = _annulus()
+        ds.add_variable("m", 0.0)
+        other = ds.create_ordered_zone(
+            title="far",
+            data={
+                "x": ds.zones[0]["x"] + 5,
+                "y": ds.zones[0]["y"],
+                "p": ds.zones[0]["p"] * 10,
+                "m": np.ones((6, 9)),
+            },
+        )
+        ax = ds.plot("p")
+        bar = ax.figure.axes[1]
+        low, high = bar.get_ylim()
+        assert low <= float(np.min(other["p"])) and high >= float(np.max(other["p"]))
+        ds.plot.contour("m", zones=["far"], ax=ax, cmap="magma")
+        assert len(ax.figure.axes) == 3
+
+    def test_blank_and_passive(self) -> None:
+        """Blanked cells are hidden, a zone without the variable shows its mesh.
+
+        Demonstrates:
+        - A nodal criterion hides a cell when any of its nodes meets it
+        """
+        from matplotlib.collections import LineCollection, PolyCollection
+
+        fe = _annulus().to_fe()
+        ax = fe.plot.contour("c", blank=var("x") < 0)
+        shown = sum(len(a.get_array()) for a in _artists(ax, PolyCollection))
+        assert shown == 5 * 4
+        ax = fe.plot.mesh(blank=var("x") < 0, color="r", linewidth=2)
+        lines = _artists(ax, LineCollection)[0]
+        assert lines.get_linewidth()[0] == 2
+        fe.create_ordered_zone(
+            title="dry", data={"x": np.zeros((2, 2)), "y": np.eye(2)}
+        )
+        ax = fe.plot("p")
+        assert len(_artists(ax, LineCollection)) == 1
+
+    def test_volumes(self) -> None:
+        """Volume zones are hidden next to surfaces, alone they show outer faces.
+
+        Demonstrates:
+        - An ordered block, as FEBRICK, as FEMIXED of prisms and pyramids, and as
+          polyhedra all show the faces of their outside only
+        """
+        from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+        def faces(ax) -> int:
+            ax.figure.canvas.draw()
+            return sum(len(a.get_paths()) for a in _artists(ax, Poly3DCollection))
+
+        ds = _block((4, 5, 3))
+        outside = 2 * (3 * 4 + 4 * 2 + 3 * 2)
+        assert faces(ds.plot("q")) == outside
+        assert faces(ds.to_fe().plot("q")) == outside
+        ds.create_ordered_zone(
+            title="wall",
+            data={"x": np.zeros((2, 2)), "y": np.eye(2), "z": np.ones((2, 2))},
+        )
+        assert faces(ds.plot()) == 1
+        assert faces(ds.plot(zones=["block"])) == outside
+
+        mixed = Dataset()
+        mixed.create_femixed_zone(
+            title="mixed",
+            data={
+                "x": np.array([0.0, 1, 1, 0, 0, 1, 0.5]),
+                "y": np.array([0.0, 0, 1, 1, 0, 0, 0.5]),
+                "z": np.array([0.0, 0, 0, 0, 1, 1, 1.5]),
+            },
+            cell_shapes=["PYRAMID", "PRISM"],
+            node_maps=[[[0, 1, 2, 3, 6]], [[0, 1, 4, 3, 2, 5]]],
+        )
+        mixed.set_grid(x="x", y="y", z="z")
+        assert faces(mixed.plot()) > 0
+
+        poly = Dataset()
+        poly.create_poly_zone(
+            title="tet",
+            zone_type="FEPOLYHEDRON",
+            data={
+                "x": np.array([0.0, 1, 0, 0]),
+                "y": np.array([0.0, 0, 1, 0]),
+                "z": np.array([0.0, 0, 0, 1]),
+            },
+            face_nodes=[0, 1, 2, 0, 1, 3, 1, 2, 3, 0, 2, 3],
+            face_node_counts=[3, 3, 3, 3],
+            face_left_elements=[0, 0, 0, 0],
+            face_right_elements=[-1, -1, -1, -1],
+        )
+        poly.set_grid(x="x", y="y", z="z")
+        assert faces(poly.plot()) == 4
+
+    def test_lines_and_polygons(self) -> None:
+        """Line zones color segment by segment, polygons fan from their center.
+
+        Demonstrates:
+        - ``ds.plot("t")`` colors the trajectory of a line in 3-D
+        """
+        from matplotlib.collections import PolyCollection
+        from mpl_toolkits.mplot3d.art3d import Line3DCollection
+
+        t = np.linspace(0, 4 * np.pi, 40)
+        ds = Dataset()
+        ds.create_ordered_zone(
+            title="helix", data={"x": np.cos(t), "y": np.sin(t), "z": t, "t": t}
+        )
+        ax = ds.plot("t")
+        segments = _artists(ax, Line3DCollection)[0]
+        np.testing.assert_allclose(segments.get_array(), (t[1:] + t[:-1]) / 2)
+
+        square = Dataset()
+        square.create_poly_zone(
+            title="square",
+            zone_type="FEPOLYGON",
+            data={
+                "x": np.array([0.0, 1, 1, 0]),
+                "y": np.array([0.0, 0, 1, 1]),
+                "c": np.array([3.0]),
+            },
+            locations={"c": "cell_centered"},
+            face_nodes=[0, 1, 1, 2, 2, 3, 3, 0],
+            face_left_elements=[0, 0, 0, 0],
+            face_right_elements=[-1, -1, -1, -1],
+        )
+        square.set_grid(x="x", y="y")
+        cells = _artists(square.plot("c"), PolyCollection)[0]
+        assert len(cells.get_array()) == 4  # one triangle per edge
+
+    def test_mistakes_and_warnings(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A grid of one variable, a volume in 2-D, 2-D axes for a 3-D grid.
+
+        Demonstrates:
+        - Many polygons in 3-D warn that matplotlib is slow there
+        """
+        from tecio.plotting import _matplotlib
+
+        with pytest.raises(ValueError, match="grid of 2 or 3"):
+            Zone("z", data={"x": np.zeros((2, 2))}).plot.mesh()
+        block = _block()
+        block.set_grid(x="x", y="y")
+        with pytest.raises(ValueError, match="needs a grid of 3"):
+            block.plot.mesh()
+        with pytest.raises(ValueError, match="3-D axes"):
+            _block().plot(ax=plt.figure().add_subplot())
+        monkeypatch.setattr(_matplotlib, "LARGE_3D", 10)
+        with pytest.warns(UserWarning, match="slow"):
+            _block().plot()
 
 
 # ======================================================================================

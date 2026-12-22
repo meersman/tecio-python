@@ -17,6 +17,9 @@
 
    .. autosummary::
    
+      ~PlotAccessor.contour
       ~PlotAccessor.line
+      ~PlotAccessor.mesh
+      ~PlotAccessor.surface
    
    

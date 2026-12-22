@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from ._backends import get_backend
+from ._fields import field_plot
 from ._prepare import Blank, Source, ZoneSelection, line_plot, select_zones
 
 if TYPE_CHECKING:
@@ -18,8 +19,9 @@ __all__ = ["PlotAccessor", "plot"]
 class PlotAccessor:
     """Plots of a dataset or a zone, as ``ds.plot`` and ``zone.plot``.
 
-    Call it to pick the plot from the data, ``ds.plot()``, or use the method of
-    a kind of plot, ``ds.plot.line(...)``. Each returns what the backend draws
+    Call it to pick the plot from the data, ``ds.plot()`` or ``ds.plot("p")``,
+    or use the method of a kind of plot: :meth:`line`, :meth:`contour`,
+    :meth:`mesh` or :meth:`surface`. Each returns what the backend draws
     into, matplotlib :class:`~matplotlib.axes.Axes` by default, to change further.
 
     What the dataset knows sets up the plot:
@@ -45,12 +47,15 @@ class PlotAccessor:
     ) -> Any:
         """Plot the data, picking the kind of plot from the zones.
 
-        Line zones (I-ordered and FELINESEG) make a :meth:`line` plot. With a
-        grid of one variable, *variable* is plotted against it.
+        * Only line zones (I-ordered and FELINESEG): a :meth:`line` plot. With a
+          grid of one variable, *variable* is plotted against it.
+        * Otherwise, with *variable*: a :meth:`contour` plot of it.
+        * Otherwise a :meth:`mesh` plot in 2-D, a :meth:`surface` plot in 3-D.
 
         Args:
             variable: The variable to plot.
-            kind: The kind of plot, ``"line"``. Picked from the zones by default.
+            kind: ``"line"``, ``"contour"``, ``"mesh"`` or ``"surface"``. Picked
+                from the zones by default.
             **kwargs: Passed to the method of the kind.
 
         Returns:
@@ -58,10 +63,9 @@ class PlotAccessor:
 
         Raises:
             ValueError: If *kind* is unknown.
-            NotImplementedError: For zones of surface or volume cells, which come
-                in a later release.
         """
         source = Source.of(self._data)
+        grid, _ = source.grid()
         if kind is None:
             shown = select_zones(
                 source,
@@ -70,24 +74,193 @@ class PlotAccessor:
                 kwargs.get("strand_id"),
                 dimension=None,
             )
-            if shown and all(_dimension(z) == 1 for z in shown):
+            lines = bool(shown) and all(_dimension(z) == 1 for z in shown)
+            if lines and (variable is None or len(grid) < 2):
                 kind = "line"
+            elif variable is not None:
+                kind = "contour"
             else:
-                raise NotImplementedError(
-                    "Only line plots are made so far, of I-ordered and FELINESEG "
-                    "zones. Pick them with zones=."
-                )
-        if kind != "line":
-            raise ValueError(f"Unknown kind of plot {kind!r}, use 'line'.")
-        if variable is not None:
-            grid, _ = source.grid()
-            if len(grid) > 1:
-                raise NotImplementedError(
-                    "Coloring lines by a variable comes with contour plots. Use "
-                    f"plot.line(y={variable!r}) to plot it against x."
-                )
-            kwargs.setdefault("y", variable)
-        return self.line(**kwargs)
+                kind = "surface" if len(grid) == 3 else "mesh"
+        if kind == "line":
+            if variable is not None:
+                kwargs.setdefault("y", variable)
+            return self.line(**kwargs)
+        if kind == "contour":
+            return self.contour(variable, **kwargs)
+        if kind in ("mesh", "surface"):
+            if variable is not None:
+                raise ValueError(f"A {kind} plot shows no variable, got {variable!r}.")
+            return getattr(self, kind)(**kwargs)
+        raise ValueError(
+            f"Unknown kind of plot {kind!r}, use 'line', 'contour', 'mesh' or "
+            "'surface'."
+        )
+
+    def contour(
+        self,
+        variable: str | None,
+        *,
+        zones: ZoneSelection = None,
+        solution_time: float | str | None = None,
+        strand_id: int | Sequence[int] | None = None,
+        blank: Blank = None,
+        levels: int | Sequence[float] | None = None,
+        vmin: float | None = None,
+        vmax: float | None = None,
+        cmap: Any = None,
+        colorbar: bool | None = None,
+        ax: Any = None,
+        backend: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Color the zones by *variable*, with one color range and one color bar.
+
+        In 2-D, surface zones get filled contours of nodal values and flat cells
+        of cell-centered ones; an ordered zone is drawn on its structured grid.
+        In 3-D, surfaces are colored cell by cell, a nodal value by the mean of
+        the cell's nodes. Line zones are colored segment by segment. Zones where
+        the variable is passive show their mesh.
+
+        Which zones show is as for :meth:`line`, and volume zones are hidden
+        while a surface or line zone shows, as in Tecplot. Only volume zones show
+        their outer faces. To plot two variables with two color bars, call twice
+        with the same *ax* and different *zones*.
+
+        Args:
+            variable: The variable that colors the zones.
+            zones: Zones to plot, see :meth:`line`.
+            solution_time: Time of the transient zones, see :meth:`line`.
+            strand_id: Strand or strands of the transient zones.
+            blank: Hide the cells where this :class:`~tecio.Criterion` is true, at
+                any node of the cell for a nodal criterion.
+            levels: Number of color bands, 20 by default, or their boundaries.
+            vmin: Low end of the colors, the least value by default.
+            vmax: High end of the colors, the largest value by default.
+            cmap: Colormap, matplotlib's default by default.
+            colorbar: Add a color bar labeled with the variable, by default yes.
+            ax: Axes to draw into, 3-D for a grid of 3 variables. New by default.
+            backend: Plotting backend, see :func:`tecio.plotting.set_backend`.
+            **kwargs: Passed to the matplotlib artists, such as ``alpha``.
+
+        Returns:
+            The axes.
+
+        Raises:
+            ValueError: If the grid has fewer than 2 variables, the variable is
+                unknown, or there is nothing to plot.
+
+        Example:
+            >>> ax = ds.plot.contour("p", zones=walls, cmap="viridis")
+            >>> ds.plot.contour("Mach", zones=["slice"], cmap="magma", ax=ax)
+        """
+        spec = field_plot(
+            Source.of(self._data),
+            "contour",
+            variable,
+            zones=zones,
+            solution_time=solution_time,
+            strand_id=strand_id,
+            blank=blank,
+            levels=levels,
+            vmin=vmin,
+            vmax=vmax,
+        )
+        return get_backend(backend).draw_field(
+            spec, ax=ax, colorbar=colorbar, cmap=cmap, **kwargs
+        )
+
+    def mesh(
+        self,
+        *,
+        zones: ZoneSelection = None,
+        solution_time: float | str | None = None,
+        strand_id: int | Sequence[int] | None = None,
+        blank: Blank = None,
+        ax: Any = None,
+        backend: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Draw the edges of the cells of the zones, black and thin by default.
+
+        Draw it over a contour plot with the same *ax*. Zones show as for
+        :meth:`contour`, volume zones by their outer faces.
+
+        Args:
+            zones: Zones to plot, see :meth:`line`.
+            solution_time: Time of the transient zones, see :meth:`line`.
+            strand_id: Strand or strands of the transient zones.
+            blank: Hide the cells where this :class:`~tecio.Criterion` is true.
+            ax: Axes to draw into. New by default.
+            backend: Plotting backend, see :func:`tecio.plotting.set_backend`.
+            **kwargs: Passed to the lines, such as ``color`` and ``linewidth``.
+
+        Returns:
+            The axes.
+
+        Example:
+            >>> ax = ds.plot.contour("p")
+            >>> ds.plot.mesh(ax=ax, color="0.3", linewidth=0.2)
+        """
+        return self._field(
+            "mesh", zones, solution_time, strand_id, blank, ax, backend, kwargs
+        )
+
+    def surface(
+        self,
+        *,
+        zones: ZoneSelection = None,
+        solution_time: float | str | None = None,
+        strand_id: int | Sequence[int] | None = None,
+        blank: Blank = None,
+        ax: Any = None,
+        backend: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Fill the cells of the zones with one color, shaded in 3-D.
+
+        Zones show as for :meth:`contour`, volume zones by their outer faces.
+
+        Args:
+            zones: Zones to plot, see :meth:`line`.
+            solution_time: Time of the transient zones, see :meth:`line`.
+            strand_id: Strand or strands of the transient zones.
+            blank: Hide the cells where this :class:`~tecio.Criterion` is true.
+            ax: Axes to draw into, 3-D for a grid of 3 variables. New by default.
+            backend: Plotting backend, see :func:`tecio.plotting.set_backend`.
+            **kwargs: Passed to the matplotlib artists, such as ``facecolor``,
+                light gray by default, or ``alpha``.
+
+        Returns:
+            The axes.
+        """
+        return self._field(
+            "surface", zones, solution_time, strand_id, blank, ax, backend, kwargs
+        )
+
+    def _field(
+        self,
+        kind: str,
+        zones: ZoneSelection,
+        solution_time: float | str | None,
+        strand_id: int | Sequence[int] | None,
+        blank: Blank,
+        ax: Any,
+        backend: str | None,
+        kwargs: dict[str, Any],
+    ) -> Any:
+        spec = field_plot(
+            Source.of(self._data),
+            kind,
+            None,
+            zones=zones,
+            solution_time=solution_time,
+            strand_id=strand_id,
+            blank=blank,
+            levels=None,
+            vmin=None,
+            vmax=None,
+        )
+        return get_backend(backend).draw_field(spec, ax=ax, **kwargs)
 
     def line(
         self,

@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import warnings
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from ._spec import LinePlot
+from ._spec import FieldPlot, LinePlot, Patch
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
 
-__all__ = ["draw_lines"]
+__all__ = ["draw_field", "draw_lines"]
 
 
 def _pyplot() -> Any:
@@ -131,3 +132,233 @@ def draw_lines(
     if new and spec.title:
         axes[0].set_title(spec.title)
     return axes[0] if panels == 1 else np.asarray(axes, dtype=object)
+
+
+# Above this many polygons matplotlib's 3-D axes get slow, they sort every one
+LARGE_3D = 200_000
+
+
+def _levels(spec: FieldPlot) -> Any:
+    """Return the contour levels of *spec*: given, or *levels* nice bands."""
+    from matplotlib import ticker
+
+    if isinstance(spec.levels, int):
+        return ticker.MaxNLocator(nbins=spec.levels).tick_values(spec.vmin, spec.vmax)
+    return np.asarray(spec.levels, dtype=float)
+
+
+def _extend(spec: FieldPlot, levels: Any) -> Any:
+    """Return which ends of the color bar values pass, for its triangles."""
+    low = high = False
+    for patch in spec.patches:
+        if patch.values is None:
+            continue
+        values = patch.values[np.isfinite(patch.values)]
+        if values.size:
+            low |= bool(values.min() < levels[0])
+            high |= bool(values.max() > levels[-1])
+    return {(True, True): "both", (True, False): "min", (False, True): "max"}.get(
+        (low, high), "neither"
+    )
+
+
+def _shaded(color: Any, verts: Any) -> Any:
+    """Return *color* lit from above left for each polygon of *verts* ``(m, k, 3)``.
+
+    A polygon without area, a cell collapsed to a line, takes the full color.
+    """
+    from matplotlib import colors
+
+    rgb = np.asarray(colors.to_rgb(color))
+    normal = np.cross(verts[:, 1] - verts[:, 0], verts[:, -1] - verts[:, 0])
+    length = np.linalg.norm(normal, axis=1)
+    light = np.array([-1.0, -1.0, 2.0]) / np.sqrt(6.0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        facing = np.abs(normal @ light) / length
+    facing = np.where(np.isfinite(facing), facing, 1.0)
+    return np.clip(rgb[None, :] * (0.45 + 0.55 * facing[:, None]), 0.0, 1.0)
+
+
+def _face_values(patch: Patch, corners: Any, cells: Any) -> Any:
+    """Return one value per polygon: its cell's, or the mean of its nodes'."""
+    assert patch.values is not None
+    if not patch.nodal:
+        return patch.values[cells]
+    return patch.values[corners].mean(axis=1)
+
+
+def draw_field(
+    spec: FieldPlot,
+    ax: Any = None,
+    colorbar: bool | None = None,
+    cmap: Any = None,
+    **kwargs: Any,
+) -> Any:
+    """Draw a contour, mesh or surface plot and return its axes.
+
+    Args:
+        spec: The cells and labels.
+        ax: Axes to draw into, 3-D for a grid of 3 variables. New by default.
+        colorbar: Add a color bar to a contour plot, by default yes.
+        cmap: Colormap of a contour plot, matplotlib's default by default.
+        **kwargs: Passed to the matplotlib artists, such as ``alpha``, or
+            ``color`` and ``linewidth`` of mesh lines.
+
+    Returns:
+        The axes.
+
+    Raises:
+        ValueError: If *ax* is not 3-D for a grid of 3 variables.
+    """
+    plt = _pyplot()
+    from matplotlib import colors
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.collections import LineCollection, PolyCollection
+    from matplotlib.tri import Triangulation
+
+    three_d = spec.dimension == 3
+    lines_type: Any
+    polys_type: Any
+    new = ax is None
+    if new:
+        ax = plt.figure().add_subplot(projection="3d" if three_d else None)
+    elif three_d and ax.name != "3d":
+        raise ValueError("A grid of 3 variables needs 3-D axes, projection='3d'.")
+    if three_d:
+        from mpl_toolkits.mplot3d.art3d import Line3DCollection, Poly3DCollection
+
+        lines_type = cast(Any, Line3DCollection)
+        polys_type = cast(Any, Poly3DCollection)
+        total = sum(p.num_polygons for p in spec.patches)
+        if total > LARGE_3D:
+            warnings.warn(
+                f"{total} polygons are slow in matplotlib's 3-D axes, which sort "
+                "them all and do not hide those behind others. Pick fewer zones, "
+                "or use a 3-D backend.",
+                stacklevel=4,
+            )
+    else:
+        lines_type, polys_type = cast(Any, LineCollection), cast(Any, PolyCollection)
+
+    colormap = plt.get_cmap(cmap)
+    levels = _levels(spec) if spec.kind == "contour" else None
+    extend = "neither" if levels is None else _extend(spec, levels)
+    norm = (
+        None
+        if levels is None
+        else colors.BoundaryNorm(levels, colormap.N, extend=extend)
+    )
+    mesh_style = {"colors": kwargs.pop("color", "k"), "linewidths": 0.5}
+    mesh_style["linewidths"] = kwargs.pop("linewidth", mesh_style["linewidths"])
+    fill = kwargs.pop("facecolor", "0.8")
+
+    for patch in spec.patches:
+        points = patch.points
+        segments = [(c, cells) for c, cells in patch.polygons if c.shape[1] == 2]
+        faces = [(c, cells) for c, cells in patch.polygons if c.shape[1] > 2]
+        if spec.kind == "mesh" or (spec.kind == "contour" and patch.values is None):
+            if len(patch.edges):
+                ax.add_collection(
+                    lines_type(points[patch.edges], **mesh_style, **kwargs)
+                )
+            continue
+        if spec.kind == "surface":
+            for corners, _ in faces:
+                verts = points[corners]
+                shades = _shaded(fill, verts) if three_d else fill
+                options: dict[str, Any] = {
+                    "facecolors": shades,
+                    "edgecolors": shades,
+                    "linewidths": 0.2,
+                    **kwargs,
+                }
+                ax.add_collection(polys_type(verts, **options))
+            for corners, _ in segments:
+                ax.add_collection(lines_type(points[corners], colors=fill, **kwargs))
+            continue
+        # A contour plot of the patch's values
+        assert norm is not None
+        for corners, cells in segments:
+            artist = lines_type(points[corners], cmap=colormap, norm=norm, **kwargs)
+            artist.set_array(np.ma.masked_invalid(_face_values(patch, corners, cells)))
+            ax.add_collection(artist)
+        if not faces:
+            continue
+        if three_d:
+            for corners, cells in faces:
+                values = _face_values(patch, corners, cells)
+                shown = np.isfinite(values)
+                artist = polys_type(
+                    points[corners][shown],
+                    facecolors=colormap(norm(values[shown])),
+                    edgecolors="none",
+                    **kwargs,
+                )
+                ax.add_collection(artist)
+        elif patch.grid is not None and patch.grid_values is not None:
+            x, y = patch.grid
+            values = np.ma.masked_invalid(patch.grid_values)
+            if patch.nodal:
+                ax.contourf(
+                    x, y, values, levels=levels, cmap=colormap, extend=extend, **kwargs
+                )
+            else:
+                ax.pcolormesh(x, y, values, cmap=colormap, norm=norm, **kwargs)
+        elif patch.nodal:
+            from ._cells import triangles
+
+            tri, _ = triangles(faces)
+            values = patch.values
+            assert values is not None
+            bad = ~np.isfinite(values)
+            mask = bad[tri].any(axis=1)
+            if mask.all():
+                continue
+            grid = Triangulation(points[:, 0], points[:, 1], tri, mask=mask)
+            ax.tricontourf(
+                grid,
+                np.where(bad, 0.0, values),
+                levels=levels,
+                cmap=colormap,
+                extend=extend,
+                **kwargs,
+            )
+        else:
+            for corners, cells in faces:
+                artist = polys_type(
+                    points[corners],
+                    cmap=colormap,
+                    norm=norm,
+                    edgecolors="face",
+                    **kwargs,
+                )
+                artist.set_array(
+                    np.ma.masked_invalid(_face_values(patch, corners, cells))
+                )
+                ax.add_collection(artist)
+
+    _finish_field(ax, spec, new, three_d)
+    if norm is not None and colorbar is not False:
+        mappable = ScalarMappable(norm=norm, cmap=colormap)
+        ax.figure.colorbar(mappable, ax=ax, label=spec.color_label)
+    return ax
+
+
+def _finish_field(ax: Any, spec: FieldPlot, new: bool, three_d: bool) -> None:
+    """Scale the axes to the data, label them and make their scales equal."""
+    every = np.vstack([p.points for p in spec.patches])
+    every = every[np.isfinite(every).all(axis=1)]
+    if three_d:
+        if every.size:
+            ax.auto_scale_xyz(*every.T, had_data=not new)
+        ax.set_zlabel(_append_label(ax.get_zlabel(), spec.labels[2]))
+    else:
+        if every.size:
+            ax.update_datalim(every[:, :2])
+        ax.autoscale_view()
+    ax.set_xlabel(_append_label(ax.get_xlabel(), spec.labels[0]))
+    ax.set_ylabel(_append_label(ax.get_ylabel(), spec.labels[1]))
+    if spec.equal_aspect:
+        ax.set_aspect("equal")
+    if new and spec.title:
+        ax.set_title(spec.title)

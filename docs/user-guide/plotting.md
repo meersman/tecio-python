@@ -16,8 +16,9 @@ ds.create_ordered_zone(title="cos", data={"x": x, "y": np.cos(x)})
 ax = ds.plot()  # two curves, axes x and y, a legend of sin and cos
 ```
 
-So far line plots are made, of I-ordered and FELINESEG zones. Contour and
-surface plots of 2-D and 3-D zones come in a later release.
+The kind of plot follows from the zones: line zones make a line plot, surface
+and volume zones a mesh plot in 2-D or a shaded surface in 3-D, and
+`ds.plot("p")` colors them by `p`.
 
 ## What sets up the plot
 
@@ -83,6 +84,42 @@ breaking the line there, without changing the data. It plots
 ds.plot.line(blank=tecio.var("Mach") > 1)
 ```
 
+## Contour, mesh and surface plots
+
+{meth}`ds.plot.contour <tecio.plotting.PlotAccessor.contour>` colors every zone
+by a variable, with one color range over all of them and one color bar labeled
+with the variable:
+
+```python
+ax = ds.plot.contour("p", levels=15, cmap="viridis")
+ds.plot.mesh(ax=ax, color="0.3", linewidth=0.2)  # the cells on top
+```
+
+- **In 2-D**, nodal values make filled contours and cell-centered values flat
+  cells. Ordered zones are drawn on their structured grid, finite-element and
+  polygonal zones on triangles.
+- **In 3-D**, surfaces are colored cell by cell; a nodal value by the mean of the
+  cell's nodes. Line zones, such as the trajectory of the Lorenz system, are
+  colored segment by segment.
+- **Volume zones** are hidden while a surface or line zone shows, as in Tecplot,
+  so a wall and a field file show the wall. Only volume zones show their outer
+  faces. Name them with `zones=` to show them anyway.
+- A zone where the variable is passive shows its mesh.
+- `blank=` hides the cells where a criterion is true, at any node of the cell.
+
+{meth}`~tecio.plotting.PlotAccessor.mesh` draws the edges of the cells and
+{meth}`~tecio.plotting.PlotAccessor.surface` fills them with one color, shaded
+in 3-D. Two variables with two color bars are two calls on the same axes:
+
+```python
+ax = ds.plot.contour("p", zones=walls, cmap="viridis")
+ds.plot.contour("Mach", zones=["slice"], cmap="magma", ax=ax)
+```
+
+matplotlib's 3-D axes sort the polygons but do not hide those behind others, so
+surfaces that cross can show through each other, and many polygons are slow. A
+plot of more than 200,000 polygons in 3-D warns.
+
 ## Transient data
 
 Of transient zones, the last solution time shows; static zones (strand 0) show
@@ -105,4 +142,5 @@ Plots are worked out apart from drawing them, as arrays and labels a backend
 draws, so other libraries can draw them. {func}`tecio.plotting.set_backend`
 picks the library of all plots, `backend=` that of one. A library registers with
 {func}`tecio.plotting.register_backend`, or as an entry point of the group
-`tecio.plotting_backends`, as for pandas.
+`tecio.plotting_backends`, as for pandas. PyVista, which draws 3-D scenes
+properly, is the natural next backend.
