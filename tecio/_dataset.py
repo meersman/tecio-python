@@ -2941,7 +2941,11 @@ class Dataset:
             if group is None:
                 continue
             for other, other_aux in self._var_aux.items():
-                if other == name or other_aux.get(name_key) != group:
+                if (
+                    other == name
+                    or other_aux.get(name_key) != group
+                    or other not in self._var_pos
+                ):
                     continue
                 var = zone._vars[self._var_pos[other]]
                 if var._values is not None and var._location is not location:
@@ -4412,8 +4416,10 @@ class Dataset:
 
         Every zone is checked with :meth:`Zone.validate`. The dataset itself checks
         what no single zone can see: zones that share an array must have the same
-        dimensions and value location, grid variables must be nodal, and a variable
-        must be in one nondimensional state in the zones checked. The arrays are not
+        dimensions and value location, grid variables must be nodal, the components
+        of a vector or tensor checked whole must be at one value location in each
+        zone, and a variable must be in one nondimensional state in the zones
+        checked. The arrays are not
         scanned, apart from the integers of a *format* check. A zone needs nodal
         variables to be plotted on its own, unless :attr:`file_type` is
         :attr:`~tecio.FileType.SOLUTION`.

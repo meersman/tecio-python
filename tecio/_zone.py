@@ -1737,13 +1737,16 @@ class Zone:
         variable has in this zone, the one the shape of an array fits, and the
         nodes for a constant. Use :meth:`add_variable` to state it. Setting a
         variable equal to something gives this zone its own data, with a
-        :class:`~tecio.SharingWarning` if the data was shared.
+        :class:`~tecio.SharingWarning` if the data was shared. A component of a
+        vector or tensor stays at the location of the others, move them together
+        with :meth:`set_vector` or :meth:`set_tensor`.
 
         Raises:
             TypeError: If *values* is ``None``, use :meth:`set_passive`, or *key* is
                 not a name or an index.
-            ValueError: If the values do not fit the zone, or are passive for a
-                variable that has data.
+            ValueError: If the values do not fit the zone, are passive for a
+                variable that has data, or would put a component of a vector or
+                tensor at another location than the others.
         """
         if values is None:
             raise TypeError(NONE_MESSAGE)
@@ -2171,11 +2174,13 @@ class Zone:
         kind_location = None if location is None else as_value_location(location)
         plan = self._plan_group(kind, name, names, components, kind_location)
         by_label = dict(zip(labels, names, strict=True))
-        # The dataset as it will be: the components of another group are not taken,
-        # and the other zones keep one location for the components
-        dataset._check_group(
-            kind, name, by_label, planned=(self, plan.values[names[0]][1])
-        )
+        if new:
+            # The dataset as it will be: the components of another group are not
+            # taken, and the other zones hold them at one location. An existing
+            # group changes in this zone only, which the plan checked
+            dataset._check_group(
+                kind, name, by_label, planned=(self, plan.values[names[0]][1])
+            )
         # Everything is checked, nothing has changed so far
         replaced = []
         for var_name in names:

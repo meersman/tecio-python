@@ -594,6 +594,13 @@ class TestComponentLocation:
         assert zone.vector("Velocity").stack().shape == (3, 2)
         assert zone.variables["u"].value_location is ValueLocation.CELL_CENTERED
 
+    def test_subset_of_a_vector_loaded(self, tmp_path: Path) -> None:
+        ds, zone = self._velocity()
+        ds.write(tmp_path / "v.szplt")
+        sub = tecio.Dataset(tmp_path / "v.szplt", variables=["x", "u"])
+        sub.zones[0]["u"] = sub.zones[0]["u"] * 2
+        np.testing.assert_array_equal(sub.zones[0].get_array("u"), 2)
+
     def test_validate_reports(self, tmp_path: Path) -> None:
         ds, zone = self._velocity()
         # As a file written elsewhere could hold it

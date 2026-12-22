@@ -506,8 +506,10 @@ class Vector:
     components along its last axis. Arithmetic with another vector, or with a number
     or an array of numbers for each point, gives a new vector. Assign one to a zone
     with :meth:`Zone.set_vector <tecio.Zone.set_vector>`. The components are arrays of
-    one shape and value location, or constants. Operations on integer components work
-    in ``float64``.
+    one shape and value location, or constants, which :meth:`stack` repeats.
+    Operations with another vector, a tensor or an array of scales need arrays of the
+    same shape: values of the same points. Operations on integer components work in
+    ``float64``.
 
     Example:
         >>> vel = zone.vector("Velocity")
@@ -747,8 +749,9 @@ class Tensor:
     :data:`TENSOR_LABELS` (3 or 6 components for a symmetric 2-D or 3-D tensor, 4 or
     9 for a full one), or one array with the matrix in its last two axes. A symmetric
     tensor keeps only its upper components, ``tensor["YX"]`` is ``tensor["XY"]``. The
-    components are arrays of one shape and value location, or constants. Operations on
-    integer components work in ``float64``.
+    components are arrays of one shape and value location, or constants. Operations
+    with another tensor, a vector or an array of scales need arrays of the same shape.
+    Operations on integer components work in ``float64``.
 
     Example:
         >>> stress = zone.tensor("Stress")
