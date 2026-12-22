@@ -46,7 +46,7 @@ from create_test_data import create_fe_two_bricks, create_femixed_volume, create
 from helpers import reordered_node_maps, scramble_zone
 
 import tecio
-from tecio import ValueLocation, ZoneType
+from tecio import DataType, ValueLocation, ZoneType
 from tecio.cli.tec2mat import main as tec2mat
 from tecio.cli.tecaux import main as tecaux
 from tecio.cli.tecdump import main as tecdump
@@ -1590,6 +1590,255 @@ class TestTecscale:
         dst = tmp_path / "out.szplt"
         dst.touch()
         assert tecscale(["-v", "1", "-o", str(dst), str(_ONERA["szplt"])]) == 1
+
+
+def _flow_file(path: Path) -> tecio.Dataset:
+    """Two zones sharing a curvilinear grid, with a velocity and a stress tensor."""
+    rng = np.random.default_rng(3)
+    ds = tecio.Dataset()
+    names = ["x", "y", "z", "u", "v", "w", "sxx", "syy", "szz", "sxy", "syz", "sxz"]
+    first = ds.create_ordered_zone(
+        title="a", data={n: rng.normal(size=(3, 4)) for n in names}
+    )
+    ds.create_ordered_zone(
+        title="b",
+        data={
+            **{n: first.variables[n] for n in ("x", "y", "z")},
+            **{n: rng.normal(size=(3, 4)) for n in names[3:]},
+            "p": rng.normal(size=(3, 4)),
+        },
+    )
+    ds.set_grid(x="x", y="y", z="z")
+    ds.set_vector("Velocity", ["u", "v", "w"])
+    ds.set_tensor("Stress", names[6:])
+    ds.write(path)
+    return ds
+
+
+class TestTecscaleRotate:
+    """tecscale --rotate turns the grid, vectors and tensors like Dataset.rotate."""
+
+    @pytest.mark.parametrize(
+        ("steps", "matrix"),
+        [
+            (["-z", "30"], tecio.rotation_matrix(30, "z")),
+            (
+                ["-z", "30", "-y", "10", "-x", "5"],
+                tecio.euler_matrix("zyx", [30, 10, 5]),
+            ),
+            (
+                ["-Z", "30", "-Y", "10", "-X", "5"],
+                tecio.euler_matrix("ZYX", [30, 10, 5]),
+            ),
+            (
+                ["-Z", "30", "-Y", "10", "-X", "5"],
+                tecio.euler_matrix("xyz", [5, 10, 30]),
+            ),
+            (
+                ["-x", "90", "-x=-30", "-Y", "20"],
+                tecio.rotation_matrix(60, "x") @ tecio.rotation_matrix(20, "y"),
+            ),
+            (
+                ["-z", "30", "--rotate", "-x", "10"],
+                tecio.rotation_matrix(10, "x") @ tecio.rotation_matrix(30, "z"),
+            ),
+        ],
+    )
+    def test_matches_dataset(self, tmp_path: Path, steps, matrix) -> None:
+        src = tmp_path / "flow.plt"
+        expected = _flow_file(src)
+        expected.rotate(matrix, origin=(1, 2, 3))
+        dst = tmp_path / "out.szplt"
+        argv = ["--rotate", *steps, "--origin", "1,2,3", "-o", str(dst), str(src)]
+        assert tecscale(argv) == 0
+        out = tecio.Dataset(dst)
+        for zone, ref in zip(out.zones, expected.zones, strict=True):
+            for name in ref.dataset.variable_names:
+                if ref.get_array(name) is None:
+                    assert zone.get_array(name) is None
+                    continue
+                np.testing.assert_allclose(
+                    zone.get_array(name), ref.get_array(name), rtol=1e-12, atol=1e-12
+                )
+        # The second zone still shares the grid of the first
+        with tecio.open(str(dst)) as r:
+            assert r.zones[1].variables["x"].shared_zone == 0
+        assert out.vectors == expected.vectors and out.tensors == expected.tensors
+
+    def test_radians_and_scale(self, tmp_path: Path) -> None:
+        src = tmp_path / "flow.plt"
+        expected = _flow_file(src)
+        for zone in expected.zones:
+            zone["u"] = zone["u"] * 2
+        expected.rotate(tecio.rotation_matrix(0.5, "y", degrees=False))
+        dst = tmp_path / "out.plt"
+        argv = ["-v", "u", "-s", "2", "--rotate", "-y", "0.5", "--radians"]
+        assert tecscale([*argv, "-o", str(dst), str(src)]) == 0
+        out = tecio.Dataset(dst)
+        np.testing.assert_allclose(
+            out.zones[1].get_array("w"), expected.zones[1].get_array("w")
+        )
+
+    def test_grid_found_by_name(self, tmp_path: Path) -> None:
+        src = tmp_path / "plain.dat"
+        ds = tecio.Dataset()
+        ds.create_ordered_zone(
+            title="a", data={"X": np.array([1.0, 0]), "Y": np.zeros(2)}
+        )
+        ds.write(src)
+        dst = tmp_path / "out.dat"
+        assert tecscale(["--rotate", "-z", "90", "-o", str(dst), str(src)]) == 0
+        np.testing.assert_allclose(
+            tecio.Dataset(dst).zones[0].get_array("Y"), [1, 0], atol=1e-12
+        )
+
+    def test_zone_after_steps(self, tmp_path: Path) -> None:
+        """-z before --rotate, or as --zone after it, picks a zone."""
+        src = tmp_path / "flow.plt"
+        _flow_file(src)
+        for argv in (
+            ["-z", "1", "--rotate", "-x", "90"],
+            ["--rotate", "-x", "90", "--zone", "1"],
+        ):
+            dst = tmp_path / "out.plt"
+            assert tecscale([*argv, "-f", "-o", str(dst), str(src)]) == 0
+            with tecio.open(str(dst)) as r:
+                assert r.zones[0].variables["x"].shared_zone is None
+
+    @pytest.mark.parametrize(
+        ("argv", "message"),
+        [
+            (["--rotate", "-q", "1"], "--rotate needs steps"),
+            (["--rotate", "-x", "ninety"], "needs an angle, got 'ninety'"),
+            (["--rot", "-q"], "--rotate needs steps"),
+        ],
+    )
+    def test_parse_errors(self, tmp_path: Path, capsys, argv, message) -> None:
+        with pytest.raises(SystemExit):
+            tecscale([*argv, str(tmp_path / "f.plt")])
+        assert message in capsys.readouterr().err
+
+    def test_trailing_flag(self, capsys) -> None:
+        with pytest.raises(SystemExit):
+            tecscale(["f.plt", "--rotate", "-x"])
+        assert "--rotate -x needs an angle" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        ("argv", "message"),
+        [
+            (["--rotate", "-x", "10", "--origin", "1,2"], "needs 3 coordinates"),
+            (["--rotate", "-x", "10", "--origin", "1,a,2"], "comma-separated"),
+        ],
+    )
+    def test_errors(self, tmp_path: Path, capsys, argv, message) -> None:
+        src = tmp_path / "flow.plt"
+        _flow_file(src)
+        assert tecscale([*argv, "-o", str(tmp_path / "o.plt"), str(src)]) == 1
+        assert message in capsys.readouterr().err
+
+    def test_needs_an_operation(self, tmp_path: Path) -> None:
+        with pytest.raises(SystemExit):
+            tecscale([str(tmp_path / "f.plt")])
+
+
+class TestTecextractGroups:
+    """tecextract -v takes vector and tensor names."""
+
+    def test_group_names(self, tmp_path: Path) -> None:
+        src = tmp_path / "flow.szplt"
+        _flow_file(src)
+        dst = tmp_path / "out.szplt"
+        assert tecextract(["-v", "x,y,z,Stress", "-o", str(dst), str(src)]) == 0
+        out = tecio.Dataset(dst)
+        assert out.variable_names == [
+            "x",
+            "y",
+            "z",
+            "sxx",
+            "syy",
+            "szz",
+            "sxy",
+            "syz",
+            "sxz",
+        ]
+        assert out.tensors == {"Stress": ("sxx", "syy", "szz", "sxy", "syz", "sxz")}
+        assert out.grid == ("x", "y", "z")
+
+    def test_part_of_a_vector(self, tmp_path: Path, capsys) -> None:
+        src = tmp_path / "flow.plt"
+        _flow_file(src)
+        dst = tmp_path / "out.plt"
+        assert tecextract(["-v", "x,u,v", "-o", str(dst), str(src)]) == 0
+        assert "Velocity" in capsys.readouterr().err
+        with tecio.open(str(dst)) as r:
+            assert len(r.get_var_auxdata(1)) == 0
+        assert tecio.Dataset(dst).vectors == {}
+
+    def test_unknown_name_lists_groups(self, tmp_path: Path, capsys) -> None:
+        src = tmp_path / "flow.plt"
+        _flow_file(src)
+        assert (
+            tecextract(["-v", "x,Nope", "-o", str(tmp_path / "o.plt"), str(src)]) == 1
+        )
+        assert "vectors and tensors: Velocity, Stress" in capsys.readouterr().err
+
+
+class TestTecdumpGroups:
+    """tecdump shows the grid, vectors and tensors, and prints groups side by side."""
+
+    def test_variables_section(self, tmp_path: Path, capsys) -> None:
+        src = tmp_path / "flow.plt"
+        _flow_file(src)
+        assert tecdump(["--ignore-zones", str(src)]) == 0
+        out = capsys.readouterr().out
+        assert "Grid                 : x(0), y(1), z(2)" in out
+        assert "Vector Velocity      : (3D) X=u(3), Y=v(4), Z=w(5)" in out
+        assert "Tensor Stress        : (3D symmetric) XX=sxx(6)" in out
+        assert "Scalars              : p(12)" in out
+        # The group items are shown once, in the Variables section
+        assert "VectorName" not in out and "TensorComponent" not in out
+
+    def test_group_side_by_side(self, tmp_path: Path, capsys) -> None:
+        src = tmp_path / "flow.plt"
+        ds = _flow_file(src)
+        assert tecdump(["-z", "1", "-v", "Velocity", str(src)]) == 0
+        out = capsys.readouterr().out
+        assert "Vector Velocity (3D)" in out
+        assert "Columns            : X, Y, Z" in out
+        assert "Name               :" not in out
+        zone = ds.zones[1]
+        first = [zone.get_array(n).ravel()[0] for n in ("u", "v", "w")]
+        row = out.split("Values             : [[")[1].split("]")[0]
+        np.testing.assert_allclose([float(x) for x in row.split(",")], first)
+
+    def test_part_of_a_group_is_per_variable(self, tmp_path: Path, capsys) -> None:
+        src = tmp_path / "flow.plt"
+        _flow_file(src)
+        assert tecdump(["-v", "u,P", str(src)]) == 0
+        out = capsys.readouterr().out
+        assert "Vector Velocity (3D)" not in out
+        assert "Name               : u" in out and "Name               : p" in out
+        assert "Name               : v" not in out
+
+    def test_number_still_works(self, tmp_path: Path, capsys) -> None:
+        src = tmp_path / "flow.plt"
+        _flow_file(src)
+        assert tecdump(["-v", "12", str(src)]) == 0
+        assert "Name               : p" in capsys.readouterr().out
+
+    def test_zone_out_of_range(self, tmp_path: Path, capsys) -> None:
+        src = tmp_path / "flow.plt"
+        _flow_file(src)
+        assert tecdump(["-z", "2", str(src)]) == 1
+        assert "out of range [0, 1]" in capsys.readouterr().err
+
+    def test_unknown_variable(self, tmp_path: Path, capsys) -> None:
+        src = tmp_path / "flow.plt"
+        _flow_file(src)
+        assert tecdump(["-v", "Nope", str(src)]) == 1
+        captured = capsys.readouterr()
+        assert "is not a variable index (0-12)" in captured.err
+        assert captured.out == ""
 
 
 # ======================================================================================
@@ -4183,3 +4432,74 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__, "-v"] + sys.argv[1:]))
+
+
+class TestTeconvertPltPrecision:
+    """teconvert writes PLT at the narrowest precision that holds every variable."""
+
+    @pytest.mark.parametrize(
+        "types,expected",
+        [
+            ("SINGLE SINGLE", DataType.FLOAT),
+            ("SINGLE SHORTINT", DataType.FLOAT),
+            ("BYTE SHORTINT", DataType.FLOAT),
+            ("SINGLE DOUBLE", DataType.DOUBLE),
+            ("SINGLE LONGINT", DataType.DOUBLE),
+        ],
+    )
+    def test_precision_from_variable_types(
+        self, tmp_path: Path, types: str, expected: DataType
+    ) -> None:
+        """Every variable is read back with its values at the chosen precision."""
+        src = tmp_path / "types.dat"
+        src.write_text(
+            'VARIABLES = "x" "p"\n'
+            f'ZONE T="a", I=3, DT=({types})\n'
+            "1 2 3\n"
+            "16777217 -2 7\n",
+            encoding="utf-8",
+        )
+        dst = tmp_path / "types.plt"
+        assert teconvert(["-plt", "-o", str(dst), str(src)]) == 0
+        with tecio.open(str(dst)) as reader:
+            x, p = reader.zones[0].variables
+            assert x.data_type is p.data_type is expected
+            np.testing.assert_array_equal(x.values.ravel(), [1, 2, 3])
+            if expected is DataType.DOUBLE:
+                np.testing.assert_array_equal(p.values.ravel(), [16777217, -2, 7])
+
+    def test_passive_double_does_not_count(self, tmp_path: Path) -> None:
+        """A passive variable has no values, so its declared type does not count."""
+        src = tmp_path / "passive.dat"
+        src.write_text(
+            'VARIABLES = "x" "p"\n'
+            'ZONE T="a", I=2, DT=(SINGLE SINGLE)\n'
+            "1 2\n3 4\n"
+            'ZONE T="b", I=2, PASSIVEVARLIST=[2], DT=(SINGLE DOUBLE)\n'
+            "5 6\n",
+            encoding="utf-8",
+        )
+        dst = tmp_path / "passive.plt"
+        assert teconvert(["-plt", "-o", str(dst), str(src)]) == 0
+        with tecio.open(str(dst)) as reader:
+            assert reader.zones[0].variables[0].data_type is DataType.FLOAT
+
+
+def test_teconvert_dat_keeps_double(tmp_path: Path) -> None:
+    """Double variables are written to DAT as double, single ones as single."""
+    src = tmp_path / "types.dat"
+    src.write_text(
+        'VARIABLES = "x" "p"\n'
+        'ZONE T="a", I=3, DT=(SINGLE DOUBLE)\n'
+        "1 2 3\n"
+        "0.1 0.333333333333333314829616256247 7\n",
+        encoding="utf-8",
+    )
+    plt = tmp_path / "types.plt"
+    assert teconvert(["-plt", "-o", str(plt), str(src)]) == 0
+    dst = tmp_path / "back.dat"
+    assert teconvert(["-dat", "-o", str(dst), str(plt)]) == 0
+    with tecio.open(str(dst)) as reader:
+        p = reader.zones[0].variables[1]
+        assert p.data_type is DataType.DOUBLE
+        np.testing.assert_array_equal(p.values.ravel(), [0.1, 1 / 3, 7])

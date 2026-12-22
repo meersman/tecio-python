@@ -28,10 +28,13 @@ subset for use with another tool in a single command.
 
     ``-v LIST``, ``--variables LIST``
         Comma-separated list of 0-based variable indices or exact variable
-        names to extract (e.g. ``-v 0,1,4`` or ``-v x,y,pressure``).
-        Indices and names cannot be mixed in the same list. A name containing a
-        comma isn't supported by this syntax. If omitted, all variables are written
-        to the output.
+        names to extract (e.g. ``-v 0,1,4`` or ``-v x,y,pressure``). A name may be
+        that of a vector or tensor of the file (see :attr:`tecio.Dataset.vectors`),
+        which extracts its components (``-v x,y,z,Velocity``); a variable of the
+        name comes first. Indices and names cannot be mixed in the same list. A name
+        containing a comma isn't supported by this syntax. If omitted, all variables
+        are written to the output. A vector or tensor written in part becomes plain
+        scalars, with a warning.
 
     ``-o PATH``, ``--output PATH``
         Output file path. The extension controls the output format: ``.szplt``,
@@ -60,6 +63,10 @@ Examples:
     Extract variables by name::
 
         $ tecextract -v x,y,pressure solution.szplt
+
+    Extract the grid and a vector::
+
+        $ tecextract -v x,y,z,Velocity solution.szplt
 
     Extract a zone subset and convert to ASCII in one step::
 
@@ -97,17 +104,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
-from .. import (
-    TecplotFEMixedZoneReader,
-    TecplotFEZoneReader,
-    TecplotOrderedZoneReader,
-    TecplotPolyZoneReader,
-    TecplotSzlWriter,
-)
 from .. import open as tecio_open
-from .._writer import poly_face_kwargs
+from .._copy import copy_zone
+from .._vectors import KINDS, find_groups, partial_groups
 
 # --------------------------------------------------------------------------------------
 # Helpers
@@ -162,7 +161,10 @@ def _parse_index_or_name_list(value: str) -> list[int | str]:
 
 
 def _resolve_variable_tokens(
-    tokens: list[int | str], num_vars: int, var_names: list[str]
+    tokens: list[int | str],
+    num_vars: int,
+    var_names: list[str],
+    groups: dict[str, tuple[str, ...]] | None = None,
 ) -> list[int]:
     """Resolve an index-only or name-only token list into 0-based indices.
 
@@ -170,9 +172,12 @@ def _resolve_variable_tokens(
         tokens: Output of :func:`_parse_index_or_name_list`.
         num_vars: Total variable count in the dataset, for range checks.
         var_names: Dataset variable names in order, for exact-match lookup.
+        groups: Vectors and tensors of the file, ``{name: component variables}``,
+            a name of which stands for its components.
 
     Returns:
-        List of validated 0-based indices, same order as *tokens*.
+        List of validated 0-based indices, same order as *tokens*, a group's
+        components in its place.
 
     Raises:
         ValueError: If *tokens* mixes indices and names, an integer token is out of
@@ -199,14 +204,32 @@ def _resolve_variable_tokens(
                 )
             resolved.append(token)
         else:
-            try:
+            if token in var_names:
                 resolved.append(var_names.index(token))
-            except ValueError:
+            elif groups and token in groups:
+                resolved.extend(var_names.index(n) for n in groups[token])
+            else:
+                known = ", ".join(var_names)
+                if groups:
+                    known += f"; vectors and tensors: {', '.join(groups)}"
                 raise ValueError(
-                    f"variable name {token!r} not found; available names: "
-                    f"{', '.join(var_names)}."
-                ) from None
+                    f"variable name {token!r} not found; available names: {known}."
+                )
     return resolved
+
+
+def _file_groups(
+    reader: Any,
+) -> tuple[dict[str, dict[str, str]], dict[str, tuple[str, ...]]]:
+    """Return the variable aux data of *reader* by name, and its vectors and tensors."""
+    names = reader.variable_names
+    var_aux = {
+        name: dict(reader.get_var_auxdata(i).items()) for i, name in enumerate(names)
+    }
+    groups: dict[str, tuple[str, ...]] = {}
+    for kind in KINDS:
+        groups.update(find_groups(kind, names, var_aux)[0])
+    return var_aux, groups
 
 
 # --------------------------------------------------------------------------------------
@@ -263,7 +286,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help=(
             # -|--------------------|---------------------------------------------|
             "Comma-separated list of 0-based variable indices or exact variable "
-            "names to extract. Indices and names cannot be mixed in the same list. "
+            "names to extract, or names of vectors and tensors for their "
+            "components. Indices and names cannot be mixed in the same list. "
             "A name containing a comma isn't supported by this syntax. Default is "
             "all variables."
         ),
@@ -341,11 +365,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 zone_set = set(range(reader.num_zones))
 
+            var_aux, groups = _file_groups(reader)
+
             # Resolve and validate variable filter (index or name tokens).
             if args.variables is not None:
                 try:
                     resolved_vars = _resolve_variable_tokens(
-                        args.variables, num_vars, all_var_names
+                        args.variables, num_vars, all_var_names, groups
                     )
                 except ValueError as exc:
                     print(f"Error: {exc}", file=sys.stderr)
@@ -375,12 +401,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if len(reader.auxdata) > 0:
                     writer.add_auxdataset_dict(dict(reader.auxdata.items()))
 
-                # Forward variable-level aux data for kept variables.
+                # Forward variable-level aux data for kept variables, but not that
+                # of a vector or tensor the output holds in part.
+                drop, messages = partial_groups(out_var_names, var_aux)
+                for message in messages:
+                    print(f"Warning: {message}", file=sys.stderr)
                 auxvar: dict[int, dict[str, str]] = {}
-                for new_idx, orig_idx in enumerate(out_var_indices):
-                    var_aux = reader.get_var_auxdata(orig_idx)
-                    if len(var_aux) > 0:
-                        auxvar[new_idx] = dict(var_aux.items())
+                for new_idx, name in enumerate(out_var_names):
+                    items = {
+                        k: v
+                        for k, v in var_aux[name].items()
+                        if k not in drop.get(name, ())
+                    }
+                    if items:
+                        auxvar[new_idx] = items
                 if auxvar:
                     writer.add_auxvar_dict(auxvar)
 
@@ -397,126 +431,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if zone_num not in zone_set:
                         continue
 
-                    zt = zone.zone_type
-                    zones_before = writer.current_zone
-
-                    # Build per-variable metadata for the requested subset.
-                    data: list[np.ndarray] = []
-                    value_locations: list[Any] = []
-                    passive_vars: set[str] = set()
-                    var_sharing: dict[str, int] = {}
-
-                    for orig_idx in out_var_indices:
-                        var = zone.variables[orig_idx]
-                        is_passive = var.is_passive()
-
-                        sv = var.shared_zone
-                        remapped = zone_index_map.get(sv) if sv is not None else None
-
-                        if is_passive:
-                            passive_vars.add(var.name)
-                        elif remapped is not None:
-                            # Source zone was also extracted -> preserve the data
-                            # sharing relationship
-                            var_sharing[var.name] = remapped
-                        else:
-                            # Variables not shared at all, or shared from a zone that is
-                            # not output, in which case branch sharing -> write the
-                            # actual values as independent data
-                            arr = var.values
-                            if arr is None or arr.size == 0:
-                                passive_vars.add(var.name)
-                            else:
-                                data.append(arr)
-                                value_locations.append(var.value_location)
-
-                    zone_aux: dict[str, str] | None = None
-                    if len(zone.auxdata) > 0:
-                        zone_aux = dict(zone.auxdata.items())
-
-                    common_kw: dict[str, Any] = {
-                        "title": zone.title,
-                        "value_locations": value_locations,
-                        "passive_vars": passive_vars,
-                        "var_sharing": var_sharing,
-                        "solution_time": zone.solution_time,
-                        "strand_id": zone.strand_id,
-                        "aux": zone_aux,
-                    }
-
-                    if isinstance(zone, TecplotOrderedZoneReader):
-                        writer.write_ordered_zone(data=data, **common_kw)
-                    elif isinstance(zone, TecplotPolyZoneReader):
-                        con_src = zone.shared_connectivity
-                        con_remapped = (
-                            zone_index_map.get(con_src) if con_src is not None else None
-                        )
-                        # Boundary connections follow the compacted zone numbering, a
-                        # zone may also be connected to itself.
-                        zone_map = {**zone_index_map, zone_num: writer.current_zone + 1}
-                        writer.write_poly_zone(
-                            zone_type=zt,
-                            data=data,
-                            con_sharing=con_remapped,
-                            **(
-                                {}
-                                if con_remapped is not None
-                                else poly_face_kwargs(zone, zone_map)
-                            ),
-                            **common_kw,
-                        )
-                    elif isinstance(zone, TecplotFEZoneReader):
-                        con_src = zone.shared_connectivity
-                        con_remapped = (
-                            zone_index_map.get(con_src) if con_src is not None else None
-                        )
-                        fe_kw = common_kw.copy()
-
-                        # Face-neighbor connections
-                        if zone.face_neighbor_mode is not None and not isinstance(
-                            writer, TecplotSzlWriter
-                        ):
-                            fe_kw["face_neighbors"] = zone.get_face_connections()
-                            fe_kw["face_neighbor_mode"] = zone.face_neighbor_mode
-                        writer.write_fe_zone(
-                            zone_type=zt,
-                            data=data,
-                            node_map=(
-                                None if con_remapped is not None else zone.node_map
-                            ),
-                            con_sharing=con_remapped,
-                            **fe_kw,
-                        )
-                    elif isinstance(zone, TecplotFEMixedZoneReader):
-                        con_src = zone.shared_connectivity
-                        con_remapped = (
-                            zone_index_map.get(con_src) if con_src is not None else None
-                        )
-                        writer.write_femixed_zone(
-                            data=data,
-                            cell_shapes=(
-                                None
-                                if con_remapped is not None
-                                else zone.section_shapes
-                            ),
-                            node_maps=(
-                                None if con_remapped is not None else zone.node_maps
-                            ),
-                            con_sharing=con_remapped,
-                            **common_kw,
-                        )
-                    else:
-                        raise NotImplementedError(
-                            f"Zone '{zone.title}' is neither an ordered, classic FE, "
-                            "FEMIXED nor poly zone; extraction is not supported for it."
-                        )
+                    # Boundary connections of a poly zone follow the compacted zone
+                    # numbering, and a zone may be connected to itself.
+                    written = copy_zone(
+                        zone,
+                        writer,
+                        variables=out_var_indices,
+                        zone_map={**zone_index_map, zone_num: writer.current_zone + 1},
+                    )
 
                     # Record where this source zone landed in the output, so a later
                     # zone sharing from it can point at the real (compacted) index
                     # instead of falling back to independent data.  A zone with no
                     # active data (every variable shared or passive) is skipped by the
                     # writer and has no output index.
-                    if writer.current_zone > zones_before:
+                    if written:
                         zone_index_map[zone_num] = writer.current_zone
 
     except Exception as exc:  # noqa: BLE001

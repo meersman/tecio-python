@@ -1,4 +1,4 @@
-r"""Scale and/or offset variable arrays in a Tecplot data file.
+r"""Scale and/or offset variable arrays, or rotate the grid, in a Tecplot data file.
 
 CFD solvers and experimental data sources frequently produce output in differing unit
 systems, and converting between them (e.g.pressure in Pa to kPa, temperature in Kelvin
@@ -17,12 +17,34 @@ over the file. The transformation can be restricted to a single zone and the out
 format is controlled by the output file extension, allowing unit conversion and format
 conversion to be performed in a single step.
 
+``--rotate`` turns the grid, and with it every vector and tensor of the file (see
+:attr:`tecio.Dataset.vectors`), about ``--origin``. Vectors and tensors keep their
+place and turn their components, :math:`v' = R v` and :math:`T' = R T R^T`. The grid
+variables are those the file names (``Common.XVar``...), else found by name as
+:meth:`tecio.Dataset.guess_grid` does. Scaling is applied before the rotation.
+
+``--rotate`` is followed by one or more steps, each an axis flag and an angle in
+degrees (``--radians`` for radians), applied in the order given, right-handed:
+
+* ``-x``, ``-y``, ``-z`` turn about the fixed axes of the file (extrinsic).
+* ``-X``, ``-Y``, ``-Z`` turn about the axes as the steps before have turned them
+  (intrinsic, body axes). ``-Z 30 -Y 10 -X 5`` is yaw, pitch and roll, the same
+  rotation as ``-x 5 -y 10 -z 30``.
+
+Any order, any number of steps, and both kinds may be mixed. The steps end at the
+first argument that is not an axis flag, so inside a rotation ``-z`` is an axis: put
+``-z``/``--zone`` before ``--rotate``, or after a later option. Several ``--rotate``
+are one rotation, their steps in order. A 2-D grid turns about z only. Scalar
+variables are not changed; they stay with their nodes or cells.
+
 :Usage:
 
 .. code:: bash
 
-    tecscale [-h] -v INDEX_OR_NAME [-s SCALE] [--offset OFFSET]
-             [-v ... [-s ...] [--offset ...]] [-z INDEX] [-o PATH] [-f] PATH
+    tecscale [-h] [-v INDEX_OR_NAME [-s SCALE] [--offset OFFSET]]
+             [-v ... [-s ...] [--offset ...]]
+             [--rotate {-x|-y|-z|-X|-Y|-Z} ANGLE [...]] [--origin X,Y[,Z]]
+             [--radians] [-z INDEX] [-o PATH] [-f] PATH
 
 :Positional Arguments:
     ``PATH``
@@ -42,6 +64,16 @@ conversion to be performed in a single step.
     ``--offset OFFSET``
         Additive offset :math:`b` for the most recent ``-v``. Defaults to ``0`` (no
         shift). Must follow the ``-v`` it applies to.
+
+    ``--rotate {-x|-y|-z|-X|-Y|-Z} ANGLE [...]``
+        Rotate the grid, the vectors and the tensors by the steps that follow, see
+        above.
+
+    ``--origin X,Y[,Z]``
+        Point the grid turns about. Defaults to the origin.
+
+    ``--radians``
+        The angles of ``--rotate`` are in radians.
 
     ``-z INDEX``, ``--zone INDEX``
         0-based zone index to restrict the transformation to. If omitted, all zones
@@ -83,6 +115,18 @@ Examples:
 
         $ tecscale -v 2 -s 0.3048 flow.szplt -o flow_ft.dat
 
+    Turn a wing 5 degrees nose up about its quarter chord, about y::
+
+        $ tecscale --rotate -y -5 --origin 0.25,0,0 wing.szplt
+
+    Yaw 30 then pitch 10 degrees, about the body axes::
+
+        $ tecscale --rotate -Z 30 -Y 10 flow.plt -o body.plt
+
+    Turn 90 degrees about x, then 30 about the fixed y, in zone 2 only::
+
+        $ tecscale -z 2 --rotate -x 90 -y 30 flow.plt
+
     Call directly from a Python session::
 
         from tecio.cli.tecscale import main as tecscale
@@ -104,16 +148,18 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 
-from .. import (
-    TecplotFEMixedZoneReader,
-    TecplotFEZoneReader,
-    TecplotOrderedZoneReader,
-    TecplotPolyZoneReader,
-    TecplotSzlWriter,
-)
+from .. import Dataset
 from .. import open as tecio_open
-from .._writer import poly_face_kwargs
+from .._copy import copy_zone
+from .._vectors import (
+    Tensor,
+    Vector,
+    check_rotation,
+    group_labels,
+    rotation_matrix,
+)
 
 # --------------------------------------------------------------------------------------
 # Argument parsing
@@ -166,6 +212,11 @@ class _SetOffset(_SetField):
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="tecscale",
+        usage=(
+            "%(prog)s [-h] [-v INDEX_OR_NAME [-s SCALE] [--offset OFFSET]] ...\n"
+            "       [--rotate {-x|-y|-z|-X|-Y|-Z} ANGLE ...] [--origin X,Y[,Z]]\n"
+            "       [--radians] [-z INDEX] [-o PATH] [-f] filename"
+        ),
         description=(
             # -|-------------------|---------------------------------------------|
             "Scale and/or offset one or more variables in a Tecplot file.\n"
@@ -181,6 +232,10 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "    $ tecscale -v Temperature --offset -273.15 -z 1 <file>\n"
             "  Scale two variables in one pass\n"
             "    $ tecscale -v Pressure -s 1e-3 -v Temperature --offset -273.15 <file>\n"
+            "  Rotate 5 degrees about y, through x = 0.25\n"
+            "    $ tecscale --rotate -y 5 --origin 0.25,0,0 <file>\n"
+            "  Yaw 30 then pitch 10 degrees, about the body axes\n"
+            "    $ tecscale --rotate -Z 30 -Y 10 <file>\n"
         ),
         formatter_class=lambda prog: argparse.RawDescriptionHelpFormatter(
             prog, width=70, max_help_position=24
@@ -196,7 +251,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--variable",
         dest="variable",
         action=_AddVariable,
-        required=True,
+        default=[],
         metavar="INDEX_OR_NAME",
         help=(
             "A variable to transform (0-based integer index or name, "
@@ -220,6 +275,27 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action=_SetOffset,
         metavar="OFFSET",
         help="Additive offset for the preceding -v. Default 0 (no shift).",
+    )
+    parser.add_argument(
+        "--rotate",
+        action="store_true",
+        help=(
+            "Rotate the grid, vectors and tensors by the steps that follow: "
+            "-x/-y/-z ANGLE about the fixed axes, -X/-Y/-Z ANGLE about the "
+            "turned (body) axes, in the order given, as many as needed. "
+            "Degrees. Inside the steps -z is the z axis, not --zone."
+        ),
+    )
+    parser.add_argument(
+        "--origin",
+        default=None,
+        metavar="X,Y[,Z]",
+        help="Point the grid turns about. Default the origin.",
+    )
+    parser.add_argument(
+        "--radians",
+        action="store_true",
+        help="The angles of --rotate are in radians.",
     )
     parser.add_argument(
         "-z",
@@ -249,7 +325,60 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Overwrite the output file if it already exists.",
     )
-    return parser.parse_args(argv)
+    rest, steps = _split_rotations(list(sys.argv[1:] if argv is None else argv), parser)
+    args = parser.parse_args(rest)
+    args.rotate = steps
+    if not args.variable and not args.rotate:
+        parser.error("give a -v/--variable to scale or a --rotate.")
+    return args
+
+
+_AXIS_FLAGS = {f"-{axis}": axis for axis in "xyzXYZ"}
+_NO_STEPS = (
+    "--rotate needs steps: -x/-y/-z ANGLE (fixed axes) or -X/-Y/-Z ANGLE (turned "
+    "axes), e.g. --rotate -x 90 -y 30."
+)
+
+
+def _split_rotations(
+    argv: list[str], parser: argparse.ArgumentParser
+) -> tuple[list[str], list[tuple[str, float]]]:
+    """Take ``--rotate`` and the axis steps that follow it out of *argv*.
+
+    Returns:
+        The other arguments, and the steps as ``(axis, angle)`` in order; a lowercase
+        axis is a fixed one, an uppercase one a turned one.
+    """
+    rest: list[str] = []
+    steps: list[tuple[str, float]] = []
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token == "--":
+            rest.extend(argv[i:])
+            break
+        i += 1
+        # --rotate, or an abbreviation of it as argparse would take
+        if len(token) < 4 or not "--rotate".startswith(token):
+            rest.append(token)
+            continue
+        count = len(steps)
+        while i < len(argv):
+            flag, eq, value = argv[i].partition("=")
+            if flag not in _AXIS_FLAGS:
+                break
+            if not eq:
+                if i + 1 >= len(argv):
+                    parser.error(f"--rotate {flag} needs an angle.")
+                value = argv[i + 1]
+            i += 1 if eq else 2
+            try:
+                steps.append((_AXIS_FLAGS[flag], float(value)))
+            except ValueError:
+                parser.error(f"--rotate {flag} needs an angle, got {value!r}.")
+        if len(steps) == count:
+            parser.error(_NO_STEPS)
+    return rest, steps
 
 
 # --------------------------------------------------------------------------------------
@@ -332,6 +461,128 @@ def _resolve_transforms(
     return transforms
 
 
+def _numbers(text: str, what: str) -> list[float]:
+    """Return the comma-separated numbers of *text*.
+
+    Raises:
+        ValueError: If one is not a number.
+    """
+    try:
+        return [float(part) for part in text.split(",")]
+    except ValueError:
+        raise ValueError(
+            f"{what} must be comma-separated numbers, got {text!r}."
+        ) from None
+
+
+def _rotation(steps: list[tuple[str, float]], radians: bool) -> npt.NDArray[np.float64]:
+    """Return the matrix of the ``--rotate`` *steps*, applied in order.
+
+    A lowercase axis turns about the fixed axes, ``step @ matrix``; an uppercase one
+    about the turned axes, ``matrix @ step``.
+    """
+    matrix = np.eye(3)
+    for axis, angle in steps:
+        step = rotation_matrix(angle, axis.lower(), degrees=not radians)
+        matrix = step @ matrix if axis.islower() else matrix @ step
+    return matrix
+
+
+# A grid, vector or tensor to rotate: kind, variable indices, matrix, origin
+_Group = tuple[str, list[int], npt.NDArray[np.float64], npt.NDArray[np.float64] | None]
+
+
+def _rotation_groups(
+    reader: Any, matrix: npt.NDArray[np.float64], origin: str | None
+) -> list[_Group]:
+    """Return the grid, vectors and tensors of the file to rotate by *matrix*.
+
+    Raises:
+        ValueError: If the file has no grid, or the rotation does not fit one of them.
+    """
+    header = Dataset(reader, zones=[])
+    grid = header.grid or header.guess_grid()
+    if not grid:
+        raise ValueError(
+            "--rotate needs the grid variables, which the file does not name "
+            "(Common.XVar...) and no variable is named like a coordinate."
+        )
+    names = list(header.variable_names)
+    center = None
+    if origin is not None:
+        point = _numbers(origin, "--origin")
+        if len(point) < len(grid) or any(point[len(grid) :]):
+            raise ValueError(f"--origin needs {len(grid)} coordinates, got {origin!r}.")
+        center = np.asarray(point[: len(grid)])
+    groups: list[_Group] = [
+        (
+            "grid",
+            [names.index(n) for n in grid],
+            check_rotation(matrix, len(grid)),
+            center,
+        )
+    ]
+    for kind, found in (("vector", header.vectors), ("tensor", header.tensors)):
+        for name, components in found.items():
+            if components == grid:
+                continue
+            dim = (
+                len(components)
+                if kind == "vector"
+                else (2 if len(components) < 6 else 3)
+            )
+            try:
+                r = check_rotation(matrix, dim)
+            except ValueError as exc:
+                raise ValueError(f"The {kind} {name!r}: {exc}") from None
+            groups.append((kind, [names.index(n) for n in components], r, None))
+    return groups
+
+
+def _rotate_zone(
+    zone: Any, groups: list[_Group], values: dict[int, Any], every_zone: bool
+) -> None:
+    """Put the rotated grid, vectors and tensors of *zone* in *values*.
+
+    A group shared whole from another zone keeps the sharing when every zone turns,
+    its source zone turns it.
+
+    Raises:
+        ValueError: If a group is passive in part.
+    """
+    for kind, indices, matrix, origin in groups:
+        variables = [zone.variables[j] for j in indices]
+        passive = [var.is_passive() for var in variables]
+        if all(passive):
+            continue
+        if any(passive):
+            raise ValueError(
+                f"The {kind} of variables {indices} is passive in part in zone "
+                f"{zone.title!r}."
+            )
+        shared = all(var.shared_zone is not None for var in variables)
+        if shared and every_zone and not any(j in values for j in indices):
+            continue
+        # The values of the file are read only when not scaled already
+        arrays = [
+            np.asarray(values[j], dtype=np.float64)
+            if j in values
+            else np.asarray(var.values, dtype=np.float64)
+            for j, var in zip(indices, variables, strict=True)
+        ]
+        if kind == "tensor":
+            labels = group_labels("tensor", len(arrays))
+            rotated = Tensor(dict(zip(labels, arrays, strict=True))).rotate(matrix)
+        elif origin is None:
+            rotated = Vector(arrays).rotate(matrix)
+        else:
+            moved = [a - c for a, c in zip(arrays, origin, strict=True)]
+            turned = Vector(moved).rotate(matrix)
+            rotated = Vector([a + c for a, c in zip(turned, origin, strict=True)])
+        for j, array in zip(indices, rotated.components, strict=True):
+            values[j] = np.asarray(array)
+
+
 # --------------------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------------------
@@ -373,6 +624,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             transforms = _resolve_transforms(args.variable, var_names)
             if transforms is None:
                 return 1
+            groups: list[_Group] = []
+            if args.rotate:
+                matrix = _rotation(args.rotate, args.radians)
+                groups = _rotation_groups(reader, matrix, args.origin)
 
             # Validate zone if specified.
             if args.zone is not None and (
@@ -390,6 +645,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"Scaling '{var_names[var_idx]}' (var {var_idx}): "
                     f"new = old * {scale} + {offset}"
                 )
+            if groups:
+                unit = "rad" if args.radians else "deg"
+                steps = ", ".join(f"-{a} {v:g}" for a, v in args.rotate)
+                print(f"Rotating {steps} ({unit}), matrix ", end="")
+                print(f"{np.round(groups[0][2], 6).tolist()}:")
+            for kind, indices, _, _ in groups:
+                print(f"  {kind}: {', '.join(var_names[j] for j in indices)}")
             if args.zone is not None:
                 print(f"  Zone {args.zone} only.")
             else:
@@ -416,104 +678,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     writer.add_auxvar_dict(auxvar)
 
                 for zone_num, zone in enumerate(reader.zones):
-                    zt = zone.zone_type
-
-                    apply_scale = args.zone is None or zone_num == args.zone
-
-                    data: list[np.ndarray] = []
-                    value_locations: list[Any] = []
-                    passive_vars: set[str] = set()
-                    var_sharing: dict[str, int] = {}
-
-                    for j, var in enumerate(zone.variables):
-                        sv = var.shared_zone
-                        if var.is_passive():
-                            passive_vars.add(var.name)
-                            continue
-                        if sv is not None:
-                            var_sharing[var.name] = sv
-                            continue
-
-                        arr = var.values
-                        if arr is None or arr.size == 0:
-                            passive_vars.add(var.name)
-                            continue
-
-                        if apply_scale and j in transforms:
-                            # Apply transformation, promoting to float64 to
-                            # preserve precision across the operation.
-                            scale, offset = transforms[j]
-                            arr = arr.astype(np.float64)
-                            arr = arr * scale + offset
-
-                        data.append(arr)
-                        value_locations.append(var.value_location)
-
-                    zone_aux: dict[str, str] | None = None
-                    if len(zone.auxdata) > 0:
-                        zone_aux = dict(zone.auxdata.items())
-
-                    common_kw: dict[str, Any] = {
-                        "title": zone.title,
-                        "value_locations": value_locations,
-                        "passive_vars": passive_vars,
-                        "var_sharing": var_sharing,
-                        "solution_time": zone.solution_time,
-                        "strand_id": zone.strand_id,
-                        "aux": zone_aux,
-                    }
-
-                    if isinstance(zone, TecplotOrderedZoneReader):
-                        writer.write_ordered_zone(data=data, **common_kw)
-                    elif isinstance(zone, TecplotPolyZoneReader):
-                        con_sharing = zone.shared_connectivity
-                        writer.write_poly_zone(
-                            zone_type=zt,
-                            data=data,
-                            con_sharing=con_sharing,
-                            **(
-                                {}
-                                if con_sharing is not None
-                                else poly_face_kwargs(zone)
-                            ),
-                            **common_kw,
-                        )
-                    elif isinstance(zone, TecplotFEZoneReader):
-                        con_sharing = zone.shared_connectivity
-                        fe_kw = common_kw.copy()
-
-                        # Face-neighbor connections
-                        if zone.face_neighbor_mode is not None and not isinstance(
-                            writer, TecplotSzlWriter
-                        ):
-                            fe_kw["face_neighbors"] = zone.get_face_connections()
-                            fe_kw["face_neighbor_mode"] = zone.face_neighbor_mode
-                        writer.write_fe_zone(
-                            zone_type=zt,
-                            data=data,
-                            node_map=None if con_sharing is not None else zone.node_map,
-                            con_sharing=con_sharing,
-                            **fe_kw,
-                        )
-                    elif isinstance(zone, TecplotFEMixedZoneReader):
-                        con_sharing = zone.shared_connectivity
-                        writer.write_femixed_zone(
-                            data=data,
-                            cell_shapes=(
-                                None if con_sharing is not None else zone.section_shapes
-                            ),
-                            node_maps=None
-                            if con_sharing is not None
-                            else zone.node_maps,
-                            con_sharing=con_sharing,
-                            **common_kw,
-                        )
-                    else:
-                        raise NotImplementedError(
-                            f"Zone '{zone.title}' is neither an ordered nor a "
-                            "classic FE, FEMIXED or poly zone; scaling is not "
-                            "supported for it."
-                        )
+                    # Only the zone's own data is transformed: a variable shared from
+                    # another zone keeps the sharing, a passive one stays passive.
+                    scaled: dict[int, np.ndarray] = {}
+                    if args.zone is None or zone_num == args.zone:
+                        for j, (scale, offset) in transforms.items():
+                            var = zone.variables[j]
+                            if var.is_passive() or var.shared_zone is not None:
+                                continue
+                            arr = var.values
+                            if arr is None or arr.size == 0:
+                                continue
+                            # Promote to float64 to keep precision in the operation
+                            scaled[j] = arr.astype(np.float64) * scale + offset
+                        _rotate_zone(zone, groups, scaled, args.zone is None)
+                    copy_zone(zone, writer, values=scaled)
 
     except Exception as exc:  # noqa: BLE001
         print(f"Error: {exc}", file=sys.stderr)
