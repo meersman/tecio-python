@@ -3002,8 +3002,9 @@ class Dataset:
         brought = {
             var._name: items
             for var in zone._vars
+            # Any group item: a component label or a size can complete a group too
             if (items := incoming.get(var._name))
-            and any(keys[0] in items for keys in KINDS.values())
+            and any(key in items for keys in KINDS.values() for key in keys)
         }
         names = list(self._var_names)
         prospective: dict[str, dict[str, tuple[str, ...]]] = {}
@@ -3018,39 +3019,39 @@ class Dataset:
                 aux[name] = merged
             for kind in KINDS:
                 prospective[kind] = find_groups(kind, names, aux)[0]
-        others = [z for i, z in enumerate(self._zones) if i != replacing]
+
+        def check(title: str, located: Mapping[str, ValueLocation]) -> None:
+            if len(set(located.values())) > 1:
+                where = ", ".join(
+                    f"{n} {loc.name.lower()}" for n, loc in located.items()
+                )
+                raise ValueError(
+                    f"The components of {kind} {group!r} must be at one value "
+                    f"location in each zone, zone {title!r} has {where}."
+                )
+
         for kind, current in (("vector", self.vectors), ("tensor", self.tensors)):
             for group, components in prospective.get(kind, current).items():
-                checked: list[tuple[str, dict[str, ValueLocation]]] = [
-                    (
-                        zone.title,
-                        {n: held[n]._location for n in components if n in held},
-                    )
+                check(
+                    zone.title, {n: held[n]._location for n in components if n in held}
+                )
+                if current.get(group) == components:
+                    continue
+                # A new or changed group: the other zones hold it too
+                positions = [
+                    (n, self._var_pos[n]) for n in components if n in self._var_pos
                 ]
-                if current.get(group) != components:
-                    positions = [
-                        (n, self._var_pos[n]) for n in components if n in self._var_pos
-                    ]
-                    checked += [
-                        (
-                            other.title,
-                            {
-                                n: other._vars[i]._location
-                                for n, i in positions
-                                if other._vars[i]._values is not None
-                            },
-                        )
-                        for other in others
-                    ]
-                for title, located in checked:
-                    if len(set(located.values())) > 1:
-                        where = ", ".join(
-                            f"{n} {loc.name.lower()}" for n, loc in located.items()
-                        )
-                        raise ValueError(
-                            f"The components of {kind} {group!r} must be at one value "
-                            f"location in each zone, zone {title!r} has {where}."
-                        )
+                for index, other in enumerate(self._zones):
+                    if index == replacing:
+                        continue
+                    check(
+                        other.title,
+                        {
+                            n: other._vars[i]._location
+                            for n, i in positions
+                            if other._vars[i]._values is not None
+                        },
+                    )
 
     def _drop_group(self, kind: str, name: str) -> None:
         """Remove the auxiliary data that makes variables components of *name*."""

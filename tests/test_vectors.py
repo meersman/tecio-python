@@ -679,6 +679,53 @@ class TestComponentLocation:
         assert not target.get_var_auxdata("u")
         assert target.validate(raise_errors=False) == []
 
+    def test_zone_completes_partial_metadata(self) -> None:
+        """A zone that brings only the missing component label completes a vector."""
+        target = Dataset()
+        target.create_ordered_zone(
+            title="a",
+            data={"x": np.arange(4.0), "u": np.ones(4), "v": np.ones(3)},
+            locations={"v": "cell"},
+        )
+        target.get_var_auxdata("u").update({
+            "VectorName": "V",
+            "VectorComponent": "X",
+            "VectorSize": "2",
+        })
+        target.get_var_auxdata("v").update({"VectorName": "V", "VectorSize": "2"})
+        assert target.vectors == {}
+        source = Dataset()
+        zone = source.create_ordered_zone(
+            title="b", data={"x": np.arange(4.0), "u": np.ones(4), "v": np.ones(4)}
+        )
+        source.get_var_auxdata("v").update({"VectorComponent": "Y"})
+        with pytest.raises(ValueError, match="zone 'a' has u nodal, v cell_centered"):
+            target.add_zone(zone)
+        assert len(target.zones) == 1
+        assert "VectorComponent" not in target.get_var_auxdata("v")
+
+    def test_adding_zones_is_linear(self) -> None:
+        """Adding a zone does not walk the others unless it brings a new group."""
+        passes = 0
+
+        class Counting(list):
+            def __iter__(self):  # type: ignore[override]
+                nonlocal passes
+                passes += 1
+                return list.__iter__(self)
+
+        def data() -> dict[str, np.ndarray]:
+            return {"x": np.zeros(2), "u": np.zeros(2), "v": np.zeros(2)}
+
+        ds = Dataset()
+        ds.create_ordered_zone(data=data())
+        ds.set_vector("V", ["u", "v"])
+        ds.create_ordered_zone(data=data())
+        ds._zones = Counting(ds._zones)
+        ds.create_ordered_zone(data=data())
+        ds.add_zone(tecio.Zone("z", data=data()))
+        assert passes == 0
+
     def test_zone_brings_vector_consistent(self) -> None:
         target = Dataset()
         target.create_ordered_zone(
