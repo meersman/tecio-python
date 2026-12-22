@@ -18,6 +18,7 @@ Run directly:
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from collections.abc import Iterator
 
@@ -207,9 +208,24 @@ class TestLine:
         ds.plot.line(x="mdot", y="TPR", zones=["nosetip"], ax=ax, linestyle="--")
         ds.plot.line(x="mdot", y="TPR", zones=["frustum"], ax=ax)
         assert ax.get_ylabel() == "OPR, TPR"
+        ds.plot.line(x="mdot", y="pb", zones=[0], ax=ax)
+        ds.plot.line(x="mdot", y="pb", zones=[0], ax=ax)
+        assert ax.get_ylabel() == "OPR, TPR, pb"
         assert ax.get_lines()[0].get_color() == "k"
         assert ax.get_lines()[1].get_linestyle() == "--"
-        assert len(_legend(ax)) == 3
+        assert len(_legend(ax)) == 5
+
+    def test_label_names_one_line(self) -> None:
+        """``label=`` names the line of a plot of one line, as in matplotlib.
+
+        Demonstrates:
+        - For several lines it raises, they are named by the dataset
+        """
+        ds = _waves()
+        ax = ds.plot.line(zones=["sin"], label="measured")
+        assert ax.get_lines()[0].get_label() == "measured"
+        with pytest.raises(ValueError, match="names one line"):
+            ds.plot.line(label="both")
 
     def test_secondary_axis_and_subplots(self) -> None:
         """A second y axis on the right, or one panel per y.
@@ -224,6 +240,10 @@ class TestLine:
         assert (ax.get_ylabel(), right.get_ylabel()) == ("OPR", "TPR")
         assert ax.get_lines()[0].get_color() != right.get_lines()[0].get_color()
         assert _legend(ax) == ["OPR", "TPR"]
+        ds.plot.line(x="mdot", y=["OPR", "TPR"], secondary_y="TPR", zones=[1], ax=ax)
+        assert len(ax.figure.axes) == 2 and len(right.get_lines()) == 2
+        colors = [line.get_color() for line in [*ax.get_lines(), *right.get_lines()]]
+        assert len(set(colors)) == 4
         with pytest.raises(ValueError, match="not in y"):
             ds.plot.line(x="mdot", y="OPR", secondary_y="TPR")
 
@@ -262,11 +282,55 @@ class TestLine:
         - A criterion, or a function of the zone
         """
         ds = _waves()
-        ax = ds.plot.line(zones=["sin"], blank=var("y") < 0)
+        ax = ds.plot.line(zones=["sin"], blank=var("x") > np.pi + 0.01)
         y = ax.get_lines()[0].get_ydata()
         assert np.isnan(y).sum() == 10 and not np.isnan(ds.zones[0]["y"]).any()
         ax = ds.plot.line(zones=["sin"], blank=lambda z: z["x"] > 3)
         assert np.isnan(ax.get_lines()[0].get_xdata()).sum() == 11
+
+    def test_blank_keeps_gaps_in_sorted_lines(self) -> None:
+        """Blanked points stay where they are when the points are sorted.
+
+        Demonstrates:
+        - The sort and group keys are those of the data, not blanked, so the
+          line breaks at the blanked points instead of moving them to its end
+        """
+        ds = _table()
+        ax = ds.plot.line(
+            x="mdot",
+            y="OPR",
+            zones=[0],
+            sort_by="pb",
+            group_by="N",
+            blank=var("pb") == 1.5,
+        )
+        for line in ax.get_lines():
+            np.testing.assert_array_equal(np.isnan(line.get_ydata()), [0, 1, 0, 0])
+
+    def test_lines_in_3d(self) -> None:
+        """A grid of three variables makes lines in 3-D, as of the Lorenz system.
+
+        Demonstrates:
+        - 3-D axes with the z label, equal scales for a grid that is set
+        - Naming x and y gives a plot in 2-D of the same data
+        - No second y axis or subplots in 3-D
+        """
+        t = np.linspace(0, 4 * np.pi, 50)
+        ds = Dataset()
+        ds.create_ordered_zone(
+            title="helix", data={"x": np.cos(t), "y": np.sin(t), "z": t, "t": t}
+        )
+        ds.units["z"] = "m"
+        ax = ds.plot()
+        assert ax.name == "3d" and ax.get_zlabel() == "z [m]"
+        np.testing.assert_allclose(ax.get_lines()[0].get_data_3d()[2], t)
+        assert ds.plot.line(x="x", y="y").name == "rectilinear"
+        with pytest.raises(ValueError, match="3-D axes"):
+            ds.plot(ax=plt.figure().add_subplot())
+        with pytest.raises(ValueError, match="second y axis"):
+            ds.plot.line(secondary_y="y")
+        ds.set_grid(x="x", y="y", z="z")
+        assert ds.plot().get_aspect() == "equal"
 
     def test_line_segments(self) -> None:
         """A FELINESEG zone is drawn by its cells, broken between them.
@@ -359,9 +423,17 @@ class TestZones:
         assert _legend(ds.plot(solution_time=0.5, strand_id=2)) == ["static", "s2 t0.5"]
         with pytest.raises(ValueError, match="solution time 0.7"):
             ds.plot(solution_time=0.7)
+        with pytest.raises(ValueError, match="no zone is transient"):
+            _waves().plot(solution_time=1.0)
         for time in ds.solution_times:
             assert len(ds.plot(solution_time=time).get_lines()) == 3
         assert len(ds.plot.line(zones=[1, 2]).get_lines()) == 2
+
+
+def test_import_does_not_load_matplotlib() -> None:
+    """``import tecio`` works without matplotlib, it is loaded to draw."""
+    code = "import sys, tecio; assert 'matplotlib' not in sys.modules"
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 # ======================================================================================

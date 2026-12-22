@@ -136,6 +136,10 @@ def select_zones(
         chosen = [source.dataset.zones[key] for key in keys]
 
     times = sorted({z.solution_time for z in candidates if z.strand_id > 0})
+    if solution_time not in (None, "first", "last") and not times:
+        raise ValueError(
+            f"No zone has the solution time {solution_time!r}, no zone is transient."
+        )
     if solution_time is not None and times:
         if solution_time == "last":
             time = times[-1]
@@ -165,18 +169,21 @@ def _cell_dimension(zone: Zone) -> int | None:
 
 def _axes_names(
     source: Source, x: str | None, y: str | Sequence[str] | None
-) -> tuple[str, list[str]]:
-    """Return the x variable and the y variables of a line plot.
+) -> tuple[str, list[str], str | None]:
+    """Return the x, the y and the z variables of a line plot.
 
     *x* defaults to the first grid variable, else the first variable. *y*
     defaults to the second grid variable when *x* is the first, else the
-    variable after *x*.
+    variable after *x*. A grid of three variables, neither *x* nor *y* given,
+    makes lines in 3-D through all three.
 
     Raises:
         ValueError: If there is no variable to plot, or a name is unknown.
     """
     names = source.names
     grid, _ = source.grid()
+    if x is None and y is None and len(grid) == 3:
+        return grid[0], [grid[1]], grid[2]
     if x is None:
         x = grid[0] if grid else (names[0] if names else None)
     if x is None:
@@ -196,7 +203,7 @@ def _axes_names(
     unknown = [n for n in (x, *ys) if n not in names]
     if unknown:
         raise ValueError(f"Unknown variables {unknown}, the variables are {names}.")
-    return x, ys
+    return x, ys, None
 
 
 def _values(zone: Zone, name: str) -> tuple[npt.NDArray[Any] | None, ValueLocation]:
@@ -217,13 +224,11 @@ def _blanked(zone: Zone, blank: Blank) -> Zone:
     return zone.where(lambda z: ~np.asarray(blank(z), dtype=bool))
 
 
-def _segments(zone: Zone, x: npt.NDArray[Any], y: npt.NDArray[Any]) -> tuple[Any, Any]:
-    """Return the cells of a FELINESEG zone as one line broken by NaN."""
+def _segments(zone: Zone, values: npt.NDArray[Any]) -> npt.NDArray[Any]:
+    """Return *values* at the cells of a FELINESEG zone, one line broken by NaN."""
     node_map = np.asarray(zone.node_map)
     gap = np.full((len(node_map), 1), np.nan)
-    xs = np.hstack([x[node_map], gap]).ravel()
-    ys = np.hstack([y[node_map], gap]).ravel()
-    return xs, ys
+    return np.hstack([values[node_map], gap]).ravel()
 
 
 def line_plot(
@@ -246,7 +251,7 @@ def line_plot(
         ValueError: If a variable is unknown, a zone is not of lines, values of a
             line are at different locations, or there is nothing to plot.
     """
-    xname, ynames = _axes_names(source, x, y)
+    xname, ynames, zname = _axes_names(source, x, y)
     secondary = (
         set()
         if secondary_y is None
@@ -257,6 +262,11 @@ def line_plot(
     unknown = secondary - set(ynames)
     if unknown:
         raise ValueError(f"secondary_y names {sorted(unknown)}, which are not in y.")
+    if zname is not None and (secondary or subplots):
+        raise ValueError(
+            "Lines in 3-D have no second y axis or subplots, name x and y for a "
+            "plot in 2-D."
+        )
     for name in (sort_by, group_by):
         if name is not None and name not in source.names:
             raise ValueError(f"Unknown variable {name!r}.")
@@ -272,27 +282,29 @@ def line_plot(
     lines: list[Line] = []
     plotted: list[str] = []
     for zone in chosen:
-        zone = _blanked(zone, blank)
-        xs, x_at = _values(zone, xname)
-        if xs is None:
-            continue
+        shown = _blanked(zone, blank)
         drawn = False
         for index, yname in enumerate(ynames):
-            ys, y_at = _values(zone, yname)
-            if ys is None:
+            names = [xname, yname] if zname is None else [xname, yname, zname]
+            found = [_values(shown, name) for name in names]
+            if any(values is None for values, _ in found):
                 continue
-            if y_at is not x_at:
-                raise ValueError(
-                    f"In zone {zone.title!r}, {xname!r} is {x_at.name.lower()} and "
-                    f"{yname!r} is {y_at.name.lower()}. Make one at the other "
-                    "location first, with zone[name].as_nodal()."
-                )
-            parts = _parts(zone, xs, ys, x_at, sort_by, group_by, ds)
-            for px, py, group in parts:
+            at = found[0][1]
+            for name, (_, where) in zip(names, found, strict=True):
+                if where is not at:
+                    raise ValueError(
+                        f"In zone {zone.title!r}, {xname!r} is {at.name.lower()} "
+                        f"and {name!r} is {where.name.lower()}. Make one at the "
+                        "other location first, with zone[name].as_nodal()."
+                    )
+            coords = [values for values, _ in found if values is not None]
+            # Keys from the zone before blanking, so blanked points stay in place
+            for parts, group in _parts(zone, coords, at, sort_by, group_by, ds):
                 lines.append(
                     Line(
-                        px,
-                        py,
+                        parts[0],
+                        parts[1],
+                        z=parts[2] if len(parts) > 2 else None,
                         label=_line_label(zone, yname, group, ds),
                         panel=index if subplots else 0,
                         secondary=yname in secondary,
@@ -315,26 +327,29 @@ def line_plot(
         right = [variable_label(ds, n) for n in names if n in secondary]
         ylabels.append((", ".join(left), ", ".join(right)))
     grid, explicit = source.grid()
+    axes = {xname, *ynames} | ({zname} if zname else set())
     return LinePlot(
         lines,
         xlabel=variable_label(ds, xname),
         ylabels=ylabels,
+        zlabel=None if zname is None else variable_label(ds, zname),
         title=source.title,
-        equal_aspect=explicit and len(ynames) == 1 and {xname, ynames[0]} <= set(grid),
+        equal_aspect=explicit and len(ynames) == 1 and axes <= set(grid),
         zones=plotted,
     )
 
 
 def _parts(
     zone: Zone,
-    xs: npt.NDArray[Any],
-    ys: npt.NDArray[Any],
+    coords: list[npt.NDArray[Any]],
     at: ValueLocation,
     sort_by: str | None,
     group_by: str | None,
     ds: Dataset | None,
-) -> list[tuple[npt.NDArray[Any], npt.NDArray[Any], str]]:
+) -> list[tuple[list[npt.NDArray[Any]], str]]:
     """Return the lines of one y of a zone: by group, points in order.
+
+    The sort and group keys are read from *zone*, *coords* may be blanked.
 
     Raises:
         ValueError: If a FELINESEG zone is sorted or grouped, or the variable
@@ -347,9 +362,8 @@ def _parts(
                 "sorted or grouped."
             )
         if at is ValueLocation.CELL_CENTERED:
-            return [(xs, ys, "")]
-        px, py = _segments(zone, xs, ys)
-        return [(px, py, "")]
+            return [(coords, "")]
+        return [([_segments(zone, values) for values in coords], "")]
     keys = {}
     for name in (sort_by, group_by):
         if name is not None:
@@ -362,7 +376,8 @@ def _parts(
                     f"the plotted values are {at.name.lower()}."
                 )
             keys[name] = values
-    groups: list[tuple[npt.NDArray[np.bool_], str]] = [(np.ones(len(xs), bool), "")]
+    count = len(coords[0])
+    groups: list[tuple[npt.NDArray[np.bool_], str]] = [(np.ones(count, bool), "")]
     if group_by is not None:
         values = keys[group_by]
         label = variable_label(ds, group_by) if ds is not None else group_by
@@ -372,11 +387,11 @@ def _parts(
         ]
     parts = []
     for selected, text in groups:
-        px, py = xs[selected], ys[selected]
+        picked = [values[selected] for values in coords]
         if sort_by is not None:
             order = np.argsort(keys[sort_by][selected], kind="stable")
-            px, py = px[order], py[order]
-        parts.append((px, py, text))
+            picked = [values[order] for values in picked]
+        parts.append((picked, text))
     return parts
 
 

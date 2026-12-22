@@ -21,6 +21,7 @@ class Line:
     x: npt.NDArray[np.floating]
     y: npt.NDArray[np.floating]
     label: str
+    z: npt.NDArray[np.floating] | None = None
     panel: int = 0
     secondary: bool = False
 
@@ -30,12 +31,14 @@ class LinePlot:
     """Lines of one or more panels, with the labels of their axes.
 
     ``ylabels[panel]`` holds the labels of the left and the right y axis of a
-    panel, the right one empty without lines on it.
+    panel, the right one empty without lines on it. With *zlabel* the lines are
+    in 3-D, one panel.
     """
 
     lines: list[Line]
     xlabel: str
     ylabels: list[tuple[str, str]]
+    zlabel: str | None = None
     title: str = ""
     equal_aspect: bool = False
     zones: list[str] = field(default_factory=list)

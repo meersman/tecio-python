@@ -22,8 +22,9 @@ surface plots of 2-D and 3-D zones come in a later release.
 ## What sets up the plot
 
 - **Axes.** The grid variables, {attr}`~tecio.Dataset.grid` or guessed from
-  the names, are x and y. When the grid is set and both axes are grid
-  variables, the axes have equal scales.
+  the names, are x and y. A grid of x, y and z makes lines in 3-D, such as the
+  trajectory of the Lorenz system; naming `x` and `y` plots them in 2-D. When
+  the grid is set and all axes are grid variables, the axes have equal scales.
 - **Zones.** Every line zone goes on the same axes. Boundary zones are hidden
   unless their boundary condition is `"Wall"`, as in Tecplot, which reads them
   from `Common.IsBoundaryZone` and `Common.BoundaryCondition`.
@@ -59,8 +60,9 @@ ds.plot.line(x="mdot", y=["OPR", "TPR"], subplots=True)  # one panel each
 Legend entries name what tells the lines apart: the zone when there are several
 zones, the variable when several share a panel, both as
 `"nosetip, overall pressure ratio"`. Keywords such as `color`, `marker` or
-`linestyle` go to {meth}`matplotlib.axes.Axes.plot`, and `ax=` draws into
-existing axes, extending their labels and legend.
+`linestyle` go to {meth}`matplotlib.axes.Axes.plot`, and `label` names the
+line of a plot of one line. `ax=` draws into existing axes, extending their
+labels and legend; each call names its own lines.
 
 Tabular data is often stored in another order than its lines join. `sort_by`
 joins the points in the order of a variable, and `group_by` draws one line for
