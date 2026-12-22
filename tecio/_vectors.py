@@ -233,6 +233,42 @@ def _check_components(kind: str, labels: Iterable[str], parts: Iterable[Any]) ->
         )
 
 
+def _field_shape(parts: Iterable[Any]) -> tuple[int, ...] | None:
+    """Return the shape of the arrays among *parts*, ``None`` if all are constants."""
+    for part in parts:
+        if np.ndim(part):
+            return np.shape(part)
+    return None
+
+
+def _check_fields(
+    shape: tuple[int, ...] | None, other: tuple[int, ...] | None, what: str
+) -> None:
+    """Check that two fields hold values of the same points, constants go with any.
+
+    Raises:
+        ValueError: If both are arrays of different shapes: NumPy would broadcast
+            them into values of other points, ``(3, 1)`` and ``(3,)`` into
+            ``(3, 3)``.
+    """
+    if shape is not None and other is not None and shape != other:
+        raise ValueError(
+            f"Cannot combine {what} of shapes {shape} and {other}, the values must be "
+            "of the same points."
+        )
+
+
+def _check_scale(shape: tuple[int, ...] | None, scale: Any) -> None:
+    """Check that *scale* is a number, or an array of one for each point of *shape*.
+
+    Raises:
+        ValueError: If it is an array of another shape.
+    """
+    _check_fields(
+        shape, np.shape(scale) if np.ndim(scale) else None, "a field and a scale"
+    )
+
+
 def _hypot(parts: Sequence[Any]) -> Any:
     """Return ``sqrt(a² + b² + ...)`` of *parts* without squaring them."""
     total = np.hypot(parts[0], parts[1])
@@ -397,6 +433,11 @@ def plane_axes(dimension: int, grid_axes: Sequence[int]) -> tuple[int, ...]:
     return tuple(grid_axes) if len(grid_axes) == 2 else (0, 1)
 
 
+#: Largest entry coupling the normal of a plane to it in a rotation that keeps the
+#: plane: about 2e-7 degrees out of the plane
+_PLANE_TOLERANCE = 1e-9
+
+
 def restrict_rotation(
     rotation: npt.NDArray[np.float64],
     axes: Sequence[int],
@@ -421,11 +462,18 @@ def restrict_rotation(
     if len(axes) == 3:
         return rotation
     (normal,) = {0, 1, 2} - set(axes)
-    if not np.isclose(rotation[normal, normal], 1.0, atol=1e-9):
-        plane = "".join(_AXES[a].lower() for a in axes)
+    plane = list(axes)
+    # The rotation keeps the plane if it does not mix the normal with the axes of
+    # the plane, and keeps the normal pointing the same way: mirrored, it would
+    # mirror the plane
+    coupling = np.concatenate([rotation[normal, plane], rotation[plane, normal]])
+    if not np.allclose(coupling, 0, rtol=0, atol=_PLANE_TOLERANCE) or (
+        rotation[normal, normal] < 0
+    ):
+        names = "".join(_AXES[a].lower() for a in axes)
         axis = _AXES[normal].lower()
         message = (
-            f"{what[0].upper()}{what[1:]} lies in the {plane} plane and turns about "
+            f"{what[0].upper()}{what[1:]} lies in the {names} plane and turns about "
             f"{axis} only, this matrix moves the {axis} axis."
         )
         if hint:
@@ -546,7 +594,16 @@ class Vector:
         Returns:
             NDArray: The stacked components.
         """
-        return np.stack([np.asarray(c) for c in self._components], axis=-1)
+        parts = self._components
+        out = np.empty((*(self._shape or ()), len(parts)), dtype=np.result_type(*parts))
+        for i, part in enumerate(parts):
+            out[..., i] = np.asarray(part)
+        return out
+
+    @property
+    def _shape(self) -> tuple[int, ...] | None:
+        """Shape of the component arrays, ``None`` if all components are constants."""
+        return _field_shape(self._components)
 
     # -- Operations --------------------------------------------------------------------
 
@@ -554,7 +611,8 @@ class Vector:
         """Return *other* as a vector of this dimension.
 
         Raises:
-            ValueError: If it has another number of components.
+            ValueError: If it has another number of components, or its arrays another
+                shape.
         """
         vector = other if isinstance(other, Vector) else Vector(other)
         if vector.dimension != self.dimension:
@@ -562,6 +620,7 @@ class Vector:
                 f"A {self.dimension}-D vector cannot be combined with a "
                 f"{vector.dimension}-D one."
             )
+        _check_fields(self._shape, vector._shape, "vectors")
         return vector
 
     def magnitude(self) -> Any:
@@ -668,6 +727,7 @@ class Vector:
     def __mul__(self, scale: Any) -> Vector:
         if isinstance(scale, (Vector, Tensor)):
             return NotImplemented
+        _check_scale(self._shape, scale)
         return Vector([c * scale for c in self._reals()])
 
     __rmul__ = __mul__
@@ -675,6 +735,7 @@ class Vector:
     def __truediv__(self, scale: Any) -> Vector:
         if isinstance(scale, (Vector, Tensor)):
             return NotImplemented
+        _check_scale(self._shape, scale)
         return Vector([c / scale for c in self._reals()])
 
 
@@ -800,17 +861,24 @@ class Tensor:
             NDArray: Array of shape ``(..., d, d)``.
         """
         n = self.dimension
-        rows = [
-            np.stack([np.asarray(self._raw(i, j)) for j in range(n)], axis=-1)
-            for i in range(n)
-        ]
-        return np.stack(rows, axis=-2)
+        out = np.empty(
+            (*(self._shape or ()), n, n), dtype=np.result_type(*self._parts.values())
+        )
+        for i in range(n):
+            for j in range(n):
+                out[..., i, j] = np.asarray(self._raw(i, j))
+        return out
+
+    @property
+    def _shape(self) -> tuple[int, ...] | None:
+        """Shape of the component arrays, ``None`` if all components are constants."""
+        return _field_shape(self._parts.values())
 
     def _same(self, other: Any) -> Tensor:
         """Return *other* as a tensor of this dimension.
 
         Raises:
-            ValueError: If its dimension differs.
+            ValueError: If its dimension differs, or its arrays have another shape.
         """
         tensor = other if isinstance(other, Tensor) else Tensor(other)
         if tensor.dimension != self.dimension:
@@ -818,6 +886,7 @@ class Tensor:
                 f"A {self.dimension}-D tensor cannot be combined with a "
                 f"{tensor.dimension}-D one."
             )
+        _check_fields(self._shape, tensor._shape, "tensors")
         return tensor
 
     def _full(self, value: Any) -> Tensor:
@@ -948,9 +1017,10 @@ class Tensor:
             raise ValueError(
                 f"A {n}-D tensor cannot act on a {vector.dimension}-D vector."
             )
+        _check_fields(self._shape, vector._shape, "a tensor and a vector")
+        parts = vector._reals()
         return Vector([
-            _sum(self._at(i, j) * vector._components[j] for j in range(n))
-            for i in range(n)
+            _sum(self._at(i, j) * parts[j] for j in range(n)) for i in range(n)
         ])
 
     def double_dot(self, other: Tensor | Any) -> Any:
@@ -1054,6 +1124,7 @@ class Tensor:
     def __mul__(self, scale: Any) -> Tensor:
         if isinstance(scale, (Vector, Tensor)):
             return NotImplemented
+        _check_scale(self._shape, scale)
         return Tensor({k: v * scale for k, v in self._reals().items()})
 
     __rmul__ = __mul__
@@ -1061,6 +1132,7 @@ class Tensor:
     def __truediv__(self, scale: Any) -> Tensor:
         if isinstance(scale, (Vector, Tensor)):
             return NotImplemented
+        _check_scale(self._shape, scale)
         return Tensor({k: v / scale for k, v in self._reals().items()})
 
 

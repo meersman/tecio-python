@@ -101,7 +101,7 @@ from ._variable import (
     as_values,
     check_name,
 )
-from ._vectors import KINDS, Tensor, Vector
+from ._vectors import Tensor, Vector
 from ._writer import _as_cell_shape, _check_section_node_map, count_face_connections
 
 if TYPE_CHECKING:
@@ -2159,6 +2159,7 @@ class Zone:
             raise ValueError(
                 f"A {kind} belongs to a dataset, add zone {self._title!r} to one first."
             )
+        dataset._check_group_name(kind, name)
         names = self._group_names(kind, name)
         if names is not None and len(names) != len(labels):
             raise ValueError(
@@ -2166,21 +2167,15 @@ class Zone:
             )
         new = names is None
         if new:
-            names = tuple(f"{name}_{label}" for label in labels)
-            # Refuse before writing anything: a variable of another group is not
-            # overwritten
-            for var_name in names:
-                aux = dataset._var_aux.get(var_name, {})
-                for other, (other_key, _, _) in KINDS.items():
-                    held = aux.get(other_key)
-                    if held is not None:
-                        raise ValueError(
-                            f"Variable {var_name!r} is a component of {other} "
-                            f"{held!r}, unset it first with set_{other}({held!r}, "
-                            "None)."
-                        )
+            names = tuple(check_name(f"{name}_{label}") for label in labels)
         kind_location = None if location is None else as_value_location(location)
         plan = self._plan_group(kind, name, names, components, kind_location)
+        by_label = dict(zip(labels, names, strict=True))
+        # The dataset as it will be: the components of another group are not taken,
+        # and the other zones keep one location for the components
+        dataset._check_group(
+            kind, name, by_label, planned=(self, plan.values[names[0]][1])
+        )
         # Everything is checked, nothing has changed so far
         replaced = []
         for var_name in names:
@@ -2198,7 +2193,7 @@ class Zone:
         for var, others in replaced:
             self._warn_unshared(var, others)
         if new:
-            dataset._set_group(kind, name, dict(zip(labels, names, strict=True)))
+            dataset._commit_group(kind, name, by_label)
 
     def _plan_group(
         self,
@@ -2365,16 +2360,22 @@ class Zone:
         values: npt.ArrayLike | Variable | PassiveVariable,
         location: ValueLocation | None,
         dtype: npt.DTypeLike | None = None,
+        *,
+        check_group: bool = True,
     ) -> None:
         """Assign *values* to *var* after checking them against this zone.
 
         The location is the one asked for, else the one a located array carries,
         else the one *var* has here, else the one the shape fits.
 
+        A component of a vector or tensor keeps the location of the other
+        components, unless *check_group* is false: files are read as they are.
+
         Raises:
             TypeError: If *values* is ``None``.
-            ValueError: If the values do not fit, or are passive for a variable that
-                has data.
+            ValueError: If the values do not fit, are passive for a variable that has
+                data, or would put a component of a vector or tensor at another
+                location than the rest.
         """
         if values is None:
             raise TypeError(NONE_MESSAGE)
@@ -2408,6 +2409,10 @@ class Zone:
             and var._name in dataset.grid
         ):
             raise ValueError(f"Grid variable {var._name!r} must stay nodal.")
+        if check_group and dataset is not None:
+            mismatch = dataset._component_mismatch(self, var._name, kind)
+            if mismatch:
+                raise ValueError(mismatch)
         others = []
         if old is not None and array is not old:
             others = [z for z in var._sharing_zones() if z is not self]

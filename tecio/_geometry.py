@@ -30,7 +30,7 @@ Normals
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -39,6 +39,7 @@ from ._constants import FeCellShape, ValueLocation, ZoneType
 from ._convert import _blocks, _poly_pairs, cell_to_nodal, nodal_to_cell
 
 if TYPE_CHECKING:
+    from ._dataset import Dataset
     from ._zone import Zone
 
 Array = npt.NDArray[Any]
@@ -74,6 +75,10 @@ def grid_names(zone: Zone) -> tuple[str, ...]:
 def positions(zone: Zone, dimension: int) -> list[Array]:
     """Return the nodal coordinates of *zone*, flat ``float64``, padded with zeros.
 
+    With as many as the grid has, they are the grid variables in order: ``x`` and
+    ``z`` for a grid of the x-z plane. In 3-D each is on its own axis, zero for the
+    axes the grid lacks: ``(x, 0, z)``.
+
     Args:
         zone: The zone.
         dimension: Number of coordinates to return, at least that of the grid.
@@ -90,6 +95,12 @@ def positions(zone: Zone, dimension: int) -> list[Array]:
             )
         coords.append(var._values.reshape(-1).astype(np.float64, copy=False))
     zeros = np.zeros(zone.num_nodes)
+    if dimension == 3 and len(coords) < 3:
+        dataset = cast("Dataset", zone.dataset)
+        placed = [zeros] * 3
+        for axis, coord in zip(dataset._grid_axes(), coords, strict=True):
+            placed[axis] = coord
+        return placed
     return coords + [zeros] * (dimension - len(coords))
 
 

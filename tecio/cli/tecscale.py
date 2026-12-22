@@ -559,8 +559,9 @@ def _rotate_zone(
 ) -> None:
     """Put the rotated grid, vectors and tensors of *zone* in *values*.
 
-    A group shared whole from another zone keeps the sharing when every zone turns,
-    its source zone turns it.
+    A group shared whole from one other zone keeps the sharing when every zone
+    turns, its source zone turns it. Components shared from different zones are
+    read and turned here.
 
     Raises:
         ValueError: If a group is passive in part.
@@ -575,7 +576,10 @@ def _rotate_zone(
                 f"The {kind} of variables {indices} is passive in part in zone "
                 f"{zone.title!r}."
             )
-        shared = all(var.shared_zone is not None for var in variables)
+        # Shared whole from one zone, that zone turns it. Components shared from
+        # different zones are a group no zone holds, it turns here
+        sources = {var.shared_zone for var in variables}
+        shared = len(sources) == 1 and None not in sources
         if shared and every_zone and not any(j in values for j in indices):
             continue
         # The values of the file are read only when not scaled already

@@ -1252,7 +1252,7 @@ class Dataset:
                         f"Variable {var._name!r} is in the GRID file and in the "
                         "SOLUTION file."
                     )
-                target._set_values(mine, var._values, var._location)
+                target._set_values(mine, var._values, var._location, check_group=False)
                 if states and states.get(var._name) is not None:
                     set_state(mine._values, states[var._name])
 
@@ -2821,12 +2821,36 @@ class Dataset:
             TypeError: If *name* is not a string or *components* a single variable.
             ValueError: As :meth:`set_vector`.
         """
-        if not isinstance(name, str) or not name.strip():
-            raise TypeError(f"A {kind} name is a non-empty string, got {name!r}.")
-        name_key, label_key, size_key = KINDS[kind]
+        self._check_group_name(kind, name)
         if components is None:
             self._drop_group(kind, name)
             return
+        names = self._resolve_group(kind, components)
+        self._check_group(kind, name, names)
+        self._commit_group(kind, name, names)
+
+    @staticmethod
+    def _check_group_name(kind: str, name: object) -> None:
+        """Check the name of a vector or tensor.
+
+        Raises:
+            TypeError: If it is not a non-empty string.
+        """
+        if not isinstance(name, str) or not name.strip():
+            raise TypeError(f"A {kind} name is a non-empty string, got {name!r}.")
+
+    def _resolve_group(
+        self,
+        kind: str,
+        components: Sequence[int | str] | Mapping[str, int | str],
+    ) -> dict[str, str]:
+        """Return the variables *components* of a *kind* group by label.
+
+        Raises:
+            TypeError: If *components* is a single variable.
+            ValueError: If the labels do not make a whole group.
+            KeyError: If a variable is not in the dataset.
+        """
         if isinstance(components, Mapping):
             pairs = {str(k).strip().upper(): v for k, v in components.items()}
             if component_order(kind, pairs) is None:
@@ -2842,9 +2866,32 @@ class Dataset:
         else:
             items = list(components)
             pairs = dict(zip(group_labels(kind, len(items)), items, strict=True))
-        names = {
+        return {
             label: self._var_names[self._var_index(var)] for label, var in pairs.items()
         }
+
+    def _check_group(
+        self,
+        kind: str,
+        name: str,
+        names: Mapping[str, str],
+        planned: tuple[Zone, ValueLocation] | None = None,
+    ) -> None:
+        """Check that variables *names*, by label, can be the *kind* group *name*.
+
+        Changes nothing. Variables that do not exist yet are passive in every zone.
+
+        Args:
+            kind: ``"vector"`` or ``"tensor"``.
+            name: Name of the group.
+            names: The component variables by label.
+            planned: A zone about to get all components at one location, checked as
+                it will be.
+
+        Raises:
+            ValueError: If a variable is listed twice, belongs to another group, or
+                the components are at different value locations in a zone.
+        """
         if len(set(names.values())) != len(names):
             raise ValueError(
                 f"A variable is listed more than once for {kind} {name!r}."
@@ -2858,27 +2905,53 @@ class Dataset:
                         f"Variable {var!r} is a component of {other} {held!r}, unset "
                         f"it first with set_{other}({held!r}, None)."
                     )
-        positions = [self._var_pos[var] for var in names.values()]
+        positions = [
+            self._var_pos[var] for var in names.values() if var in self._var_pos
+        ]
         for zone in self._zones:
-            located = {
-                zone._vars[i]._name: zone._vars[i]._location
-                for i in positions
-                if zone._vars[i]._values is not None
-            }
-            if len(set(located.values())) > 1:
-                where = ", ".join(
-                    f"{var} {loc.name.lower()}" for var, loc in located.items()
-                )
-                raise ValueError(
-                    f"The components of {kind} {name!r} must be at one value location "
-                    f"in each zone, zone {zone.title!r} has {where}."
-                )
+            if planned is not None and zone is planned[0]:
+                continue
+            problem = _mixed_locations(kind, name, zone, positions)
+            if problem:
+                raise ValueError(problem)
+
+    def _commit_group(self, kind: str, name: str, names: Mapping[str, str]) -> None:
+        """Make variables *names*, by label, the *kind* group *name*."""
+        name_key, label_key, size_key = KINDS[kind]
         self._drop_group(kind, name)
         for label, var in names.items():
             aux = self._var_auxdata(var)
             aux[name_key] = name
             aux[label_key] = label
             aux[size_key] = str(len(names))
+
+    def _component_mismatch(
+        self, zone: Zone, name: str, location: ValueLocation
+    ) -> str | None:
+        """Return why variable *name* cannot take *location* in *zone*, if it cannot.
+
+        A component of a vector or tensor stays at the location of the other
+        components that have data in the zone.
+        """
+        aux = self._var_aux.get(name)
+        if not aux:
+            return None
+        for kind, (name_key, _, _) in KINDS.items():
+            group = aux.get(name_key)
+            if group is None:
+                continue
+            for other, other_aux in self._var_aux.items():
+                if other == name or other_aux.get(name_key) != group:
+                    continue
+                var = zone._vars[self._var_pos[other]]
+                if var._values is not None and var._location is not location:
+                    return (
+                        f"Variable {name!r} is a component of {kind} {group!r}, whose "
+                        f"component {other!r} is {var._location.name.lower()} in zone "
+                        f"{zone.title!r}. Assign the whole {kind} with "
+                        f"zone.set_{kind}({group!r}, ...) to change its value location."
+                    )
+        return None
 
     def _drop_group(self, kind: str, name: str) -> None:
         """Remove the auxiliary data that makes variables components of *name*."""
@@ -4517,6 +4590,22 @@ class Dataset:
             problems.extend(
                 zone._problems([zone._vars[i] for i in indices], fmt, precision)
             )
+        # A vector or tensor written whole has its components at one location; one
+        # written in part is written as scalars
+        chosen = set(indices)
+        for kind, found in (("vector", self.vectors), ("tensor", self.tensors)):
+            for group, names in found.items():
+                positions = [self._var_pos[name] for name in names]
+                if not chosen.issuperset(positions):
+                    continue
+                for zone in zones:
+                    problem = _mixed_locations(kind, group, zone, positions)
+                    if problem:
+                        problems.append(
+                            f"{problem} Assign it with zone.set_{kind}(), or unset "
+                            f"it with ds.set_{kind}({group!r}, None) to write its "
+                            "components as scalars."
+                        )
         grid = {self._var_pos[name] for name in self.grid if name in self._var_pos}
         for i in indices:
             holders: dict[int, Zone] = {}
@@ -4916,6 +5005,24 @@ class Dataset:
                 **faces,
                 **common,
             )
+
+
+def _mixed_locations(
+    kind: str, name: str, zone: Zone, positions: Sequence[int]
+) -> str | None:
+    """Return why the components *positions* of a group mix locations in *zone*."""
+    located = {
+        var._name: var._location
+        for var in (zone._vars[i] for i in positions)
+        if var._values is not None
+    }
+    if len(set(located.values())) < 2:
+        return None
+    where = ", ".join(f"{var} {loc.name.lower()}" for var, loc in located.items())
+    return (
+        f"The components of {kind} {name!r} must be at one value location in each "
+        f"zone, zone {zone.title!r} has {where}."
+    )
 
 
 def _rotated(
