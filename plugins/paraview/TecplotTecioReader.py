@@ -141,6 +141,7 @@ Requirements
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 import sys
@@ -175,6 +176,7 @@ from vtkmodules.vtkCommonDataModel import (
     vtkMultiBlockDataSet,
     vtkStructuredGrid,
     vtkUnstructuredGrid,
+    vtkWedge,
 )
 
 # Because ParaView's bundled Python (vtkpython) has its own write-protected
@@ -224,8 +226,37 @@ _VTK_CELL_TYPE: dict[Any, int] = (
     else {}
 )
 
+
+@functools.cache
+def _wedge_order() -> tuple[int, ...] | None:
+    """Return how this VTK numbers the nodes of a Tecplot prism, ``None`` if as Tecplot.
+
+    Tecplot numbers a prism with its first triangle counterclockwise as seen from the
+    second, node ``i + 3`` above node ``i``. VTK 9.7 numbers a wedge the same way;
+    earlier VTK, as its ``vtkWedge`` documentation still says, with the first triangle
+    the other way around (VTK merge request 12988). Asking VTK whether the faces of a
+    wedge in Tecplot's order point out works for development builds too. Asked on
+    first use: the documentation imports the module without VTK.
+
+    Returns:
+        ``(0, 2, 1, 3, 5, 4)``, which turns either order into the other, or ``None``.
+    """
+    wedge = vtkWedge()
+    corners = ((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (0, 1, 1))
+    for i, corner in enumerate(corners):
+        wedge.GetPointIds().SetId(i, i)
+        wedge.GetPoints().InsertPoint(i, corner)
+    center = np.mean(corners, axis=0)
+    face = wedge.GetFace(0)
+    p = np.array([corners[face.GetPointId(k)] for k in range(3)], dtype=float)
+    normal = np.cross(p[1] - p[0], p[2] - p[0])
+    outward = float(np.dot(normal, p.mean(axis=0) - center)) > 0
+    return None if outward else (0, 2, 1, 3, 5, 4)
+
+
 # Maps a FEMIXED cell shape to its VTK cell type. Tecplot and VTK number the nodes of
-# every one of these shapes the same way, a prism being a VTK wedge.
+# every one of these shapes the same way, but a prism (a VTK wedge) before VTK 9.7,
+# see _wedge_order.
 _VTK_SHAPE_TYPE: dict[Any, int] = (
     {
         FeCellShape.BAR: VTK_LINE,
@@ -810,7 +841,14 @@ def _cells_template(zone: _TecioZone, label: str) -> vtkUnstructuredGrid:
             [_VTK_SHAPE_TYPE[shape] for shape in zone.section_shapes], counts
         )
         sizes = np.repeat(widths, counts)
-        connectivity = np.concatenate([m.astype(np.int64).ravel() for m in maps])
+        sections = zip(zone.section_shapes or (), maps, strict=True)
+        wedge = _wedge_order()
+        connectivity = np.concatenate([
+            (m[:, list(wedge)] if wedge and _VTK_SHAPE_TYPE[shape] == VTK_WEDGE else m)
+            .astype(np.int64)
+            .ravel()
+            for shape, m in sections
+        ])
     else:
         cell_type = _VTK_CELL_TYPE.get(zone_type)
         if cell_type is None:

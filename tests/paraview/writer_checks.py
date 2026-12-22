@@ -90,10 +90,14 @@ def _mixed_volume() -> vtkUnstructuredGrid:
         ],
         dtype=np.float64,
     )
+    # A Tecplot prism: a triangle whose normal points to the other, on x=1 then x=2.
+    # VTK before 9.7 numbers a wedge with the triangles the other way around
+    prism = [1, 2, 5, 8, 9, 12]
+    order = Writer._wedge_order()
+    wedge = [prism[i] for i in order] if order else prism
     cells = [
         (VTK_HEXAHEDRON, [0, 1, 2, 3, 4, 5, 6, 7]),
-        # VTK wedge: a triangle whose normal points to the other, on x=1 then x=2
-        (VTK_WEDGE, [1, 2, 5, 8, 9, 12]),
+        (VTK_WEDGE, wedge),
         (VTK_PYRAMID, [4, 5, 6, 7, 10]),
         (VTK_TETRA, [0, 1, 4, 11]),
     ]

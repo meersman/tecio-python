@@ -22,6 +22,7 @@ from vtkmodules.vtkCommonDataModel import (
     VTK_WEDGE,
     vtkCompositeDataSet,
 )
+from vtkmodules.vtkFiltersGeneral import vtkCellValidator
 from vtkmodules.vtkFiltersVerdict import vtkCellSizeFilter
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -299,6 +300,14 @@ def femixed_zone(out: Path) -> None:
         sizes.GetOutput().GetCellData().GetArray("Volume")
     )
     assert (volume > 0).all(), volume
+    # VTK's own check of the faces, whichever wedge order this VTK uses
+    validator = vtkCellValidator()
+    validator.SetInputData(block)
+    validator.Update()
+    states = numpy_support.vtk_to_numpy(
+        validator.GetOutput().GetCellData().GetArray("ValidityState")
+    )
+    assert not states.any(), states
 
 
 @check
