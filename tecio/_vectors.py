@@ -693,7 +693,7 @@ class Tensor:
         """
         if isinstance(key, tuple):
             i, j = key
-            return self._at(i, j)
+            return self._raw(i, j)
         label = key.upper()
         if label in self._parts:
             return self._parts[label]
@@ -701,12 +701,14 @@ class Tensor:
             return self._parts[label[::-1]]
         raise KeyError(key)
 
+    def _raw(self, i: int, j: int) -> Any:
+        """Return component ``T[i, j]`` as it is held."""
+        label = _AXES[i] + _AXES[j]
+        return self._parts[label] if label in self._parts else self._parts[label[::-1]]
+
     def _at(self, i: int, j: int) -> Any:
         """Return component ``T[i, j]`` for an operation, integers as ``float64``."""
-        label = _AXES[i] + _AXES[j]
-        return _real(
-            self._parts[label] if label in self._parts else self._parts[label[::-1]]
-        )
+        return _real(self._raw(i, j))
 
     def _reals(self) -> dict[str, Any]:
         """Return the components by label for an operation, integers as ``float64``."""
@@ -724,7 +726,7 @@ class Tensor:
         """
         n = self.dimension
         rows = [
-            np.stack([np.asarray(self._at(i, j)) for j in range(n)], axis=-1)
+            np.stack([np.asarray(self._raw(i, j)) for j in range(n)], axis=-1)
             for i in range(n)
         ]
         return np.stack(rows, axis=-2)
@@ -768,7 +770,7 @@ class Tensor:
         """
         if self.symmetric:
             return Tensor(self)
-        return self._full(lambda i, j: self._at(j, i))
+        return self._full(lambda i, j: self._raw(j, i))
 
     @property
     def T(self) -> Tensor:  # noqa: N802 - the matrix notation

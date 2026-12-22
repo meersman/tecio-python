@@ -2609,7 +2609,8 @@ class Dataset:
 
         Raises:
             ValueError: If the number of components is not 2 or 3, a variable is
-                listed twice, or is a component of another vector or tensor.
+                listed twice, or is a component of another vector or tensor, or the
+                variables are at different value locations in a zone.
             KeyError: If a variable is not in the dataset.
 
         Example:
@@ -2851,6 +2852,21 @@ class Dataset:
                         f"Variable {var!r} is a component of {other} {held!r}, unset "
                         f"it first with set_{other}({held!r}, None)."
                     )
+        positions = [self._var_pos[var] for var in names.values()]
+        for zone in self._zones:
+            located = {
+                zone._vars[i]._name: zone._vars[i]._location
+                for i in positions
+                if zone._vars[i]._values is not None
+            }
+            if len(set(located.values())) > 1:
+                where = ", ".join(
+                    f"{var} {loc.name.lower()}" for var, loc in located.items()
+                )
+                raise ValueError(
+                    f"The components of {kind} {name!r} must be at one value location "
+                    f"in each zone, zone {zone.title!r} has {where}."
+                )
         self._drop_group(kind, name)
         for label, var in names.items():
             aux = self._var_auxdata(var)

@@ -486,6 +486,33 @@ class TestSetGroupChecks:
         np.testing.assert_array_equal(zone.get_array("x"), np.arange(4.0))
 
 
+class TestDatasetGroupChecks:
+    def test_mixed_locations(self) -> None:
+        ds = Dataset()
+        ds.create_ordered_zone(
+            title="a", data={"x": np.arange(4.0), "u": np.ones(4), "v": np.ones(3)}
+        )
+        with pytest.raises(ValueError, match="zone 'a' has u nodal, v cell_centered"):
+            ds.set_vector("V", ["u", "v"])
+        with pytest.raises(ValueError, match="one value location"):
+            ds.set_tensor("T", ["x", "u", "v"])
+        assert ds.vectors == ds.tensors == {}
+        assert not ds.get_var_auxdata("u")
+
+    def test_passive_and_per_zone(self) -> None:
+        """Locations may differ between zones, and components may be passive."""
+        ds = Dataset()
+        ds.create_ordered_zone(title="a", data={"x": np.arange(4.0), "u": np.ones(4)})
+        ds.create_ordered_zone(
+            title="b",
+            data={"x": np.arange(4.0), "u": np.ones(3), "v": np.ones(3)},
+            locations={"u": "cell", "v": "cell"},
+        )
+        ds.set_vector("V", ["u", "v"])
+        assert ds.vectors == {"V": ("u", "v")}
+        assert ds.zones[1].vector("V").dimension == 2
+
+
 class TestComponentChecks:
     def test_vector_shapes(self) -> None:
         with pytest.raises(
@@ -538,6 +565,14 @@ class TestIntegerComponents:
         np.testing.assert_allclose(tensor.determinant(), [0.0])
         np.testing.assert_allclose(tensor.deviatoric()["XX"], [0.0])
         assert tensor.invariants()[1][0] == 0
+
+    def test_tensor_access_keeps_dtype(self) -> None:
+        parts = [np.arange(3, dtype=np.int32) + k for k in range(4)]
+        tensor = Tensor(parts)
+        assert tensor[0, 1] is tensor["XY"]
+        assert tensor.stack().dtype == np.int32
+        assert tensor.transpose()["YX"].dtype == np.int32
+        np.testing.assert_array_equal(tensor.T["YX"], parts[1])
 
     def test_components_keep_dtype(self) -> None:
         ds, zone = _line()
