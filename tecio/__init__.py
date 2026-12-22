@@ -30,6 +30,7 @@ from ._constants import (
     ZoneType,
 )
 from ._containers import VariableList, ZoneList
+from ._criteria import Criterion, var
 from ._dat_read import TecplotDatReader
 from ._dat_write import TecplotDatWriter
 from ._dataset import Dataset
@@ -211,6 +212,8 @@ __all__ = [
     "Sharing",
     "Vector",
     "Tensor",
+    "Criterion",
+    "var",
     "VECTOR_LABELS",
     "TENSOR_LABELS",
     "rotation_matrix",

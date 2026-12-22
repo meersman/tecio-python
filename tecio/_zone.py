@@ -71,6 +71,7 @@ from ._constants import (
     ZoneType,
 )
 from ._containers import VariableList, select_variable_arrays
+from ._criteria import CellRule
 from ._elements import _FACE_NODES, CELL_SHAPE_DIMENSION, cell_face_neighbors
 from ._located import (
     Located,
@@ -91,6 +92,7 @@ from ._reference import (
     coerce_value,
     parse_value,
 )
+from ._subset import Condition, ordered_to_fe, where_zone
 from ._utils import public_dir
 from ._validate import check_format, check_precision, file_precision, finish
 from ._variable import (
@@ -3543,6 +3545,73 @@ class Zone:
                 memo[key] = cut
             var._values = cut
         return zone
+
+    # -- Filtering ---------------------------------------------------------------------
+
+    def where(self, condition: Condition, cells: CellRule = "all") -> Zone:
+        """Return the part of this zone where *condition* is true.
+
+        Like logical indexing of an array: what does not meet the condition is
+        left out.
+
+        * A finite-element zone keeps the cells that meet it, and the nodes those
+          cells use, renumbered. FEMIXED sections left empty are dropped.
+        * A 1-D ordered zone keeps the points that meet it, and stays ordered. A
+          line through the result joins across the points left out.
+        * A 2-D or 3-D ordered zone has no such part, it would not be ordered. Use
+          :meth:`to_fe` first, or :meth:`isel` for index ranges.
+
+        Args:
+            condition: A :class:`~tecio.Criterion` such as
+                ``tecio.var("Mach") > 1``, a boolean array of the zone's nodes or
+                cells, or a function of the zone that returns one.
+            cells: How a cell meets a nodal condition: ``"all"`` of its nodes
+                meet it, or ``"any"`` of them does.
+
+        Returns:
+            A new zone that belongs to no dataset, with new arrays. Title, solution
+            time, strand, auxiliary data and passive variables are kept. Face
+            neighbors are dropped.
+
+        Raises:
+            TypeError: If the zone is ordered with more than one active axis.
+            ValueError: If nothing meets the condition, a 1-D ordered zone holds
+                cell-centered data, or an array does not fit the zone.
+            NotImplementedError: If the zone is polygonal or polyhedral.
+
+        Example:
+            >>> fast = zone.where(tecio.var("Mach") > 1.0)
+            >>> upper = zone.where((tecio.var("y") >= tecio.var("x")), cells="any")
+        """
+        if cells not in ("all", "any"):
+            raise ValueError(f"cells is 'all' or 'any', got {cells!r}.")
+        zone = where_zone(self, condition, cells)
+        if zone is None:
+            raise ValueError(f"Nothing in zone {self._title!r} meets the condition.")
+        return zone
+
+    def to_fe(self) -> Zone:
+        """Return this ordered zone as a finite-element zone.
+
+        An I zone becomes FELINESEG, an IJ zone FEQUADRILATERAL and an IJK zone
+        FEBRICK, by its axes of more than one node, so an I by 1 by K zone is
+        FEQUADRILATERAL. Nodes and cells are numbered as the ordered zone stores
+        its arrays, I fastest, so a nodal array of the result is the ordered one
+        raveled in Fortran order. Cells keep the orientation of the I, J, K axes.
+
+        Returns:
+            A new zone that belongs to no dataset, with copied arrays. Title,
+            solution time, strand, auxiliary data and passive variables are kept.
+
+        Raises:
+            TypeError: If the zone is not ordered.
+            ValueError: If it has no dimensions yet, or is a single node.
+
+        Example:
+            >>> fe = zone.to_fe()
+            >>> fast = fe.where(tecio.var("Mach") > 1.0)
+        """
+        return ordered_to_fe(self, {})
 
     # -- Copying -----------------------------------------------------------------------
 

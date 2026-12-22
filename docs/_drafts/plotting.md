@@ -164,7 +164,9 @@ crit = (tecio.var("Mach") > 1.2) | (tecio.var("y") >= tecio.var("x"))
 alone. Lines break at blanked points.
 
 **As data, `zone.where(crit)` and `ds.where(crit)`** return new zones from the
-cells that are not blanked:
+cells where `crit` is true, like logical indexing, so `where(~c)` keeps what
+`blank=c` shows. (Implemented; pandas `DataFrame.where` instead keeps the shape
+and fills NaN, xarray's `where(..., drop=True)` is the filtering form.)
 
 - **FE and poly zones:** the kept cells, with node maps renumbered so they keep
   only the nodes those cells use.

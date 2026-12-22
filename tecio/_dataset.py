@@ -67,6 +67,7 @@ from ._constants import (
     ZoneType,
 )
 from ._containers import ZoneList
+from ._criteria import CellRule
 from ._elements import match_cells, match_nodes
 from ._io import _validated_ext
 from ._io import open as tecio_open
@@ -112,6 +113,7 @@ from ._reference import (
     read_rules,
     warn_incompressible,
 )
+from ._subset import Condition, ordered_to_fe, where_zone
 from ._szl_write import TecplotSzlWriter
 from ._utils import public_dir
 from ._validate import check_format, check_precision, file_precision, finish
@@ -4467,6 +4469,77 @@ class Dataset:
             out._replace_zone(
                 index, zone._isel(indexers, indexers_kwargs, squeeze, deep, memo)
             )
+        return out
+
+    def where(
+        self, condition: Condition, *, zones: ZoneKeys = None, cells: CellRule = "all"
+    ) -> Dataset:
+        """Return a dataset of the part of each selected zone where *condition* is true.
+
+        Each zone is filtered as by :meth:`Zone.where`, see there for what each
+        kind of zone keeps. Zones where nothing meets the condition are left out.
+        The arrays are new, so no data is shared between the zones, as
+        :meth:`merge_grids` can restore. The grid, the reference state and the
+        other metadata of the dataset come with the zones.
+
+        Args:
+            condition: A :class:`~tecio.Criterion`, or a function of a zone that
+                returns a boolean array of its nodes or cells.
+            zones: Zones to filter, 0-based indices or titles. Defaults to all.
+            cells: How a cell meets a nodal condition, ``"all"`` or ``"any"`` of
+                its nodes, see :meth:`Zone.where`.
+
+        Returns:
+            The new dataset.
+
+        Raises:
+            TypeError: As :meth:`Zone.where`, for any of the zones.
+            ValueError: As :meth:`Zone.where`, except that nothing meeting the
+                condition only leaves the zone out, or *cells* is not ``"all"`` or
+                ``"any"``.
+            NotImplementedError: As :meth:`Zone.where`.
+
+        Example:
+            >>> wake = ds.where(tecio.var("x") > 1.0, zones=["wake"])
+        """
+        if cells not in ("all", "any"):
+            raise ValueError(f"cells is 'all' or 'any', got {cells!r}.")
+        out = self.select(zones)
+        empty = []
+        for index, zone in enumerate(list(out._zones)):
+            part = where_zone(zone, condition, cells)
+            if part is None:
+                empty.append(index)
+            else:
+                out._replace_zone(index, part)
+        if empty:
+            out.delete_zones(empty)
+        return out
+
+    def to_fe(self, zones: ZoneKeys = None) -> Dataset:
+        """Return a dataset with the selected ordered zones as finite-element zones.
+
+        Each zone is converted as by :meth:`Zone.to_fe`. Zones that share an array
+        share the converted array. Other zones of the selection are kept as they
+        are.
+
+        Args:
+            zones: Zones to take, 0-based indices or titles. Defaults to all.
+
+        Returns:
+            The new dataset.
+
+        Raises:
+            ValueError: As :meth:`Zone.to_fe`, for any of the ordered zones.
+
+        Example:
+            >>> fe = ds.to_fe()
+        """
+        out = self.select(zones)
+        memo: dict[int, npt.NDArray[Any]] = {}
+        for index, zone in enumerate(list(out._zones)):
+            if zone.zone_type is ZoneType.ORDERED:
+                out._replace_zone(index, ordered_to_fe(zone, memo))
         return out
 
     def _reference_aux(self, names: Sequence[str]) -> dict[str, str]:

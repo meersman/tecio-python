@@ -79,7 +79,9 @@
       ~Dataset.set_vector
       ~Dataset.share_connectivity
       ~Dataset.share_variables
+      ~Dataset.to_fe
       ~Dataset.validate
+      ~Dataset.where
       ~Dataset.write
    
    

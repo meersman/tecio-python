@@ -85,7 +85,9 @@
       ~Zone.share_variables
       ~Zone.tensor
       ~Zone.to_dict
+      ~Zone.to_fe
       ~Zone.validate
       ~Zone.vector
+      ~Zone.where
    
    

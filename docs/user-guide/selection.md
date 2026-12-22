@@ -57,6 +57,40 @@ A slice is specified in terms of node indices.
   boundary needs them set again. The nondimensional state of the data comes along.
   Ordered zones have no connectivity to cut.
 
+## Filtering by value
+
+{func}`tecio.var` names a variable to compare with a number or another variable.
+The comparisons combine with `&` (and), `|` (or) and `~` (not) into a
+{class}`~tecio.Criterion`, which holds names rather than arrays, so one
+criterion applies to every zone. Put each comparison in parentheses.
+
+```python
+from tecio import var
+
+crit = (var("Mach") > 1.2) | (var("y") >= var("x"))
+mask = crit.mask(zone)  # a boolean array of the zone's nodes or cells
+```
+
+{meth}`~tecio.Zone.where` keeps the part of a zone where a criterion is true,
+like logical indexing of an array. {meth}`~tecio.Dataset.where` does it for
+every zone and leaves out zones where nothing is.
+
+```python
+fast = ds.where(var("Mach") > 1.0)
+```
+
+- A finite-element zone keeps the cells that meet the criterion and the nodes
+  they use. A cell meets a nodal criterion when all its nodes do, or any of them
+  with `cells="any"`.
+- A 1-D ordered zone keeps the points that meet it, in one ordered zone.
+- A 2-D or 3-D ordered zone has no filtered form that stays ordered. Convert it
+  with {meth}`~tecio.Zone.to_fe` first, or cut index ranges with `isel`.
+  `to_fe` makes FELINESEG, FEQUADRILATERAL or FEBRICK cells, numbered as the
+  ordered arrays are stored.
+- `nan` compares as in NumPy, false except for `!=`, and a variable that is
+  passive in a zone counts as `nan`.
+- Polygonal and polyhedral zones cannot be filtered yet.
+
 ## Combining
 
 ```python
@@ -107,7 +141,8 @@ arrays.
 
 ## Scope of selection
 
-`isel` is an index-space operation on ordered zones. It does not intersect
+`isel` is an index-space operation on ordered zones, and `where` keeps cells
+or points as they are. It does not intersect
 a mesh with an arbitrary geometric plane, extract an isosurface, or
 interpolate onto another grid. Such geometric operations require additional
 numerical algorithms. The current dataset API does not present them as
