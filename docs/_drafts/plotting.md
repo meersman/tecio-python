@@ -163,18 +163,12 @@ crit = (tecio.var("Mach") > 1.2) | (tecio.var("y") >= tecio.var("x"))
 **In a plot, `blank=`** hides the matching cells or points and leaves the data
 alone. Lines break at blanked points.
 
-**As data, `zone.where(crit)` and `ds.where(crit)`** return new zones from the
-cells where `crit` is true, like logical indexing, so `where(~c)` keeps what
-`blank=c` shows. (Implemented; pandas `DataFrame.where` instead keeps the shape
-and fills NaN, xarray's `where(..., drop=True)` is the filtering form.)
-
-- **FE and poly zones:** the kept cells, with node maps renumbered so they keep
-  only the nodes those cells use.
-- **1-D ordered zones:** one zone of the kept points, like logical indexing. A
-  plot of it joins across the removed points; use `blank=` to show the gaps.
-- **2-D and 3-D ordered zones:** an error. Convert first with a new
-  `zone.to_fe()` (I, IJ, IJK zones to FELINESEG, FEQUADRILATERAL, FEBRICK), or
-  cut index ranges with `Zone.isel`.
+**As data, `zone.where(crit, other=nan, drop=False)`** (implemented) works as
+in xarray: values where `crit` is false become NaN; grid variables of surface and
+volume zones keep their values. `drop=True` drops ordered I/J/K indices where
+nothing is kept, or FE cells. So `blank=c` in a plot is plotting `where(~c)`;
+matplotlib skips NaN in lines and structured contours, and unstructured plots
+mask the triangles that touch NaN.
 
 **Plot-side thinning:** `stride=` or `max_points=` for scatter and vector
 plots.

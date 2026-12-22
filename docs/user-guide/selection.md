@@ -71,25 +71,38 @@ crit = (var("Mach") > 1.2) | (var("y") >= var("x"))
 mask = crit.mask(zone)  # a boolean array of the zone's nodes or cells
 ```
 
-{meth}`~tecio.Zone.where` keeps the part of a zone where a criterion is true,
-like logical indexing of an array. {meth}`~tecio.Dataset.where` does it for
-every zone and leaves out zones where nothing is.
+{meth}`~tecio.Zone.where` works as in xarray: the zone keeps its shape, and
+values where the criterion is false become NaN, or the value given as `other`,
+which a plot leaves out. {meth}`~tecio.Dataset.where` does it for every zone.
 
 ```python
 fast = ds.where(var("Mach") > 1.0)
 ```
 
-- A finite-element zone keeps the cells that meet the criterion and the nodes
-  they use. A cell meets a nodal criterion when all its nodes do, or any of them
-  with `cells="any"`.
-- A 1-D ordered zone keeps the points that meet it, in one ordered zone.
-- A 2-D or 3-D ordered zone has no filtered form that stays ordered. Convert it
-  with {meth}`~tecio.Zone.to_fe` first, or cut index ranges with `isel`.
-  `to_fe` makes FELINESEG, FEQUADRILATERAL or FEBRICK cells, numbered as the
-  ordered arrays are stored.
+- Nodal variables are filled at the nodes that fail. Cell-centered ones are
+  filled at the cells that fail: a cell meets a nodal criterion when all its
+  nodes do, or any of them with `cells="any"`. A node meets a cell-centered
+  criterion when any cell around it does.
+- The grid variables of a surface or volume zone keep their values, since a plot
+  needs finite coordinates. A line zone fills them too, so a line plot breaks
+  there.
+- Integer variables become floating point to hold NaN.
 - `nan` compares as in NumPy, false except for `!=`, and a variable that is
   passive in a zone counts as `nan`.
-- Polygonal and polyhedral zones cannot be filtered yet.
+
+With `drop=True` what fails is cut away, and what remains is still filled:
+
+- An ordered zone drops each I, J or K index where nothing is kept, as xarray
+  drops labels, and stays ordered. A 1-D zone keeps the points that meet the
+  criterion. Cell-centered data has no values between nodes that were not
+  neighbors, so dropping indices between kept ones raises for it.
+- A finite-element zone keeps the cells that meet the criterion and the nodes
+  they use. Polygonal and polyhedral zones cannot drop cells yet.
+- {meth}`~tecio.Dataset.where` leaves out zones where nothing is kept.
+
+{meth}`~tecio.Zone.to_fe` makes an ordered zone a FELINESEG, FEQUADRILATERAL or
+FEBRICK zone, numbered as the ordered arrays are stored, for cells to be dropped
+one by one.
 
 ## Combining
 
@@ -141,8 +154,8 @@ arrays.
 
 ## Scope of selection
 
-`isel` is an index-space operation on ordered zones, and `where` keeps cells
-or points as they are. It does not intersect
+`isel` is an index-space operation on ordered zones, and `where` fills or
+drops values as they are. It does not intersect
 a mesh with an arbitrary geometric plane, extract an isosurface, or
 interpolate onto another grid. Such geometric operations require additional
 numerical algorithms. The current dataset API does not present them as

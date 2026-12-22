@@ -4472,20 +4472,28 @@ class Dataset:
         return out
 
     def where(
-        self, condition: Condition, *, zones: ZoneKeys = None, cells: CellRule = "all"
+        self,
+        condition: Condition,
+        other: Any = np.nan,
+        *,
+        drop: bool = False,
+        zones: ZoneKeys = None,
+        cells: CellRule = "all",
     ) -> Dataset:
-        """Return a dataset of the part of each selected zone where *condition* is true.
+        """Return a dataset of the selected zones with *other* where *condition* is false.
 
-        Each zone is filtered as by :meth:`Zone.where`, see there for what each
-        kind of zone keeps. Zones where nothing meets the condition are left out.
-        The arrays are new, so no data is shared between the zones, as
-        :meth:`merge_grids` can restore. The grid, the reference state and the
-        other metadata of the dataset come with the zones.
+        Each zone is filtered as by :meth:`Zone.where`, see there for what is
+        filled and what ``drop=True`` cuts away. With ``drop=True``, zones where
+        nothing meets the condition are left out. Arrays that change are new, so
+        they are no longer shared between zones. The grid, the reference state
+        and the other metadata of the dataset come with the zones.
 
         Args:
             condition: A :class:`~tecio.Criterion`, or a function of a zone that
                 returns a boolean array of its nodes or cells.
-            zones: Zones to filter, 0-based indices or titles. Defaults to all.
+            other: The value where the condition is false, ``nan`` by default.
+            drop: Cut away what is not kept instead of filling it.
+            zones: Zones to take, 0-based indices or titles. Defaults to all.
             cells: How a cell meets a nodal condition, ``"all"`` or ``"any"`` of
                 its nodes, see :meth:`Zone.where`.
 
@@ -4493,21 +4501,21 @@ class Dataset:
             The new dataset.
 
         Raises:
-            TypeError: As :meth:`Zone.where`, for any of the zones.
             ValueError: As :meth:`Zone.where`, except that nothing meeting the
                 condition only leaves the zone out, or *cells* is not ``"all"`` or
                 ``"any"``.
             NotImplementedError: As :meth:`Zone.where`.
 
         Example:
-            >>> wake = ds.where(tecio.var("x") > 1.0, zones=["wake"])
+            >>> shock = ds.where(tecio.var("Mach") > 1.0)
+            >>> wake = ds.where(tecio.var("x") > 1.0, drop=True, zones=["wake"])
         """
         if cells not in ("all", "any"):
             raise ValueError(f"cells is 'all' or 'any', got {cells!r}.")
         out = self.select(zones)
         empty = []
         for index, zone in enumerate(list(out._zones)):
-            part = where_zone(zone, condition, cells)
+            part = where_zone(zone, condition, cells, other, drop)
             if part is None:
                 empty.append(index)
             else:

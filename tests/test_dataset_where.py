@@ -311,30 +311,84 @@ class TestToFE:
 
 
 class TestWhere:
-    """``where`` keeps what meets a condition, like logical indexing."""
+    """``where`` fills what fails a condition with NaN, or drops it."""
 
-    def test_fe_cells(self, ext: str, output_path: Callable) -> None:
-        """An FE zone keeps the cells that meet the condition and their nodes.
+    def test_fill(self) -> None:
+        """By default a zone keeps its shape, values that fail become NaN.
+
+        Demonstrates:
+        - Nodal values fill at the nodes, cell values at the cells by the rule
+        - The grid of a surface or volume zone keeps its values, a plot needs it
+        - Integers become floats for NaN, keep their type for a fitting ``other``
+        - Arrays that do not change are not copied
+        """
+        ds = _block((4, 3, 1))
+        zone = ds.zones[0]
+        zone["n"] = np.arange(12, dtype=np.int16).reshape(4, 3)
+        zone["q"] = np.ones((4, 3))
+        out = ds.where(var("x") <= 1.5).zones[0]
+        assert out.dimensions == (4, 3, 1)
+        np.testing.assert_array_equal(out["x"], zone["x"])  # grid kept
+        assert np.isnan(out["n"][2:]).all() and not np.isnan(out["n"][:2]).any()
+        assert out["n"].dtype == np.float64
+        assert np.isnan(out["c"][1:]).all() and not np.isnan(out["c"][0]).any()
+        assert zone.where(var("x") <= 1.5, -1)["n"].dtype == np.int16
+        assert np.shares_memory(zone.where(var("x") >= 0)["q"], zone["q"])
+
+        # A cell condition keeps the nodes of the cells that meet it
+        out = zone.where(var("c") < 1)
+        assert not np.isnan(out["q"][:2]).any() and np.isnan(out["q"][2:]).all()
+
+        # A line fills its coordinates too, so a plot of it breaks
+        line = Zone("l", data={"x": np.arange(5.0), "y": np.arange(5.0)})
+        out = line.where(var("y") != 2)
+        np.testing.assert_array_equal(np.isnan(out["x"]), [0, 0, 1, 0, 0])
+
+    def test_fill_any_zone(self) -> None:
+        """Filling works for every zone type, polygons included.
+
+        Demonstrates:
+        - Nothing that meets the condition still gives a zone, all NaN
+        """
+        poly = Zone(
+            "poly",
+            "FEPOLYGON",
+            data={"x": np.arange(3.0), "p": np.arange(3.0)},
+            face_nodes=[0, 1, 1, 2, 2, 0],
+            face_left_elements=[0, 0, 0],
+            face_right_elements=[-1, -1, -1],
+        )
+        out = poly.where(var("p") > 0)
+        np.testing.assert_array_equal(np.isnan(out["p"]), [1, 0, 0])
+        assert np.isnan(poly.where(var("p") > 9)["p"]).all()
+        with pytest.raises(NotImplementedError, match="cell-centered condition"):
+            poly.where(lambda z: np.array([True]))
+        with pytest.raises(NotImplementedError, match="FEPOLYGON"):
+            poly.where(var("p") > 0, drop=True)
+
+    def test_drop_fe_cells(self, ext: str, output_path: Callable) -> None:
+        """``drop=True`` keeps the cells of an FE zone that meet the condition.
 
         Demonstrates:
         - A nodal condition counts for a cell when all its nodes meet it, or any
-          with ``cells="any"``
+          with ``cells="any"``, whose failing nodes are then filled
         - Cell-centered conditions, mixed ones, arrays and functions
         - The nodes are renumbered and the arrays follow
         """
         zone = _block().zones[0].to_fe()  # cells at I = 0, 1, 2
-        kept = zone.where(var("x") <= 1.5)
+        zone["p"] = zone["x"] * 1.0
+        kept = zone.where(var("x") <= 1.5, drop=True)
         assert kept.num_elements == 2 and kept.num_nodes == 12
         assert kept.node_map.max() == 11 and kept["x"].max() == 1.0
         np.testing.assert_array_equal(kept["c"], [0.0, 0.0])
         np.testing.assert_allclose(_hex_volumes(kept), 6.0)
-        assert zone.where(var("x") <= 1.5, cells="any").num_elements == 4
-        assert zone.where(var("c") >= 2).num_elements == 2
-        assert (
-            zone.where((var("c") < 2) & (var("z") > 0), cells="any").num_elements == 4
-        )
-        assert zone.where(np.asarray(zone["c"]) == 1).num_elements == 2
-        assert zone.where(lambda z: z["x"] > 0).num_elements == 4  # nodal, all nodes
+        some = zone.where(var("x") <= 1.5, drop=True, cells="any")
+        assert some.num_elements == 4 and np.isnan(some["p"]).sum() == 6
+        assert zone.where(var("c") >= 2, drop=True).num_elements == 2
+        crit = (var("c") < 2) & (var("z") > 0)
+        assert zone.where(crit, drop=True, cells="any").num_elements == 4
+        assert zone.where(np.asarray(zone["c"]) == 1, drop=True).num_elements == 2
+        assert zone.where(lambda z: z["x"] > 0, drop=True).num_elements == 4
 
         ds = Dataset()
         ds.zones.append(kept)
@@ -342,7 +396,7 @@ class TestWhere:
         ds.write(path)
         assert Dataset(path).zones[0].num_elements == 2
 
-    def test_femixed_sections(self) -> None:
+    def test_drop_femixed_sections(self) -> None:
         """A FEMIXED zone keeps its sections that still have cells.
 
         Demonstrates:
@@ -355,82 +409,101 @@ class TestWhere:
             cell_shapes=["TRIANGLE", "QUADRILATERAL"],
             node_maps=[[[0, 1, 2], [1, 3, 2]], [[2, 3, 5, 4]]],
         )
-        kept = zone.where(var("x") >= 2)
+        kept = zone.where(var("x") >= 2, drop=True)
         assert kept.section_shapes == (FeCellShape.QUADRILATERAL,)
         assert [m.tolist() for m in kept.node_maps or ()] == [[[0, 1, 3, 2]]]
         np.testing.assert_array_equal(kept["x"], [2.0, 3.0, 4.0, 5.0])
-        both = zone.where(var("x") >= 3, cells="any")
+        both = zone.where(var("x") >= 3, drop=True, cells="any")
         assert both.section_num_elements == (1, 1) and both.num_nodes == 5
 
-    def test_lines(self) -> None:
+    def test_drop_lines(self) -> None:
         """A 1-D ordered zone keeps its points in one ordered zone.
 
         Demonstrates:
         - Points left out in the middle leave one zone, not one per run
         - The active axis is kept, a J line stays a J line
-        - Cell-centered data has no meaning once points go, it raises
+        - Cell-centered data has no values once points between go, it raises
         """
         ds = Dataset()
         zone = ds.create_ordered_zone(
             data={"t": np.arange(10.0), "y": np.arange(10.0) ** 2}
         )
         gaps = ~((var("t") >= 3) & (var("t") <= 4)) & (var("t") != 7)
-        kept = zone.where(gaps)
+        kept = zone.where(gaps, drop=True)
         assert kept.dimensions == (7, 1, 1)
         np.testing.assert_array_equal(kept["t"], [0, 1, 2, 5, 6, 8, 9])
         np.testing.assert_array_equal(kept["y"], np.square([0, 1, 2, 5, 6, 8, 9]))
         assert zone.dimensions == (10, 1, 1)
 
         column = Zone("j", data={"t": np.arange(4.0).reshape(1, 4)})
-        assert column.where(var("t") > 1).dimensions == (1, 2, 1)
+        assert column.where(var("t") > 1, drop=True).dimensions == (1, 2, 1)
         zone["s"] = zone["t"].as_cell_centered()
         with pytest.raises(ValueError, match="cell-centered variables"):
-            zone.where(var("t") > 1)
+            zone.where(gaps, drop=True)
+        assert zone.where(var("t") > 5, drop=True).dimensions == (4, 1, 1)
 
-    def test_dataset(self) -> None:
-        """``Dataset.where`` filters every selected zone and leaves out empty ones.
+    def test_drop_structured(self) -> None:
+        """An IJ zone drops the I and J indices where nothing is kept.
 
         Demonstrates:
+        - As xarray drops labels: the zone stays ordered, what is left is filled
+        - A cell condition keeps the nodes of the kept cells
+        - An axis cut to one node keeps that node
+        """
+        ds = _block((5, 4, 1))
+        zone = ds.zones[0]
+        zone["p"] = zone["x"] + zone["y"] / 2  # i + j
+        band = zone.where(
+            (var("x") >= 1) & (var("x") <= 2) & (var("y") <= 2), drop=True
+        )
+        assert band.zone_type is ZoneType.ORDERED and band.dimensions == (2, 2, 1)
+        np.testing.assert_array_equal(band["x"][:, 0], [1.0, 2.0])
+        np.testing.assert_array_equal(band["c"], [[1.0]])
+
+        diagonal = zone.where(var("p") == 2, drop=True)  # (2, 0), (1, 1) and (0, 2)
+        assert diagonal.dimensions == (3, 3, 1)
+        assert np.isnan(diagonal["p"]).sum() == 6
+
+        cell = zone.where(var("c") == 3, drop=True)
+        assert cell.dimensions == (2, 4, 1)
+        np.testing.assert_array_equal(cell["c"].ravel(), [3.0, 3.0, 3.0])
+        assert zone.where(var("x") == 4, drop=True).dimensions == (1, 4, 1)
+        with pytest.raises(ValueError, match="cell-centered variables"):
+            zone.where((var("x") == 0) | (var("x") == 4), drop=True)
+
+    def test_dataset(self) -> None:
+        """``Dataset.where`` filters every selected zone.
+
+        Demonstrates:
+        - Filling keeps every zone, dropping leaves out empty ones
         - Metadata of the dataset comes with the zones
-        - A zone where nothing meets the condition raises on its own
+        - A zone where nothing meets the condition raises on its own with drop
         """
         ds = Dataset()
         for n, shift in enumerate((0.0, 100.0)):
-            ds.create_ordered_zone(title=f"z{n}", data={"x": np.arange(5.0) + shift})
-        ds.units["x"] = "m"
-        out = ds.where(var("x") < 50)
+            ds.create_ordered_zone(
+                title=f"z{n}", data={"t": np.arange(5.0) + shift, "p": np.ones(5)}
+            )
+        ds.units["t"] = "s"
+        assert ds.where(var("t") < 50).num_zones == 2
+        out = ds.where(var("t") < 50, drop=True)
         assert [z.title for z in out.zones] == ["z0"]
-        assert dict(out.units) == {"x": "m"}
-        assert ds.where(var("x") > 2, zones=["z1"]).zones[0].num_nodes == 5
+        assert dict(out.units) == {"t": "s"}
+        assert ds.where(var("t") > 2, drop=True, zones=["z1"]).zones[0].num_nodes == 5
         with pytest.raises(ValueError, match="Nothing in zone 'z1'"):
-            ds.zones["z1"].where(var("x") < 50)
+            ds.zones["z1"].where(var("t") < 50, drop=True)
 
     def test_refusals(self) -> None:
-        """Zones with no filtered form raise, with the way out.
+        """Mistakes raise with what fits.
 
         Demonstrates:
-        - A 2-D or 3-D ordered zone points to ``to_fe`` and ``isel``
-        - Polygonal and polyhedral zones are not supported yet
         - An array of the wrong shape names the zone's shapes
         """
-        block = _block().zones[0]
-        with pytest.raises(TypeError, match=r"to_fe\(\)"):
-            block.where(var("x") > 1)
-        fe = block.to_fe()
+        fe = _block().zones[0].to_fe()
         with pytest.raises(ValueError, match="does not fit"):
             fe.where(np.ones(3, dtype=bool))
         with pytest.raises(ValueError, match="'all' or 'any'"):
             fe.where(var("x") > 1, cells="most")  # type: ignore[arg-type]
-        poly = Zone(
-            "poly",
-            "FEPOLYGON",
-            data={"x": np.arange(3.0)},
-            face_nodes=[0, 1, 1, 2, 2, 0],
-            face_left_elements=[0, 0, 0],
-            face_right_elements=[-1, -1, -1],
-        )
-        with pytest.raises(NotImplementedError, match="FEPOLYGON"):
-            poly.where(var("x") > 0)
         assert tecio.Criterion.__hash__ is None
 
 

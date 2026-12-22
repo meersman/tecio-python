@@ -3548,44 +3548,64 @@ class Zone:
 
     # -- Filtering ---------------------------------------------------------------------
 
-    def where(self, condition: Condition, cells: CellRule = "all") -> Zone:
-        """Return the part of this zone where *condition* is true.
+    def where(
+        self,
+        condition: Condition,
+        other: Any = np.nan,
+        *,
+        drop: bool = False,
+        cells: CellRule = "all",
+    ) -> Zone:
+        """Return this zone with *other* wherever *condition* is false.
 
-        Like logical indexing of an array: what does not meet the condition is
-        left out.
+        As :meth:`xarray.DataArray.where`: the zone keeps its shape and
+        connectivity, and the values that do not meet the condition become
+        *other*, ``nan`` by default, which a plot leaves out. Integer variables
+        become floating point to hold ``nan``. In a zone of surface or volume
+        cells the grid variables keep their values, as xarray keeps coordinates,
+        since a plot needs finite coordinates. A line zone fills them too, so a
+        line plot breaks there.
 
-        * A finite-element zone keeps the cells that meet it, and the nodes those
-          cells use, renumbered. FEMIXED sections left empty are dropped.
-        * A 1-D ordered zone keeps the points that meet it, and stays ordered. A
-          line through the result joins across the points left out.
-        * A 2-D or 3-D ordered zone has no such part, it would not be ordered. Use
-          :meth:`to_fe` first, or :meth:`isel` for index ranges.
+        With ``drop=True`` what is not kept is cut away, and what is left of it
+        is still filled:
+
+        * An ordered zone drops each I, J or K index at which nothing is kept,
+          and stays ordered. A 1-D zone so keeps the points that meet the
+          condition. Cell-centered data has no values between nodes that were not
+          neighbors, so dropping indices between kept ones raises for it.
+        * A finite-element zone keeps the cells that meet the condition, and the
+          nodes those cells use, renumbered. FEMIXED sections left empty are
+          dropped, face neighbors too.
 
         Args:
             condition: A :class:`~tecio.Criterion` such as
                 ``tecio.var("Mach") > 1``, a boolean array of the zone's nodes or
                 cells, or a function of the zone that returns one.
+            other: The value where the condition is false.
+            drop: Cut away what is not kept instead of filling it.
             cells: How a cell meets a nodal condition: ``"all"`` of its nodes
-                meet it, or ``"any"`` of them does.
+                meet it, or ``"any"`` of them does. A node meets a cell-centered
+                condition when any cell around it does.
 
         Returns:
-            A new zone that belongs to no dataset, with new arrays. Title, solution
-            time, strand, auxiliary data and passive variables are kept. Face
-            neighbors are dropped.
+            A new zone that belongs to no dataset. Arrays that change are new,
+            the others are those of this zone. Title, solution time, strand,
+            auxiliary data and passive variables are kept.
 
         Raises:
-            TypeError: If the zone is ordered with more than one active axis.
-            ValueError: If nothing meets the condition, a 1-D ordered zone holds
-                cell-centered data, or an array does not fit the zone.
-            NotImplementedError: If the zone is polygonal or polyhedral.
+            ValueError: If ``drop=True`` and nothing meets the condition, cell
+                data would lose its cells, *cells* is not ``"all"`` or ``"any"``,
+                or an array does not fit the zone.
+            NotImplementedError: If cells of a polygonal or polyhedral zone are
+                dropped, or its nodes and cells must be told from one another.
 
         Example:
             >>> fast = zone.where(tecio.var("Mach") > 1.0)
-            >>> upper = zone.where((tecio.var("y") >= tecio.var("x")), cells="any")
+            >>> upper = zone.where(tecio.var("y") >= tecio.var("x"), drop=True)
         """
         if cells not in ("all", "any"):
             raise ValueError(f"cells is 'all' or 'any', got {cells!r}.")
-        zone = where_zone(self, condition, cells)
+        zone = where_zone(self, condition, cells, other, drop)
         if zone is None:
             raise ValueError(f"Nothing in zone {self._title!r} meets the condition.")
         return zone
@@ -3609,7 +3629,7 @@ class Zone:
 
         Example:
             >>> fe = zone.to_fe()
-            >>> fast = fe.where(tecio.var("Mach") > 1.0)
+            >>> fast = fe.where(tecio.var("Mach") > 1.0, drop=True)
         """
         return ordered_to_fe(self, {})
 

@@ -1,4 +1,4 @@
-"""Zones made from part of a zone: filtered by a criterion, or ordered made FE."""
+"""Zones made from part of a zone: filtered by a condition, or ordered made FE."""
 
 from __future__ import annotations
 
@@ -40,155 +40,286 @@ _CORNERS = {
 }
 
 
-def _mask(
-    zone: Zone, condition: Condition, location: ValueLocation, cells: CellRule
-) -> Mask:
-    """Return *condition* in *zone* as a boolean array at *location*.
+class _Keep:
+    """What a condition keeps of a zone, at the nodes and at the cells.
+
+    The other location is worked out when asked: a cell is kept when all or any of
+    its nodes are (*cells*), a node when any cell around it is, so a kept cell
+    keeps all its nodes. *cut* indexes both, after a zone is cut to the part kept.
+    """
+
+    def __init__(
+        self, zone: Zone, values: Mask, at: ValueLocation, cells: CellRule
+    ) -> None:
+        self._zone = zone
+        self._masks: dict[ValueLocation, Mask] = {at: values}
+        self._cells = cells
+        self.at = at
+        self.cut: dict[ValueLocation, Any] = {}
+
+    def full(self, location: ValueLocation) -> Mask:
+        """Return the mask of the whole zone at *location*."""
+        found = self._masks.get(location)
+        if found is None:
+            source = self._masks[self.at]
+            if location is ValueLocation.CELL_CENTERED:
+                found = cell_mask(self._zone, source, self._cells)
+            else:
+                found = _node_mask(self._zone, source)
+            self._masks[location] = found
+        return found
+
+    def __call__(self, location: ValueLocation) -> Mask:
+        """Return the mask at *location* of the part kept."""
+        values = self.full(location)
+        index = self.cut.get(location)
+        return values if index is None else index(values)
+
+
+def _keep(zone: Zone, condition: Condition, cells: CellRule) -> _Keep:
+    """Return what *condition* keeps of *zone*.
 
     Raises:
-        ValueError: If the array does not fit the zone at either location, or a
-            nodal one is asked of a cell-centered one.
+        ValueError: If an array does not fit the zone.
     """
     if isinstance(condition, Criterion):
-        return condition.mask(zone, location, cells)
+        values, at = condition._evaluate(zone, cells)
+        return _Keep(zone, values, at, cells)
     found = condition(zone) if callable(condition) else condition
     at = getattr(found, "location", None)
     values = np.asarray(found, dtype=bool)
     nodal, cell = tuple(zone.shape), tuple(zone.cell_shape)
     if at is None:
-        if values.shape == (nodal if location is ValueLocation.NODAL else cell):
-            at = location
-        elif values.shape in (nodal, cell):
-            at = ValueLocation.NODAL if values.shape == nodal else location
+        if values.shape == nodal:
+            at = ValueLocation.NODAL
+        elif values.shape == cell:
+            at = ValueLocation.CELL_CENTERED
         else:
             raise ValueError(
                 f"A mask of shape {values.shape} does not fit zone {zone.title!r}, "
                 f"its nodal arrays are {nodal} and its cell arrays {cell}."
             )
-    if at is location:
-        return values
-    if location is ValueLocation.NODAL:
-        raise ValueError(
-            f"The condition is cell-centered in zone {zone.title!r}, it has no "
-            "value at the nodes."
-        )
-    return cell_mask(zone, values, cells)
+    return _Keep(zone, values, at, cells)
 
 
-def where_zone(zone: Zone, condition: Condition, cells: CellRule) -> Zone | None:
-    """Return the part of *zone* where *condition* is true, ``None`` if none is.
+def _node_mask(zone: Zone, kept: Mask) -> Mask:
+    """Return the nodes of the cells *kept* of *zone*.
 
     Raises:
-        TypeError: If the zone is ordered with more than one active axis.
-        NotImplementedError: If the zone is polygonal or polyhedral.
-        ValueError: If a 1-D ordered zone holds cell-centered data, or the
-            condition does not fit the zone.
+        NotImplementedError: For a polyhedral or polygonal zone.
+        ValueError: If a classic FE zone has no node map yet.
     """
     zone_type = zone.zone_type
     if zone_type is ZoneType.ORDERED:
-        if len(zone.active_axes) > 1:
-            raise TypeError(
-                f"Zone {zone.title!r} is ordered with {len(zone.active_axes)} axes, "
-                "filtering cells would break its I, J, K structure. Make it a "
-                "finite-element zone first with to_fe(), or cut index ranges with "
-                "isel()."
+        nodes = np.zeros(zone.shape, dtype=bool)
+        if nodes.size == 1:
+            nodes[...] = kept.any()
+            return nodes
+        for corner in np.ndindex(*(2,) * nodes.ndim):
+            index = tuple(
+                slice(step, n - 1 + step)
+                for step, n in zip(corner, nodes.shape, strict=True)
             )
-        return _where_line(zone, condition)
+            nodes[index] |= kept
+        return nodes
     if zone_type in (ZoneType.FEPOLYGON, ZoneType.FEPOLYHEDRON):
         raise NotImplementedError(
-            f"Filtering {zone_type.name} zone {zone.title!r} is not supported yet."
+            f"The nodes of {zone_type.name} zone {zone.title!r} cannot be told from "
+            "a cell-centered condition yet, use nodal variables."
         )
-    keep = _mask(zone, condition, ValueLocation.CELL_CENTERED, cells)
-    if not keep.any():
-        return None
+    nodes = np.zeros(zone.num_nodes, dtype=bool)
     if zone_type is ZoneType.FEMIXED:
-        return _where_sections(zone, keep)
+        maps = zone.node_maps or ()
+        parts = np.split(kept, np.cumsum([len(m) for m in maps])[:-1])
+        for node_map, part in zip(maps, parts, strict=True):
+            nodes[node_map[part]] = True
+        return nodes
     node_map = zone.node_map
     if node_map is None:
         raise ValueError(f"Zone {zone.title!r} has no node map yet.")
-    nodes, new_map = np.unique(node_map[keep], return_inverse=True)
-    new_map = new_map.reshape(-1, node_map.shape[1]).astype(node_map.dtype)
-    return _rebuild(zone, zone_type, nodes, keep, _node_map(new_map, len(nodes)))
+    nodes[node_map[kept]] = True
+    return nodes
 
 
-def _where_sections(zone: Zone, keep: Mask) -> Zone:
-    """Return the cells *keep* of FEMIXED *zone*, dropping sections left empty."""
+def where_zone(
+    zone: Zone, condition: Condition, cells: CellRule, other: Any, drop: bool
+) -> Zone | None:
+    """Return *zone* where *condition* is true, *other* elsewhere.
+
+    With *drop*, what is not kept is cut away first, see :meth:`Zone.where`, and
+    ``None`` is returned if nothing is kept.
+
+    Raises:
+        NotImplementedError: If a polygonal or polyhedral zone is cut, or its other
+            location is needed.
+        ValueError: If an ordered zone with cell-centered data is cut out of
+            order, or the condition does not fit the zone.
+    """
+    keep = _keep(zone, condition, cells)
+    if not drop:
+        return _filled(_detached(zone), zone, keep, other)
+    zone_type = zone.zone_type
+    if zone_type is ZoneType.ORDERED:
+        cut = _cut_ordered(zone, keep)
+    elif zone_type in (ZoneType.FEPOLYGON, ZoneType.FEPOLYHEDRON):
+        raise NotImplementedError(
+            f"Dropping cells of {zone_type.name} zone {zone.title!r} is not "
+            "supported yet, fill them with drop=False."
+        )
+    else:
+        cut = _cut_fe(zone, keep)
+    return None if cut is None else _filled(cut, zone, keep, other)
+
+
+def _filled(new: Zone, zone: Zone, keep: _Keep, other: Any) -> Zone:
+    """Return *new*, a part of *zone*, with *other* where *keep* is false.
+
+    The grid of a zone of surface or volume cells keeps its values, a plot needs
+    finite coordinates. A line breaks where its coordinates are *other*.
+    """
+    grid = zone._grid_names() if new.cell_dimension > 1 else set()
+    for var in new._vars:
+        values = var._values
+        if values is None or var._name in grid:
+            continue
+        kept = keep(var.value_location)
+        if kept.all():
+            continue
+        filled = np.where(kept.reshape(values.shape), values, other)
+        carry_state(values, filled)
+        var._values = filled
+    return new
+
+
+def _cut_fe(zone: Zone, keep: _Keep) -> Zone | None:
+    """Return the cells *keep* keeps of FE or FEMIXED *zone*, ``None`` if none.
+
+    Raises:
+        ValueError: If a classic FE zone has no node map yet.
+    """
+    kept = keep.full(ValueLocation.CELL_CENTERED)
+    if not kept.any():
+        return None
+    if zone.zone_type is ZoneType.FEMIXED:
+        nodes, conn = _cut_sections(zone, kept)
+    else:
+        node_map = zone.node_map
+        if node_map is None:
+            raise ValueError(f"Zone {zone.title!r} has no node map yet.")
+        nodes, new_map = np.unique(node_map[kept], return_inverse=True)
+        new_map = new_map.reshape(-1, node_map.shape[1]).astype(node_map.dtype)
+        conn = _node_map(new_map, len(nodes))
+    keep.cut = {
+        ValueLocation.NODAL: lambda values: values[nodes],
+        ValueLocation.CELL_CENTERED: lambda values: values[kept],
+    }
+    new = _detached(zone)
+    new._dims = None
+    new._sizes = None
+    new._conn = conn  # face neighbors no longer apply
+    for var in new._vars:
+        if var._values is not None:
+            nodal = var.value_location is ValueLocation.NODAL
+            var._values = _taken(var._values, nodes if nodal else kept)
+    return new
+
+
+def _cut_sections(zone: Zone, kept: Mask) -> tuple[npt.NDArray[Any], Any]:
+    """Return the nodes and connectivity of the cells *kept* of FEMIXED *zone*."""
     from ._zone import SectionMaps
 
     maps = zone.node_maps or ()
-    counts = [len(m) for m in maps]
-    parts = np.split(keep, np.cumsum(counts)[:-1])
-    kept = [
+    parts = np.split(kept, np.cumsum([len(m) for m in maps])[:-1])
+    sections = [
         (shape, m[part])
         for shape, m, part in zip(zone.section_shapes or (), maps, parts, strict=True)
         if part.any()
     ]
-    nodes = np.unique(np.concatenate([m.ravel() for _, m in kept]))
-    renumber = np.full(zone.num_nodes, -1, dtype=kept[0][1].dtype)
+    nodes = np.unique(np.concatenate([m.ravel() for _, m in sections]))
+    renumber = np.full(zone.num_nodes, -1, dtype=sections[0][1].dtype)
     renumber[nodes] = np.arange(len(nodes), dtype=renumber.dtype)
     conn = SectionMaps(
-        tuple(shape for shape, _ in kept),
-        tuple(renumber[m] for _, m in kept),
+        tuple(shape for shape, _ in sections),
+        tuple(renumber[m] for _, m in sections),
         len(nodes),
     )
-    return _rebuild(zone, ZoneType.FEMIXED, nodes, keep, conn)
+    return nodes, conn
 
 
-def _where_line(zone: Zone, condition: Condition) -> Zone | None:
-    """Return the points of 1-D ordered *zone* where *condition* is true.
+def _cut_ordered(zone: Zone, keep: _Keep) -> Zone | None:
+    """Return ordered *zone* without the I, J, K planes where nothing is kept.
+
+    As xarray drops labels: a node index of an axis stays if anything at it is
+    kept, an index of cells keeps the nodes of the cells. ``None`` if nothing is
+    kept.
 
     Raises:
-        ValueError: If the zone holds cell-centered data.
+        ValueError: If planes between kept ones go and the zone holds cell-centered
+            data, which has no values between nodes that were not neighbors.
     """
+    from ._zone import _active_axes, _cell_dims, _natural, _pad3
+
+    mask = keep.full(keep.at)
+    if not mask.any():
+        return None
+    dims = zone.dimensions
+    axes = _active_axes(dims)
+    nodes: list[npt.NDArray[np.intp]] = []
+    for position, axis in enumerate(axes):
+        others = tuple(a for a in range(mask.ndim) if a != position)
+        hit = np.flatnonzero(mask.any(axis=others) if others else mask)
+        if keep.at is ValueLocation.CELL_CENTERED and dims[axis] > 1:
+            hit = np.union1d(hit, hit + 1)
+        nodes.append(hit.astype(np.intp))
+    gaps = any(len(n) and n[-1] - n[0] + 1 != len(n) for n in nodes)
     centered = [
         v.name
         for v in zone.variables
         if not v.is_passive() and v.value_location is ValueLocation.CELL_CENTERED
     ]
-    if centered:
+    if gaps and centered:
         raise ValueError(
             f"Zone {zone.title!r} holds cell-centered variables {centered}, which "
-            "have no values once points between them are removed. Make them nodal "
-            "with zone[name] = zone[name].as_nodal() first."
+            "have no values once the planes between them are dropped. Make them "
+            "nodal with zone[name] = zone[name].as_nodal(), or keep the planes "
+            "with drop=False."
         )
-    keep = _mask(zone, condition, ValueLocation.NODAL, "all")
-    if not keep.any():
-        return None
-    dims = list(zone.dimensions)
-    dims[zone.active_axes[0]] = int(keep.sum())
+    cell_counts = _cell_dims(dims)
+    cells = [
+        np.arange(n[0], n[-1], dtype=np.intp)
+        if len(n) > 1
+        else np.array([min(n[0], cell_counts[axis] - 1)], dtype=np.intp)
+        for n, axis in zip(nodes, axes, strict=True)
+    ]
+    sizes = list(dims)
+    for n, axis in zip(nodes, axes, strict=True):
+        sizes[axis] = len(n)
+    new_dims = _pad3(tuple(sizes))
+    node_shape = _natural(new_dims)
+    cell_shape = tuple(_cell_dims(new_dims)[a] for a in _active_axes(new_dims))
+
+    def at_nodes(values: npt.NDArray[Any]) -> npt.NDArray[Any]:
+        return values[np.ix_(*nodes)].reshape(node_shape)
+
+    def at_cells(values: npt.NDArray[Any]) -> npt.NDArray[Any]:
+        return values[np.ix_(*cells)].reshape(cell_shape)
+
+    keep.cut = {ValueLocation.NODAL: at_nodes, ValueLocation.CELL_CENTERED: at_cells}
     new = _detached(zone)
-    new._dims = (dims[0], dims[1], dims[2])
-    for var in new._vars:
-        if var._values is not None:
-            var._values = _taken(var._values, keep)
-    return new
-
-
-def _rebuild(
-    zone: Zone, zone_type: ZoneType, nodes: npt.NDArray[Any], cells: Any, conn: Any
-) -> Zone:
-    """Return *zone* made *zone_type* with connectivity *conn*, keeping *nodes*.
-
-    *cells* indexes the cells kept, a mask or indices. Face neighbors are dropped,
-    they no longer apply.
-    """
-    new = _detached(zone)
-    new._zone_type = zone_type
-    new._dims = None
-    new._sizes = None
-    new._conn = conn
+    new._dims = new_dims
     for var in new._vars:
         values = var._values
-        if values is None:
-            continue
-        nodal = var.value_location is ValueLocation.NODAL
-        var._values = _taken(values.ravel(order="F"), nodes if nodal else cells)
+        if values is not None:
+            nodal = var.value_location is ValueLocation.NODAL
+            cut = (at_nodes if nodal else at_cells)(values)
+            carry_state(values, cut)
+            var._values = cut
     return new
 
 
 def _taken(values: npt.NDArray[Any], index: Any) -> npt.NDArray[Any]:
     """Return *values* at *index*, a new array with the nondimensional state."""
-    taken = np.ascontiguousarray(values[index])
+    taken = np.ascontiguousarray(values.ravel(order="F")[index])
     carry_state(values, taken)
     return taken
 
