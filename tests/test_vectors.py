@@ -566,6 +566,20 @@ class TestIntegerComponents:
         np.testing.assert_allclose(tensor.deviatoric()["XX"], [0.0])
         assert tensor.invariants()[1][0] == 0
 
+    def test_no_overflow_in_magnitude(self) -> None:
+        big = np.array([3e20], dtype=np.float32)
+        vector = Vector([big, big, big])
+        np.testing.assert_allclose(vector.magnitude(), [3e20 * np.sqrt(3)], rtol=1e-6)
+        tiny = np.array([1e-200])
+        np.testing.assert_allclose(
+            Vector([tiny, tiny]).normalized()["X"], [np.sqrt(0.5)]
+        )
+        tensor = Tensor([big] * 9)
+        np.testing.assert_allclose(tensor.norm(), [9e20], rtol=1e-6)
+        assert Vector([np.array([255], dtype=np.uint8)] * 2).magnitude().dtype == (
+            np.float64
+        )
+
     def test_tensor_access_keeps_dtype(self) -> None:
         parts = [np.arange(3, dtype=np.int32) + k for k in range(4)]
         tensor = Tensor(parts)
@@ -635,11 +649,93 @@ class TestRotate:
         assert ds.zones[0].get_array("u").dtype == np.float32
         np.testing.assert_allclose(ds.zones[0].get_array("u"), -1)
 
-    def test_dimension_mismatch(self) -> None:
+    def test_2d_vector_on_3d_grid(self) -> None:
+        """A 2-D vector lies in the x-y plane of a 3-D grid, it turns about z only."""
         ds = _flow()
         ds.set_vector("Velocity", ["u", "v"])
-        with pytest.raises(ValueError, match="2-D and the grid 3-D"):
-            ds.rotate(np.eye(3))
+        u, v, w = (ds.zones[0].get_array(n).copy() for n in "uvw")
+        with pytest.raises(ValueError, match="2-D vector 'Velocity' lies in the xy"):
+            ds.rotate(tecio.rotation_matrix(90, "x"))
+        ds.rotate(tecio.rotation_matrix(90, "z"))
+        zone = ds.zones[0]
+        np.testing.assert_allclose(zone.get_array("u"), -v)
+        np.testing.assert_allclose(zone.get_array("v"), u)
+        np.testing.assert_array_equal(zone.get_array("w"), w)
+
+    @staticmethod
+    def _planar() -> Dataset:
+        """A 2-D grid of x and y with a 3-D velocity and a 3-D symmetric stress."""
+        ds = Dataset()
+        names = ("x", "y", "u", "v", "w", "sxx", "syy", "szz", "sxy", "syz", "sxz")
+        ds.create_ordered_zone(
+            title="a", data={name: RNG.normal(size=4) for name in names}
+        )
+        ds.set_grid(x="x", y="y")
+        ds.set_vector("Velocity", ["u", "v", "w"])
+        ds.set_tensor("Stress", ["sxx", "syy", "szz", "sxy", "syz", "sxz"])
+        return ds
+
+    @pytest.mark.parametrize("two_by_two", [False, True])
+    def test_3d_fields_on_2d_grid(self, two_by_two: bool) -> None:
+        ds = self._planar()
+        zone = ds.zones[0]
+        r = tecio.rotation_matrix(30, "z")
+        grid = np.column_stack([zone.get_array(a) for a in "xy"])
+        vel = zone.vector("Velocity").stack()
+        stress = zone.tensor("Stress").stack()
+        ds.rotate(r[:2, :2] if two_by_two else r, origin=(1, 2))
+        new_grid = np.column_stack([zone.get_array(a) for a in "xy"])
+        np.testing.assert_allclose(new_grid, (grid - [1, 2]) @ r[:2, :2].T + [1, 2])
+        np.testing.assert_allclose(zone.vector("Velocity").stack(), vel @ r.T)
+        np.testing.assert_allclose(zone.get_array("w"), vel[:, 2])
+        np.testing.assert_allclose(zone.tensor("Stress").stack(), r @ stress @ r.T)
+
+    def test_3d_fields_on_2d_grid_out_of_plane(self) -> None:
+        ds = self._planar()
+        before = ds.zones[0].get_array("u").copy()
+        with pytest.raises(ValueError, match="grid lies in the xy plane"):
+            ds.rotate(tecio.rotation_matrix(30, "x"))
+        np.testing.assert_array_equal(ds.zones[0].get_array("u"), before)
+
+    def test_xz_grid(self) -> None:
+        """A grid of x and z turns about y, a 2-D vector on it lies in its plane."""
+        ds = Dataset()
+        ds.create_ordered_zone(
+            title="a",
+            data={
+                "x": np.array([1.0]),
+                "z": np.zeros(1),
+                "u": np.array([1.0]),
+                "w": np.zeros(1),
+            },
+        )
+        ds.set_grid(x="x", z="z")
+        ds.set_vector("V", ["u", "w"])
+        r = tecio.rotation_matrix(90, "y")
+        ds.rotate(r)
+        zone = ds.zones[0]
+        np.testing.assert_allclose(
+            [zone.get_array("x")[0], zone.get_array("z")[0]], [0, -1], atol=1e-15
+        )
+        np.testing.assert_allclose(
+            [zone.get_array("u")[0], zone.get_array("w")[0]], [0, -1], atol=1e-15
+        )
+        with pytest.raises(ValueError, match="xz plane and turns about y only"):
+            ds.rotate(tecio.rotation_matrix(90, "z"))
+
+    def test_same_arrays_as_grid_and_vector(self) -> None:
+        """The grid turns about the origin, a vector of the same arrays does not."""
+        x = np.arange(4.0)
+        y = x**2
+        ds = Dataset()
+        zone = ds.create_ordered_zone(title="a", data={"x": x, "y": y, "u": x, "v": y})
+        ds.set_grid(x="x", y="y")
+        ds.set_vector("Velocity", ["u", "v"])
+        ds.rotate(tecio.rotation_matrix(90), origin=(1, 2))
+        np.testing.assert_allclose(zone.get_array("x"), 1 - (y - 2))
+        np.testing.assert_allclose(zone.get_array("y"), 2 + (x - 1))
+        np.testing.assert_allclose(zone.get_array("u"), -y)
+        np.testing.assert_allclose(zone.get_array("v"), x)
 
     def test_mixed_passive(self) -> None:
         ds = _flow()
@@ -697,6 +793,29 @@ class TestEulerMatrix:
             ds.rotate(np.diag([1.0, 1.0, -1.0]))
         with pytest.raises(ValueError, match="not a rotation"):
             ds.rotate(2 * np.eye(3))
+
+    @pytest.mark.parametrize(
+        ("matrix", "message"),
+        [
+            (np.diag([1.0, 1.0, -1.0]), "not a rotation"),
+            # A 180 degree turn about x: a rotation, but it mirrors the x-y plane
+            (np.diag([1.0, -1.0, -1.0]), "about z only"),
+            (np.diag([1.0, -1.0]), "not a rotation"),
+        ],
+    )
+    def test_rotate_2d_grid_refuses_reflection(
+        self, matrix: np.ndarray, message: str
+    ) -> None:
+        ds = Dataset()
+        ds.create_ordered_zone(title="a", data={"x": np.array([1.0]), "y": np.ones(1)})
+        ds.set_grid(x="x", y="y")
+        with pytest.raises(ValueError, match=message):
+            ds.rotate(matrix)
+        np.testing.assert_array_equal(ds.zones[0].get_array("y"), [1.0])
+
+    def test_rotate_2x2_on_3d_grid(self) -> None:
+        with pytest.raises(ValueError, match="give a 3 x 3 matrix"):
+            _flow().rotate(np.eye(2))
 
     def test_rotate_2d_grid_about_z(self) -> None:
         ds = Dataset()

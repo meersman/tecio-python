@@ -233,6 +233,14 @@ def _check_components(kind: str, labels: Iterable[str], parts: Iterable[Any]) ->
         )
 
 
+def _hypot(parts: Sequence[Any]) -> Any:
+    """Return ``sqrt(a² + b² + ...)`` of *parts* without squaring them."""
+    total = np.hypot(parts[0], parts[1])
+    for part in parts[2:]:
+        total = np.hypot(total, part)
+    return total
+
+
 def _sum(terms: Iterable[Any]) -> Any:
     """Return the sum of *terms*, adding in place into the first new array."""
     total = None
@@ -340,27 +348,83 @@ def euler_matrix(
     return matrix
 
 
-def check_rotation(matrix: npt.ArrayLike, dimension: int) -> npt.NDArray[np.float64]:
-    """Return *matrix* as a rotation of *dimension* axes.
+def space_rotation(
+    matrix: npt.ArrayLike, axes: Sequence[int]
+) -> npt.NDArray[np.float64]:
+    """Return *matrix* as a rotation of 3-D space, for a grid along *axes*.
 
-    A 3-D rotation about z is taken as the 2-D one for a 2-D *dimension*.
+    A ``2 x 2`` matrix turns the plane of a 2-D grid, about the axis normal to it.
+
+    Args:
+        matrix: A ``2 x 2`` or ``3 x 3`` rotation matrix.
+        axes: The axes of the grid, 0-based: ``(0, 1, 2)``, or two of them.
+
+    Returns:
+        The ``3 x 3`` rotation.
 
     Raises:
-        ValueError: If it is not a rotation (orthonormal, determinant 1) of that
-            dimension. A reflection would turn pseudovectors, such as vorticity,
-            the wrong way.
+        ValueError: If *matrix* is not a rotation (orthonormal, determinant 1), or is
+            ``2 x 2`` for a 3-D grid. A reflection would turn pseudovectors, such as
+            vorticity, the wrong way.
     """
     r = np.asarray(matrix, dtype=np.float64)
-    if r.shape == (3, 3) and dimension == 2:
-        if not (np.allclose(r[2, :2], 0) and np.allclose(r[:2, 2], 0)):
-            raise ValueError("A 2-D grid turns about z only, the matrix turns z.")
-        r = r[:2, :2]
-    r = square_matrix(r, dimension)
-    if not np.allclose(r @ r.T, np.eye(dimension), atol=1e-9) or np.linalg.det(r) < 0:
+    if r.shape not in ((2, 2), (3, 3)):
+        raise ValueError(f"A rotation is a 2 x 2 or 3 x 3 matrix, got shape {r.shape}.")
+    n = r.shape[0]
+    if not np.allclose(r @ r.T, np.eye(n), atol=1e-9) or np.linalg.det(r) < 0:
         raise ValueError(
             "The matrix is not a rotation: it must be orthonormal with determinant 1."
         )
-    return r
+    if n == 3:
+        return r
+    if len(axes) != 2:
+        raise ValueError(
+            "A 2 x 2 matrix turns a 2-D grid, the grid is 3-D: give a 3 x 3 matrix."
+        )
+    full = np.eye(3)
+    full[np.ix_(axes, axes)] = r
+    return full
+
+
+def plane_axes(dimension: int, grid_axes: Sequence[int]) -> tuple[int, ...]:
+    """Return the axes of a vector or tensor of *dimension* on a grid along *grid_axes*.
+
+    A 2-D vector or tensor lies in the plane of a 2-D grid, in the x-y plane of a
+    3-D one.
+    """
+    if dimension == 3:
+        return (0, 1, 2)
+    return tuple(grid_axes) if len(grid_axes) == 2 else (0, 1)
+
+
+def restrict_rotation(
+    rotation: npt.NDArray[np.float64], axes: Sequence[int], what: str
+) -> npt.NDArray[np.float64]:
+    """Return the part of a 3-D *rotation* that turns the space of *axes*.
+
+    Args:
+        rotation: A ``3 x 3`` rotation, see :func:`space_rotation`.
+        axes: The axes of *what*, 0-based, all three or two.
+        what: What turns, for the message: ``"the grid"``, ``"vector 'V'"``.
+
+    Returns:
+        The rotation of those axes, ``3 x 3`` or ``2 x 2``.
+
+    Raises:
+        ValueError: If two axes are given and *rotation* does not turn about the
+            third: it would take what lies in their plane out of it.
+    """
+    if len(axes) == 3:
+        return rotation
+    (normal,) = {0, 1, 2} - set(axes)
+    if not np.isclose(rotation[normal, normal], 1.0, atol=1e-9):
+        plane = "".join(_AXES[a].lower() for a in axes)
+        raise ValueError(
+            f"{what[0].upper()}{what[1:]} lies in the {plane} plane and turns about "
+            f"{_AXES[normal].lower()} only, this matrix moves the "
+            f"{_AXES[normal].lower()} axis."
+        )
+    return rotation[np.ix_(axes, axes)]
 
 
 def square_matrix(matrix: npt.ArrayLike, dimension: int) -> npt.NDArray[np.float64]:
@@ -496,10 +560,14 @@ class Vector:
     def magnitude(self) -> Any:
         """Return the length of the vector at each point.
 
+        Computed as :func:`numpy.hypot` does, without squaring the components, so
+        it neither overflows nor underflows where the length itself does not:
+        ``float32`` components of ``3e20`` give ``4.2e20``, not ``inf``.
+
         Returns:
             The magnitude, an array like the components.
         """
-        return np.sqrt(self.dot(self))
+        return _hypot(self._reals())
 
     def normalized(self) -> Vector:
         """Return the unit vector in the same direction, zero where the length is zero.
@@ -893,10 +961,13 @@ class Tensor:
     def norm(self) -> Any:
         """Return the Frobenius norm, ``sqrt(T : T)``.
 
+        Computed as :func:`numpy.hypot` does, see :meth:`Vector.magnitude`.
+
         Returns:
             The norm, an array like the components.
         """
-        return np.sqrt(self.double_dot(self))
+        n = self.dimension
+        return _hypot([self._at(i, j) for i in range(n) for j in range(n)])
 
     def von_mises(self) -> Any:
         """Return the von Mises equivalent of a 3-D stress, ``sqrt(3/2 s : s)``.
@@ -914,8 +985,7 @@ class Tensor:
                 "von_mises() needs a 3-D tensor; for plane stress or plane strain add "
                 "the ZZ component the condition gives."
             )
-        s = self.symmetric_part().deviatoric()
-        return np.sqrt(1.5 * s.double_dot(s))
+        return math.sqrt(1.5) * self.symmetric_part().deviatoric().norm()
 
     def eigenvalues(self) -> npt.NDArray[Any]:
         """Return the principal values of a symmetric tensor, in ascending order.

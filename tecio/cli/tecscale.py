@@ -156,9 +156,11 @@ from .._copy import copy_zone
 from .._vectors import (
     Tensor,
     Vector,
-    check_rotation,
     group_labels,
+    plane_axes,
+    restrict_rotation,
     rotation_matrix,
+    space_rotation,
 )
 from . import refuse_overwriting_input
 
@@ -515,11 +517,13 @@ def _rotation_groups(
         if len(point) < len(grid) or any(point[len(grid) :]):
             raise ValueError(f"--origin needs {len(grid)} coordinates, got {origin!r}.")
         center = np.asarray(point[: len(grid)])
+    axes = header._grid_axes()
+    space = space_rotation(matrix, axes)
     groups: list[_Group] = [
         (
             "grid",
             [names.index(n) for n in grid],
-            check_rotation(matrix, len(grid)),
+            restrict_rotation(space, axes, "the grid"),
             center,
         )
     ]
@@ -532,10 +536,9 @@ def _rotation_groups(
                 if kind == "vector"
                 else (2 if len(components) < 6 else 3)
             )
-            try:
-                r = check_rotation(matrix, dim)
-            except ValueError as exc:
-                raise ValueError(f"The {kind} {name!r}: {exc}") from None
+            r = restrict_rotation(
+                space, plane_axes(dim, axes), f"the {dim}-D {kind} {name!r}"
+            )
             groups.append((kind, [names.index(n) for n in components], r, None))
     return groups
 

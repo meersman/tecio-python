@@ -122,12 +122,14 @@ from ._vectors import (
     ComponentWarning,
     Tensor,
     Vector,
-    check_rotation,
     component_order,
     find_groups,
     group_labels,
     name_candidates,
     partial_groups,
+    plane_axes,
+    restrict_rotation,
+    space_rotation,
     strip_unit,
 )
 from ._writer import EmptyZoneWarning, TecplotWriter, poly_face_kwargs
@@ -2523,6 +2525,10 @@ class Dataset:
         """
         self._set_reference_variables({"x": x, "y": y, "z": z})
 
+    def _grid_axes(self) -> tuple[int, ...]:
+        """Return the axes of the grid variables, 0-based: ``(0, 2)`` for x and z."""
+        return tuple(i for i, k in enumerate(GRID_VARIABLES) if k in self._ref_vars)
+
     @property
     def grid(self) -> tuple[str, ...]:
         """Names of the grid variables set with :meth:`set_grid`, in X, Y, Z order."""
@@ -2911,17 +2917,24 @@ class Dataset:
         place. Rotated arrays keep the floating-point type of the data, and the
         nondimensional state.
 
+        The number of components of a vector or tensor need not be the number of
+        grid variables: a 3-D velocity on a 2-D grid turns with the 3-D rotation
+        about the normal of the grid. A 2-D vector or tensor lies in the plane of a
+        2-D grid, and in the x-y plane of a 3-D one.
+
         Args:
-            matrix: A rotation matrix of the dimension of the grid, see
-                :func:`tecio.rotation_matrix` and :func:`tecio.euler_matrix`. A
-                3-D rotation about z turns a 2-D grid.
+            matrix: A ``3 x 3`` rotation matrix, see :func:`tecio.rotation_matrix`
+                and :func:`tecio.euler_matrix`, or a ``2 x 2`` one for a 2-D grid.
+                A 2-D grid, and a 2-D vector or tensor, turn in their plane only:
+                about z for a grid of x and y.
             origin: Point the grid turns about, the origin by default.
             zones: Zones to rotate, 0-based indices or titles. Defaults to all.
 
         Raises:
             ValueError: If *matrix* is not a rotation (a reflection, say), the
-                dataset has no grid, a vector or tensor has another
-                dimension than the grid or shares a variable with it in part, or the
+                dataset has no grid, the matrix turns a 2-D grid, vector or tensor
+                out of its plane, a vector or tensor shares a variable with the grid
+                or another one in part, or the
                 components of one are not all passive or all with data in a zone, at
                 one value location, and in one nondimensional state. Nothing is
                 changed then.
@@ -2933,23 +2946,25 @@ class Dataset:
         n = len(grid)
         if n not in (2, 3):
             raise ValueError("rotate() needs a 2-D or 3-D grid, see set_grid().")
-        r = check_rotation(matrix, n)
+        axes = self._grid_axes()
+        space = space_rotation(matrix, axes)
         center = None
         if origin is not None:
             center = np.asarray(origin, dtype=np.float64)
             if center.shape != (n,):
                 raise ValueError(f"origin needs {n} coordinates, got {origin!r}.")
-        groups: list[tuple[str, tuple[str, ...]]] = [("grid", grid)]
+        groups: list[tuple[str, tuple[str, ...], npt.NDArray[np.float64]]] = [
+            ("grid", grid, restrict_rotation(space, axes, "the grid"))
+        ]
         taken = set(grid)
         for kind, found in (("vector", self.vectors), ("tensor", self.tensors)):
             for group, names in found.items():
                 dim = len(names) if kind == "vector" else (2 if len(names) < 6 else 3)
                 if names == grid:
                     continue  # a position vector turns with the grid
-                if dim != n:
-                    raise ValueError(
-                        f"The {kind} {group!r} is {dim}-D and the grid {n}-D."
-                    )
+                r = restrict_rotation(
+                    space, plane_axes(dim, axes), f"the {dim}-D {kind} {group!r}"
+                )
                 if taken & set(names):
                     raise ValueError(
                         f"The {kind} {group!r} shares variables "
@@ -2957,11 +2972,13 @@ class Dataset:
                         f"vector or tensor."
                     )
                 taken |= set(names)
-                groups.append((kind, names))
+                groups.append((kind, names, r))
 
-        plans: list[tuple[str, list[Variable], list[npt.NDArray[Any]]]] = []
+        plans: list[
+            tuple[str, npt.NDArray[np.float64], list[Variable], list[npt.NDArray[Any]]]
+        ] = []
         for zone in (self._zones[i] for i in self._zone_indices(zones)):
-            for kind, names in groups:
+            for kind, names, r in groups:
                 variables = [zone._vars[self._var_pos[name]] for name in names]
                 values = [var._values for var in variables]
                 if all(v is None for v in values):
@@ -2981,11 +2998,18 @@ class Dataset:
                         f"The components of the {label} are not in one "
                         f"nondimensional state in zone {zone.title!r}."
                     )
-                plans.append((kind, variables, cast("list[npt.NDArray[Any]]", values)))
+                plans.append((
+                    kind,
+                    r,
+                    variables,
+                    cast("list[npt.NDArray[Any]]", values),
+                ))
 
-        done: dict[tuple[int, ...], list[npt.NDArray[Any]]] = {}
-        for kind, variables, values in plans:
-            key = tuple(id(v) for v in values)
+        # Arrays shared between zones turn once. The grid turns about the origin and
+        # the rest does not, so the same arrays as a grid and as a vector differ
+        done: dict[tuple[Any, ...], list[npt.NDArray[Any]]] = {}
+        for kind, r, variables, values in plans:
+            key = (kind, *(id(v) for v in values))
             rotated = done.get(key)
             if rotated is None:
                 about = center if kind == "grid" else None
