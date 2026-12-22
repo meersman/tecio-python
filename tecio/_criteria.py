@@ -322,4 +322,4 @@ def cell_mask(zone: Zone, nodal: Mask, cells: CellRule = "all") -> Mask:
 
 def _reduce_rows(corners: Mask, cells: CellRule) -> Mask:
     """Return whether all or any of the entries of each row of *corners* is true."""
-    return corners.all(axis=1) if cells == "all" else corners.any(axis=1)
+    return np.asarray(corners.all(axis=1) if cells == "all" else corners.any(axis=1))

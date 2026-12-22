@@ -72,7 +72,7 @@ These rules apply only when `zones=` is not given:
 ds.plot.line(x="mdot", y="OPR")
 ds.plot.line(x="mdot", y=["OPR", "TPR"], secondary_y="TPR")
 ds.plot.line(x="mdot", y=["OPR", "TPR"], subplots=True)
-ds.plot.line(x="mdot", y="OPR", sort_by="p_back")                  # cane curve
+ds.plot.line(x="mdot", y="OPR", sort_by="p_back")  # cane curve
 ds.plot.line(x="mdot", y="OPR", sort_by="p_back", group_by="N_corr")  # speed lines
 ```
 

@@ -9,9 +9,13 @@ Add ``--keep-files`` to any pytest run to keep output files in
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
+
+# Plots draw off screen, without a window
+os.environ.setdefault("MPLBACKEND", "Agg")
 
 _TESTS_DIR = Path(__file__).parent
 

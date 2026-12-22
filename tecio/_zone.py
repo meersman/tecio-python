@@ -109,6 +109,7 @@ from ._writer import _as_cell_shape, _check_section_node_map, count_face_connect
 
 if TYPE_CHECKING:
     from ._dataset import Dataset
+    from .plotting import PlotAccessor
 
 __all__ = ["Zone"]
 
@@ -1401,6 +1402,16 @@ class Zone:
         if not isinstance(title, str):
             raise TypeError(f"Zone title must be a string, got {title!r}")
         self._title: str = title
+
+    @property
+    def plot(self) -> PlotAccessor:
+        """Plots of the zone: ``zone.plot()`` or ``zone.plot.line(...)``.
+
+        See :class:`tecio.plotting.PlotAccessor`. matplotlib draws them by default.
+        """
+        from .plotting import PlotAccessor
+
+        return PlotAccessor(self)
 
     @property
     def label(self) -> str | None:

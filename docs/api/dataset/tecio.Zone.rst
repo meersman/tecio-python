@@ -43,6 +43,7 @@
       ~Zone.num_faces
       ~Zone.num_nodes
       ~Zone.num_sections
+      ~Zone.plot
       ~Zone.reference
       ~Zone.section_num_elements
       ~Zone.section_shapes

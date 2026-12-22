@@ -20,6 +20,7 @@
       ~Dataset.num_auxdata_items
       ~Dataset.num_vars
       ~Dataset.num_zones
+      ~Dataset.plot
       ~Dataset.reference
       ~Dataset.solution_times
       ~Dataset.tensors

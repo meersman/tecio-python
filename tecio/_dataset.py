@@ -51,7 +51,7 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast, overload
+from typing import TYPE_CHECKING, Any, cast, overload
 
 import numpy as np
 import numpy.typing as npt
@@ -150,6 +150,9 @@ from ._zone import (
     as_zone_type,
     remap_face_neighbor_zones,
 )
+
+if TYPE_CHECKING:
+    from .plotting import PlotAccessor
 
 __all__ = ["Dataset"]
 
@@ -1617,6 +1620,16 @@ class Dataset:
     def num_zones(self) -> int:
         """Number of zones in the dataset."""
         return len(self._zones)
+
+    @property
+    def plot(self) -> PlotAccessor:
+        """Plots of the dataset: ``ds.plot()`` or ``ds.plot.line(...)``.
+
+        See :class:`tecio.plotting.PlotAccessor`. matplotlib draws them by default.
+        """
+        from .plotting import PlotAccessor
+
+        return PlotAccessor(self)
 
     @property
     def solution_times(self) -> tuple[float, ...]:
