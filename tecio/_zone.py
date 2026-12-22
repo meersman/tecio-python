@@ -92,7 +92,7 @@ from ._reference import (
     parse_value,
 )
 from ._utils import public_dir
-from ._validate import check_format, check_precision, finish
+from ._validate import check_format, check_precision, file_precision, finish
 from ._variable import (
     NONE_MESSAGE,
     Sharing,
@@ -101,6 +101,7 @@ from ._variable import (
     as_values,
     check_name,
 )
+from ._vectors import Tensor, Vector
 from ._writer import _as_cell_shape, _check_section_node_map, count_face_connections
 
 if TYPE_CHECKING:
@@ -1821,6 +1822,355 @@ class Zone:
             self._commit(plan)
         return self._vars[-1]
 
+    # -- Vectors and tensors -----------------------------------------------------------
+
+    def vector(self, name: str) -> Vector:
+        """Return the values of a vector of the dataset in this zone.
+
+        The components are located arrays of this zone's data, not copies, so
+        results of operations keep their value location when assigned to a zone.
+
+        Args:
+            name: A vector of :attr:`Dataset.vectors <tecio.Dataset.vectors>`.
+
+        Returns:
+            Vector: The components.
+
+        Raises:
+            KeyError: If the dataset has no vector *name*.
+            ValueError: If a component is passive in this zone, or the components
+                are at different value locations.
+
+        Example:
+            >>> speed = zone.vector("Velocity").magnitude()
+        """
+        return Vector(self._group_values("vector", name))
+
+    def tensor(self, name: str) -> Tensor:
+        """Return the values of a tensor of the dataset in this zone.
+
+        Like :meth:`vector`, for :attr:`Dataset.tensors <tecio.Dataset.tensors>`.
+
+        Args:
+            name: A tensor of the dataset.
+
+        Returns:
+            Tensor: The components.
+
+        Raises:
+            KeyError: If the dataset has no tensor *name*.
+            ValueError: As :meth:`vector`.
+        """
+        return Tensor(self._group_values("tensor", name))
+
+    def _group_names(self, kind: str, name: str) -> tuple[str, ...] | None:
+        """Return the component variables of the *kind* group *name*, if it exists."""
+        dataset = self.dataset
+        if dataset is None:
+            return None
+        groups = dataset.vectors if kind == "vector" else dataset.tensors
+        return groups.get(name)
+
+    def _group_values(self, kind: str, name: str) -> list[Any]:
+        """Return the located component arrays of the *kind* group *name*.
+
+        Raises:
+            KeyError: If there is no such group.
+            ValueError: If a component is passive, or the locations differ.
+        """
+        names = self._group_names(kind, name)
+        if names is None:
+            dataset = self.dataset
+            have = (
+                []
+                if dataset is None
+                else list(dataset.vectors if kind == "vector" else dataset.tensors)
+            )
+            raise KeyError(f"No {kind} {name!r}, the {kind}s are {have}.")
+        views = [self[n] for n in names]
+        passive = [
+            n for n, v in zip(names, views, strict=True) if not isinstance(v, Located)
+        ]
+        if passive:
+            raise ValueError(
+                f"The {kind} {name!r} has no data in zone {self._title!r}, "
+                f"{passive} passive."
+            )
+        if len({v._loc for v in views}) > 1:
+            raise ValueError(
+                f"The components of the {kind} {name!r} are at different value "
+                f"locations in zone {self._title!r}."
+            )
+        return views
+
+    def set_vector(
+        self,
+        name: str,
+        value: Vector | Sequence[npt.ArrayLike] | Mapping[str, npt.ArrayLike] | Any,
+        *,
+        location: ValueLocation | str | None = None,
+    ) -> None:
+        """Assign the values of a vector in this zone, creating it if it is new.
+
+        A new vector's components are new variables ``<name>_X``, ``<name>_Y``,
+        ``<name>_Z``, made a vector of the dataset with :meth:`Dataset.set_vector
+        <tecio.Dataset.set_vector>`. The value location is found as for
+        ``zone[name] = values``: results of operations on :meth:`vector` keep the
+        location of the data.
+
+        Args:
+            name: Name of the vector.
+            value: A :class:`~tecio.Vector`, or its components: a sequence, a mapping
+                of ``"X"``, ``"Y"``, ``"Z"`` to them, or one array with the
+                components along its last axis.
+            location: ``"nodal"`` or ``"cell"``, to state it.
+
+        Raises:
+            ValueError: If the zone is not in a dataset, or the vector exists with
+                another number of components.
+
+        Example:
+            >>> vel = zone.vector("Velocity")
+            >>> zone.set_vector("Velocity", vel.rotate(tecio.rotation_matrix(30, "z")))
+            >>> zone.set_vector("Normal", np.column_stack([nx, ny, nz]))
+        """
+        vector = value if isinstance(value, Vector) else Vector(value)
+        self._set_group("vector", name, vector.labels, vector.components, location)
+
+    def set_tensor(
+        self,
+        name: str,
+        value: Tensor | Sequence[npt.ArrayLike] | Mapping[str, npt.ArrayLike] | Any,
+        *,
+        location: ValueLocation | str | None = None,
+    ) -> None:
+        """Assign the values of a tensor in this zone, creating it if it is new.
+
+        Like :meth:`set_vector`; new components are ``<name>_XX``, ``<name>_XY``,
+        and so on.
+
+        Args:
+            name: Name of the tensor.
+            value: A :class:`~tecio.Tensor`, or what makes one.
+            location: ``"nodal"`` or ``"cell"``, to state it.
+
+        Raises:
+            ValueError: As :meth:`set_vector`.
+        """
+        tensor = value if isinstance(value, Tensor) else Tensor(value)
+        self._set_group("tensor", name, tensor.labels, tensor.components, location)
+
+    def _gradient(
+        self,
+        source: str | Vector | npt.ArrayLike,
+        *,
+        location: ValueLocation | str | None = None,
+    ) -> Vector | Tensor:
+        """Return the gradient of a scalar or a vector in this zone.
+
+        Not public yet: the methods for unstructured zones, cell-centered values
+        especially, are still to be settled.
+
+        The gradient of a scalar is a :class:`~tecio.Vector`, of a vector a
+        :class:`~tecio.Tensor` with ``T[i, j]`` the derivative of component *i*
+        along axis *j*: ``T["XY"]`` is ``∂v_x/∂y``. A vector and the grid of
+        different dimensions are padded to the larger with zeros, so the gradient of
+        a 3-D vector on a 2-D grid has no ``∂/∂z``, and a 1-D grid gives 2-D
+        results. The result is at the location of
+        the values, ``float64``.
+
+        ORDERED zones with nodal values use second-order differences along the grid
+        lines and the grid metrics. Other zones fit a linear function to the corners
+        of each cell, and average the cells around each node for nodal values.
+        Cell-centered values are averaged to the nodes first. A surface gives the
+        gradient in its tangent plane.
+
+        Args:
+            source: A vector of :attr:`Dataset.vectors <tecio.Dataset.vectors>` or a
+                variable, by name (a vector first), or the values: a
+                :class:`~tecio.Vector` or an array of one value per node or cell.
+            location: ``"nodal"`` or ``"cell"``, where values that are not a located
+                array of this zone are. Found from their size by default.
+
+        Returns:
+            A :class:`~tecio.Vector` for a scalar, a :class:`~tecio.Tensor` for a
+            vector, of located arrays.
+
+        Raises:
+            ValueError: If the dataset has no grid, a grid variable is not nodal in
+                this zone, the values are passive, or their size fits neither the
+                nodes nor the cells.
+
+        Example:
+            >>> grad = zone._gradient("Velocity")
+            >>> zone["vorticity_z"] = grad["YX"] - grad["XY"]
+            >>> zone["divergence"] = grad.trace()
+            >>> zone.set_vector("grad_p", zone._gradient("p"))
+        """
+        from ._geometry import gradient, grid_names
+
+        dataset = self.dataset
+        if (
+            isinstance(source, str)
+            and dataset is not None
+            and source in dataset.vectors
+        ):
+            source = self.vector(source)
+        if isinstance(source, str):
+            values = self[source]
+            if not isinstance(values, Located):
+                raise ValueError(
+                    f"Variable {source!r} is passive in zone {self._title!r}."
+                )
+            parts: list[Any] = [values]
+        elif isinstance(source, Vector):
+            parts = list(source.components)
+        else:
+            parts = [source if isinstance(source, Located) else np.asarray(source)]
+        loc = self._parts_location(parts, location)
+        dimension = max(len(grid_names(self)), 2)
+        if isinstance(source, Vector):
+            dimension = max(dimension, source.dimension)
+        arrays = [np.asarray(part, dtype=np.float64) for part in parts]
+        if isinstance(source, Vector):
+            zero = np.zeros_like(arrays[0])
+            arrays += [zero] * (dimension - len(arrays))
+        grads = gradient(self, arrays, loc, dimension)
+        shape = self.shape if loc is ValueLocation.NODAL else self.cell_shape
+        rows = [
+            [Located.wrap(g.reshape(shape), loc, self) for g in row] for row in grads
+        ]
+        if not isinstance(source, Vector):
+            return Vector(rows[0])
+        labels = "XYZ"
+        return Tensor({
+            labels[i] + labels[j]: rows[i][j]
+            for i in range(dimension)
+            for j in range(dimension)
+        })
+
+    def _parts_location(
+        self, parts: list[Any], location: ValueLocation | str | None
+    ) -> ValueLocation:
+        """Return the location of values *parts* of this zone.
+
+        Raises:
+            ValueError: If the parts are at different locations, or their size fits
+                neither the nodes nor the cells.
+        """
+        if location is not None:
+            loc = as_value_location(location)
+        else:
+            found = {
+                p._loc for p in parts if isinstance(p, Located) and p._loc is not None
+            }
+            if len(found) > 1:
+                raise ValueError("The components are at different value locations.")
+            if found:
+                loc = found.pop()
+            else:
+                size = np.size(parts[0])
+                if size == self.num_nodes:
+                    loc = ValueLocation.NODAL
+                elif size == self.num_elements:
+                    loc = ValueLocation.CELL_CENTERED
+                else:
+                    raise ValueError(
+                        f"{size} values fit neither the {self.num_nodes} nodes nor "
+                        f"the {self.num_elements} cells of zone {self._title!r}."
+                    )
+        count = self.num_nodes if loc is ValueLocation.NODAL else self.num_elements
+        for part in parts:
+            if np.size(part) != count:
+                raise ValueError(
+                    f"{np.size(part)} values do not fit the {count} "
+                    f"{'nodes' if loc is ValueLocation.NODAL else 'cells'} of zone "
+                    f"{self._title!r}."
+                )
+        return loc
+
+    def normals(
+        self,
+        location: ValueLocation | str = "cell",
+        *,
+        area: bool = False,
+    ) -> Vector:
+        """Return the normals of a surface zone, a 3-D :class:`~tecio.Vector`.
+
+        For FETRIANGLE and FEQUADRILATERAL zones, FEMIXED zones of triangles and
+        quadrilaterals, and ORDERED zones with two dimensions more than 1. A grid of
+        two coordinates is the plane ``z = 0``. The direction follows the
+        right-hand rule around the corners of each cell, for an ORDERED zone the
+        first grid direction (I, or J for a JK zone) crossed with the second.
+
+        Args:
+            location: ``"cell"`` for one normal per cell, ``"nodal"`` for one per node,
+                from the cells around it weighted by their area.
+            area: Return area vectors instead of unit normals: the area of each cell,
+                or the share of each node of the cells around it (a quarter of each
+                quadrilateral, a third of each triangle), so their sum is the area
+                vector of the surface.
+
+        Returns:
+            Vector: Located arrays, a zero normal where the area is zero.
+
+        Raises:
+            ValueError: If the zone is not such a surface, or has no grid.
+
+        Example:
+            >>> n = zone.normals()
+            >>> zone["p_x"] = (
+            ...     zone["p"].as_cell_centered() * zone.normals(area=True)["X"]
+            ... )
+        """
+        from ._geometry import area_vectors, nodal_area_vectors
+
+        loc = as_value_location(location)
+        cell = area_vectors(self)
+        if loc is ValueLocation.NODAL:
+            parts = nodal_area_vectors(self, cell)
+            shape = self.shape
+        else:
+            parts = cell
+            shape = self.cell_shape
+        vector = Vector([Located.wrap(p.reshape(shape), loc, self) for p in parts])
+        return vector if area else vector.normalized()
+
+    def _set_group(
+        self,
+        kind: str,
+        name: str,
+        labels: tuple[str, ...],
+        components: tuple[Any, ...],
+        location: ValueLocation | str | None,
+    ) -> None:
+        """Assign *components* of the *kind* group *name*, see :meth:`set_vector`.
+
+        Raises:
+            ValueError: If there is no dataset, or the group has other components.
+        """
+        dataset = self.dataset
+        if dataset is None:
+            raise ValueError(
+                f"A {kind} belongs to a dataset, add zone {self._title!r} to one first."
+            )
+        names = self._group_names(kind, name)
+        if names is not None and len(names) != len(labels):
+            raise ValueError(
+                f"The {kind} {name!r} has {len(names)} components, got {len(labels)}."
+            )
+        new = names is None
+        if new:
+            names = tuple(f"{name}_{label}" for label in labels)
+        kind_location = None if location is None else as_value_location(location)
+        for var_name, component in zip(names, components, strict=True):
+            if var_name in self.variables:
+                self._set_values(self.variables[var_name], component, kind_location)
+            else:
+                self.add_variable(var_name, component, location=kind_location)
+        if new:
+            dataset._set_group(kind, name, dict(zip(labels, names, strict=True)))
+
     def set_passive(self, variables: Iterable[int | str] | int | str) -> None:
         """Make variables passive in this zone, the only way to drop their data.
 
@@ -2050,7 +2400,7 @@ class Zone:
         *,
         variables: Iterable[int | str] | int | str | None = None,
         format: str | None = None,  # noqa: A002
-        precision: DataType | str = DataType.DOUBLE,
+        precision: DataType | str | None = None,
     ) -> list[str]:
         """Check that the zone is consistent and can be written.
 
@@ -2066,7 +2416,9 @@ class Zone:
             variables: Variables to check, names or 0-based indices. Defaults to all.
             format: ``"plt"``, ``"szplt"`` or ``"dat"``, to also check that the data
                 can be stored exactly in that format.
-            precision: Storage precision of PLT files, ``"single"`` or ``"double"``.
+            precision: Storage precision of PLT and DAT files, ``"single"`` or
+                ``"double"``. By default the narrowest that holds every variable
+                checked exactly, as :meth:`Dataset.write` chooses it.
 
         Returns:
             The problems found, an empty list if there are none.
@@ -2077,6 +2429,10 @@ class Zone:
         """
         fmt, kind = check_format(format), check_precision(precision)
         chosen = self._vars if variables is None else self._select(variables)
+        if kind is None:
+            kind = file_precision(
+                (var._values.dtype for var in chosen if var._values is not None), fmt
+            )
         dataset = self.dataset
         solution = dataset is not None and dataset.file_type is FileType.SOLUTION
         problems = self._problems(chosen, fmt, kind)
