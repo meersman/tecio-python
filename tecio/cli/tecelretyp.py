@@ -133,10 +133,8 @@ from .. import (
     FeCellShape,
     TecplotFEMixedZoneReader,
     TecplotFEZoneReader,
-    TecplotOrderedZoneReader,
     TecplotPolyZoneReader,
     TecplotReader,
-    TecplotSzlWriter,
     ValueLocation,
     ZoneType,
     collapse_cells,
@@ -144,8 +142,8 @@ from .. import (
     split_cells_by_shape,
 )
 from .. import open as tecio_open
+from .._copy import copy_zone
 from .._elements import CELL_SHAPE_DIMENSION, CELL_SHAPE_NUM_NODES
-from .._writer import poly_face_kwargs
 from .tecextract import _parse_index_list
 
 # Zone types that can collapse to a smaller type, with the zone type that all-small
@@ -857,6 +855,11 @@ def _write_zones(reader: TecplotReader, writer: Any, plans: list[_Plan]) -> None
     layouts: dict[int, _FEMixedLayout] = {}
     last_member = {p.root: p.index for p in plans if p.to_femixed}
     for plan, zone in zip(plans, reader.zones, strict=True):
+        if not plan.to_femixed and plan.target is None:
+            copy_zone(zone, writer)
+            continue
+        assert isinstance(zone, TecplotFEZoneReader)  # narrowed: only FE zones retype
+
         layout = None
         if plan.to_femixed:
             layout = layouts.get(plan.root)
@@ -893,61 +896,28 @@ def _write_zones(reader: TecplotReader, writer: Any, plans: list[_Plan]) -> None
             "aux": dict(zone.auxdata.items()) if len(zone.auxdata) > 0 else None,
         }
 
-        if isinstance(zone, TecplotOrderedZoneReader):
-            writer.write_ordered_zone(data=data, **common_kw)
-        elif isinstance(zone, TecplotPolyZoneReader):
-            con_sharing = zone.shared_connectivity
-            writer.write_poly_zone(
-                zone_type=zone.zone_type,
-                data=data,
-                con_sharing=con_sharing,
-                **({} if con_sharing is not None else poly_face_kwargs(zone)),
-                **common_kw,
-            )
-        elif isinstance(zone, TecplotFEZoneReader):
-            con_sharing = zone.shared_connectivity
-            if layout is not None:
-                writer.write_femixed_zone(
-                    data=data,
-                    cell_shapes=None if con_sharing is not None else layout.shapes,
-                    node_maps=None if con_sharing is not None else layout.node_maps,
-                    con_sharing=con_sharing,
-                    **common_kw,
-                )
-                if last_member[plan.root] == plan.index:
-                    del layouts[plan.root]  # the group is done, free the node maps
-            else:
-                zone_type = zone.zone_type
-                node_map = None if con_sharing is not None else zone.node_map
-                if plan.target is not None:
-                    if node_map is not None:
-                        node_map = collapse_cells(node_map, zone_type, plan.target)
-                    zone_type = plan.target
-                elif zone.face_neighbor_mode is not None and not isinstance(
-                    writer, TecplotSzlWriter
-                ):
-                    common_kw["face_neighbors"] = zone.get_face_connections()
-                    common_kw["face_neighbor_mode"] = zone.face_neighbor_mode
-                writer.write_fe_zone(
-                    zone_type=zone_type,
-                    data=data,
-                    node_map=node_map,
-                    con_sharing=con_sharing,
-                    **common_kw,
-                )
-        elif isinstance(zone, TecplotFEMixedZoneReader):
-            con_sharing = zone.shared_connectivity
+        con_sharing = zone.shared_connectivity
+        if layout is not None:
             writer.write_femixed_zone(
                 data=data,
-                cell_shapes=None if con_sharing is not None else zone.section_shapes,
-                node_maps=None if con_sharing is not None else zone.node_maps,
+                cell_shapes=None if con_sharing is not None else layout.shapes,
+                node_maps=None if con_sharing is not None else layout.node_maps,
                 con_sharing=con_sharing,
                 **common_kw,
             )
+            if last_member[plan.root] == plan.index:
+                del layouts[plan.root]  # the group is done, free the node maps
         else:
-            raise NotImplementedError(
-                f"Zone '{zone.title}' is not an ordered, FE, FEMIXED or poly zone; it "
-                "cannot be copied."
+            assert plan.target is not None  # narrowed: retyped to a classic type
+            node_map = None if con_sharing is not None else zone.node_map
+            if node_map is not None:
+                node_map = collapse_cells(node_map, zone.zone_type, plan.target)
+            writer.write_fe_zone(
+                zone_type=plan.target,
+                data=data,
+                node_map=node_map,
+                con_sharing=con_sharing,
+                **common_kw,
             )
 
 

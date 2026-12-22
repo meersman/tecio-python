@@ -138,15 +138,13 @@ from .. import (
     TecplotFEZoneReader,
     TecplotOrderedZoneReader,
     TecplotPolyZoneReader,
-    TecplotSzlWriter,
-    TecplotVariableReader,
     TecplotWriter,
     TecplotZoneReader,
     ValueLocation,
     ZoneType,
 )
 from .. import open as tecio_open
-from .._writer import poly_face_kwargs
+from .._copy import copy_zone
 
 # ---------------------------------------------------------------------------
 # Slice spec types
@@ -585,136 +583,9 @@ def _build_protected_set(
     return protected
 
 
-def _collect_zone_arrays(
-    zone: TecplotZoneReader,
-    num_vars: int,
-    zone_map: Mapping[int, int],
-) -> tuple[
-    list[TecplotVariableReader],
-    list[np.ndarray],
-    list[Any],
-    set[str],
-    dict[int | str, int],
-]:
-    """Read active variable arrays/metadata from *zone*, and passive/sharing sets.
-
-    Sharing references are renumbered with *zone_map*, which holds the output index of
-    every source zone written so far.
-
-    Args:
-        zone:     Source zone reader.
-        num_vars: Number of variables in the dataset.
-        zone_map: Source zone index to output zone index.
-
-    Returns:
-        ``(active_vars, data, locs, passive_vars, var_sharing)``: the first three cover
-        only active, non-shared variables, in dataset order.
-        ``passive_vars``/``var_sharing`` name the rest sparsely and are ready to pass
-        straight to the Write API.
-
-    """
-    active_vars: list[TecplotVariableReader] = []
-    data: list[np.ndarray] = []
-    locs: list[Any] = []
-    passive_vars: set[str] = set()
-    var_sharing: dict[int | str, int] = {}
-
-    for j in range(num_vars):
-        var = zone.variables[j]
-        sv = var.shared_zone  # 0-based source zone index, or None
-
-        if var.is_passive():
-            passive_vars.add(var.name)
-            continue
-        if sv is not None:
-            var_sharing[var.name] = zone_map[sv]
-            continue
-
-        arr = var.values
-        if arr is None or arr.size == 0:
-            passive_vars.add(var.name)
-            continue
-
-        active_vars.append(var)
-        data.append(arr)
-        locs.append(var.value_location)
-
-    return active_vars, data, locs, passive_vars, var_sharing
-
-
-def _write_zone_verbatim(
-    writer: TecplotWriter,
-    zone: TecplotZoneReader,
-    num_vars: int,
-    zone_map: Mapping[int, int],
-) -> None:
-    """Copy a zone to *writer* without modification, renumbering shared zones."""
-    _active_vars, data, locs, passive_vars, var_sharing = _collect_zone_arrays(
-        zone, num_vars, zone_map
-    )
-
-    zone_aux: dict[str, str] | None = (
-        dict(zone.auxdata.items()) if len(zone.auxdata) > 0 else None
-    )
-
-    kw: dict[str, Any] = {
-        "title": zone.title,
-        "value_locations": locs,
-        "passive_vars": passive_vars,
-        "var_sharing": var_sharing,
-        "solution_time": zone.solution_time,
-        "strand_id": zone.strand_id,
-        "aux": zone_aux,
-    }
-
-    if isinstance(zone, TecplotOrderedZoneReader):
-        writer.write_ordered_zone(data=data, **kw)
-    elif isinstance(zone, TecplotPolyZoneReader):
-        con_sharing = zone.shared_connectivity
-        writer.write_poly_zone(
-            zone_type=zone.zone_type,
-            data=data,
-            con_sharing=zone_map[con_sharing] if con_sharing is not None else None,
-            **(poly_face_kwargs(zone, zone_map) if con_sharing is None else {}),
-            **kw,
-        )
-    elif isinstance(zone, TecplotFEZoneReader):
-        con_sharing = zone.shared_connectivity
-        fe_kw = kw.copy()
-
-        # Face-neighbor connections
-        if zone.face_neighbor_mode is not None and not isinstance(
-            writer, TecplotSzlWriter
-        ):
-            fe_kw["face_neighbors"] = zone.get_face_connections()
-            fe_kw["face_neighbor_mode"] = zone.face_neighbor_mode
-        writer.write_fe_zone(
-            zone_type=zone.zone_type,
-            data=data,
-            node_map=None if con_sharing is not None else zone.node_map,
-            con_sharing=zone_map[con_sharing] if con_sharing is not None else None,
-            **fe_kw,
-        )
-    elif isinstance(zone, TecplotFEMixedZoneReader):
-        con_sharing = zone.shared_connectivity
-        writer.write_femixed_zone(
-            data=data,
-            cell_shapes=None if con_sharing is not None else zone.section_shapes,
-            node_maps=None if con_sharing is not None else zone.node_maps,
-            con_sharing=zone_map[con_sharing] if con_sharing is not None else None,
-            **kw,
-        )
-    else:
-        raise NotImplementedError(
-            f"Zone '{zone.title}' is neither an ordered, classic FE, FEMIXED nor poly "
-            "zone; writing is not supported for it."
-        )
-
-
 def _write_zone_protected(
     writer: TecplotWriter,
     zone: TecplotZoneReader,
-    num_vars: int,
     zone_map: Mapping[int, int],
     keep_vars: set[str],
 ) -> None:
@@ -731,88 +602,28 @@ def _write_zone_protected(
     Args:
         writer:    Open writer instance.
         zone:      Source zone reader.
-        num_vars:  Number of variables in the dataset.
         zone_map:  Source zone index to output zone index.
         keep_vars: Names of the variables that stay active.
 
     """
-    active_vars, data, locs, passive_vars, var_sharing = _collect_zone_arrays(
-        zone, num_vars, zone_map
+    own = [
+        j
+        for j, var in enumerate(zone.variables)
+        if not var.is_passive() and var.shared_zone is None and var.num_values > 0
+    ]
+    kept = [j for j in own if zone.variables[j].name in keep_vars] or own[:1]
+    copy_zone(
+        zone,
+        writer,
+        passive=set(own) - set(kept),
+        zone_map=zone_map,
+        strand_id=0,  # force stationary so it is invisible in time animation
     )
-
-    if active_vars and not any(var.name in keep_vars for var in active_vars):
-        keep_vars = {active_vars[0].name}
-    writer_data: list[np.ndarray] = []
-    writer_locs: list[Any] = []
-    for var, arr, loc in zip(active_vars, data, locs, strict=True):
-        if var.name in keep_vars:
-            writer_data.append(arr)
-            writer_locs.append(loc)
-        else:
-            passive_vars.add(var.name)
-
-    zone_aux: dict[str, str] | None = (
-        dict(zone.auxdata.items()) if len(zone.auxdata) > 0 else None
-    )
-
-    kw: dict[str, Any] = {
-        "title": zone.title,
-        "value_locations": writer_locs,
-        "passive_vars": passive_vars,
-        "var_sharing": var_sharing,
-        "solution_time": zone.solution_time,
-        "strand_id": 0,  # force stationary so it is invisible in time animation
-        "aux": zone_aux,
-    }
-
-    if isinstance(zone, TecplotOrderedZoneReader):
-        writer.write_ordered_zone(data=writer_data, **kw)
-    elif isinstance(zone, TecplotPolyZoneReader):
-        con_sharing = zone.shared_connectivity
-        writer.write_poly_zone(
-            zone_type=zone.zone_type,
-            data=writer_data,
-            con_sharing=con_sharing,
-            **({} if con_sharing is not None else poly_face_kwargs(zone)),
-            **kw,
-        )
-    elif isinstance(zone, TecplotFEZoneReader):
-        con_sharing = zone.shared_connectivity
-        fe_kw = kw.copy()
-
-        # Face-neighbor connections
-        if zone.face_neighbor_mode is not None and not isinstance(
-            writer, TecplotSzlWriter
-        ):
-            fe_kw["face_neighbors"] = zone.get_face_connections()
-            fe_kw["face_neighbor_mode"] = zone.face_neighbor_mode
-        writer.write_fe_zone(
-            zone_type=zone.zone_type,
-            data=writer_data,
-            node_map=None if con_sharing is not None else zone.node_map,
-            con_sharing=con_sharing,
-            **fe_kw,
-        )
-    elif isinstance(zone, TecplotFEMixedZoneReader):
-        con_sharing = zone.shared_connectivity
-        writer.write_femixed_zone(
-            data=writer_data,
-            cell_shapes=None if con_sharing is not None else zone.section_shapes,
-            node_maps=None if con_sharing is not None else zone.node_maps,
-            con_sharing=con_sharing,
-            **kw,
-        )
-    else:
-        raise NotImplementedError(
-            f"Zone '{zone.title}' is neither an ordered, classic FE, FEMIXED nor poly "
-            "zone; writing is not supported for it."
-        )
 
 
 def _slice_and_write_ordered(
     writer: TecplotWriter,
     zone: TecplotOrderedZoneReader,
-    num_vars: int,
     sl_i: slice,
     sl_j: slice,
     sl_k: slice,
@@ -820,12 +631,12 @@ def _slice_and_write_ordered(
 ) -> bool:
     """Apply IJK slices to an ordered zone and write it.
 
-    Sharing references are renumbered with *zone_map*.
+    Sharing references are renumbered with *zone_map*. A variable shared from a zone
+    that is not written is sliced as data of this zone.
 
     Args:
         writer:   Open writer instance.
         zone:     Source ordered zone reader.
-        num_vars: Number of variables.
         sl_i:     Python slice for I axis.
         sl_j:     Python slice for J axis.
         sl_k:     Python slice for K axis.
@@ -845,12 +656,15 @@ def _slice_and_write_ordered(
     if ni_out == 0 or nj_out == 0 or nk_out == 0:
         return False
 
-    active_vars, data, locs, passive_vars, var_sharing = _collect_zone_arrays(
-        zone, num_vars, zone_map
-    )
-
-    sliced_data: list[np.ndarray] = []
-    for var, arr in zip(active_vars, data, strict=True):
+    sliced_data: dict[int, np.ndarray] = {}
+    for j, var in enumerate(zone.variables):
+        if var.is_passive():
+            continue
+        if var.shared_zone is not None and var.shared_zone in zone_map:
+            continue
+        arr = var.values
+        if arr is None or arr.size == 0:
+            continue
         if var.value_location == ValueLocation.CELL_CENTERED:
             # Cell array has shape (I-1, J-1, K-1).
             # Cell c sits between nodes c and c+1. For a nodal selection
@@ -881,21 +695,14 @@ def _slice_and_write_ordered(
             grid = arr.reshape(ni, nj, nk, order="F")
             sliced = grid[sl_i, sl_j, sl_k]
 
-        sliced_data.append(np.ascontiguousarray(sliced))
+        sliced_data[j] = np.ascontiguousarray(sliced)
 
-    zone_aux: dict[str, str] | None = (
-        dict(zone.auxdata.items()) if len(zone.auxdata) > 0 else None
-    )
-
-    writer.write_ordered_zone(
-        data=sliced_data,
-        title=zone.title,
-        value_locations=locs,
-        passive_vars=passive_vars,
-        var_sharing=var_sharing,
-        solution_time=zone.solution_time,
-        strand_id=zone.strand_id,
-        aux=zone_aux,
+    copy_zone(
+        zone,
+        writer,
+        values=sliced_data,
+        zone_map=zone_map,
+        dimensions=(ni_out, nj_out, nk_out),
     )
     return True
 
@@ -1064,7 +871,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if zi in protected_vars:
                         # Write as a grid anchor to preserve sharing.
                         _write_zone_protected(
-                            writer, zone, num_vars, zone_map, protected_vars[zi]
+                            writer, zone, zone_map, protected_vars[zi]
                         )
                         zones_written += 1
                         zones_protected += 1
@@ -1078,7 +885,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                         written = _slice_and_write_ordered(
                             writer,
                             zone,
-                            num_vars,
                             sl_i,
                             sl_j,
                             sl_k,
@@ -1101,10 +907,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "written verbatim.",
                             file=sys.stderr,
                         )
-                        _write_zone_verbatim(writer, zone, num_vars, zone_map)
+                        copy_zone(zone, writer, zone_map=zone_map)
 
                     else:
-                        _write_zone_verbatim(writer, zone, num_vars, zone_map)
+                        copy_zone(zone, writer, zone_map=zone_map)
 
                     zones_written += 1
 

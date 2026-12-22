@@ -180,12 +180,10 @@ import numpy as np
 import numpy.typing as npt
 
 from .. import (
-    TecplotFEMixedZoneReader,
     TecplotFEZoneReader,
     TecplotOrderedZoneReader,
     TecplotPolyZoneReader,
     TecplotReader,
-    TecplotSzlWriter,
     TecplotWriter,
     TecplotZoneReader,
     ValueLocation,
@@ -193,7 +191,7 @@ from .. import (
     match_nodes,
 )
 from .. import open as tecio_open
-from .._writer import poly_face_kwargs
+from .._copy import copy_zone
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -781,133 +779,54 @@ def _write_zone(
                           written for this zone are put in the order of that zone.
                           ``None`` leaves them as they are.
     """
-    zt = zone.zone_type
-
-    data: list[np.ndarray] = []
-    value_locations: list[Any] = []
-    passive_vars: set[str] = set()
-    var_sharing: dict[str, int] = {}
-
+    shared_grid = grid_var_indices is not None and grid_reference is not None
+    var_sharing: dict[int, int] = {}
+    reordered: dict[int, np.ndarray] = {}
     for union_i, local_idx in enumerate(local_index_map, start=1):
-        name = union_vars[union_i - 1]
-        is_grid_var = grid_var_indices is not None and union_i in grid_var_indices
-
-        if is_grid_var and grid_reference is not None:
+        if local_idx is None:
+            continue
+        if shared_grid and union_i in grid_var_indices:
             # An earlier zone with the same grid already wrote it so share rather than
             # duplicate
-            var_sharing[name] = grid_reference
+            var_sharing[local_idx] = grid_reference
             continue
-
-        if local_idx is None:
-            # Variable not in this file -- mark passive.
-            passive_vars.add(name)
+        if grid_match is None:
             continue
-
         var = zone.variables[local_idx]
-
         if var.is_passive():
-            passive_vars.add(name)
             continue
-
         sv = var.shared_zone
-        remapped = zone_index_map.get(sv) if sv is not None else None
-
-        if remapped is not None:
-            # Source zone was already written earlier in this file -> preserve sharing
-            # relationship
-            var_sharing[name] = remapped
-            continue
-
+        if sv is not None and sv in zone_index_map:
+            continue  # the sharing is kept
+        is_cell = var.value_location == ValueLocation.CELL_CENTERED
+        order = grid_match.cell_order if is_cell else grid_match.node_order
         arr = var.values
-        if arr is None or arr.size == 0:
-            passive_vars.add(name)
-        else:
-            if grid_match is not None:
-                is_cell = var.value_location == ValueLocation.CELL_CENTERED
-                order = grid_match.cell_order if is_cell else grid_match.node_order
-                if order is not None:
-                    arr = arr[order]
-            data.append(arr)
-            value_locations.append(var.value_location)
+        if order is not None and arr is not None and arr.size:
+            # Put the data in the order of the zone whose grid is shared
+            reordered[local_idx] = arr[order]
 
-    zone_aux: dict[str, str] = {}
-    if len(zone.auxdata) > 0:
-        zone_aux = dict(zone.auxdata.items())
     # Always added, source provenance is cheap to record and easy to ignore in the
     # Tecplot GUI if unwanted
+    zone_aux = dict(zone.auxdata.items())
     zone_aux["SourceFile"] = str(source_path)
     zone_aux["SourceFileName"] = source_path.name
 
-    s_time = solution_time if solution_time is not None else zone.solution_time
-    s_id = strand_id if strand_id is not None else zone.strand_id
-
-    common_kw: dict[str, Any] = {
-        "title": zone.title,
-        "value_locations": value_locations,
-        "passive_vars": passive_vars,
-        "var_sharing": var_sharing,
-        "solution_time": s_time,
-        "strand_id": s_id,
-        "aux": zone_aux,
-    }
-
-    if isinstance(zone, TecplotOrderedZoneReader):
-        writer.write_ordered_zone(data=data, **common_kw)
-    elif isinstance(zone, TecplotPolyZoneReader):
-        if grid_var_indices is not None and grid_reference is not None:
-            # The reference zone has an identical face map (checked by hash).
-            con_remapped: int | None = grid_reference
-        else:
-            con_src = zone.shared_connectivity
-            con_remapped = zone_index_map.get(con_src) if con_src is not None else None
-        # Boundary connections follow the output numbering of this file's zones, a zone
-        # may also be connected to itself.
-        zone_map = {**zone_index_map, zone.zone_index: writer.current_zone + 1}
-        writer.write_poly_zone(
-            zone_type=zt,
-            data=data,
-            con_sharing=con_remapped,
-            **({} if con_remapped is not None else poly_face_kwargs(zone, zone_map)),
-            **common_kw,
-        )
-    elif isinstance(zone, TecplotFEZoneReader):
-        if grid_var_indices is not None and grid_reference is not None:
-            # Share connectivity from the same reference zone as the grid variables,
-            # its node map describes the same cells.
-            con_remapped = grid_reference
-        else:
-            con_src = zone.shared_connectivity
-            con_remapped = zone_index_map.get(con_src) if con_src is not None else None
-        fe_kw = common_kw.copy()
-
-        # Face-neighbor connections
-        if zone.face_neighbor_mode is not None and not isinstance(
-            writer, TecplotSzlWriter
-        ):
-            fe_kw["face_neighbors"] = zone.get_face_connections()
-            fe_kw["face_neighbor_mode"] = zone.face_neighbor_mode
-        writer.write_fe_zone(
-            zone_type=zt,
-            data=data,
-            node_map=None if con_remapped is not None else zone.node_map,
-            con_sharing=con_remapped,
-            **fe_kw,
-        )
-    elif isinstance(zone, TecplotFEMixedZoneReader):
-        con_src = zone.shared_connectivity
-        con_remapped = zone_index_map.get(con_src) if con_src is not None else None
-        writer.write_femixed_zone(
-            data=data,
-            cell_shapes=None if con_remapped is not None else zone.section_shapes,
-            node_maps=None if con_remapped is not None else zone.node_maps,
-            con_sharing=con_remapped,
-            **common_kw,
-        )
-    else:
-        raise NotImplementedError(
-            f"Zone '{zone.title}' is neither an ordered, classic FE, FEMIXED nor poly "
-            "zone; merging is not supported for it."
-        )
+    # The zone sharing the grid also shares its connectivity: its node map, or face
+    # map, describes the same cells. Boundary connections of a poly zone follow the
+    # output numbering of this file's zones, and a zone may be connected to itself.
+    is_mesh = isinstance(zone, (TecplotFEZoneReader, TecplotPolyZoneReader))
+    copy_zone(
+        zone,
+        writer,
+        variables=local_index_map,
+        values=reordered,
+        zone_map={**zone_index_map, zone.zone_index: writer.current_zone + 1},
+        var_sharing=var_sharing,
+        con_sharing=grid_reference if shared_grid and is_mesh else None,
+        solution_time=solution_time,
+        strand_id=strand_id,
+        aux=zone_aux,
+    )
 
 
 # --------------------------------------------------------------------------------------
