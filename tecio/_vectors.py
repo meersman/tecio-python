@@ -398,7 +398,10 @@ def plane_axes(dimension: int, grid_axes: Sequence[int]) -> tuple[int, ...]:
 
 
 def restrict_rotation(
-    rotation: npt.NDArray[np.float64], axes: Sequence[int], what: str
+    rotation: npt.NDArray[np.float64],
+    axes: Sequence[int],
+    what: str,
+    hint: str = "",
 ) -> npt.NDArray[np.float64]:
     """Return the part of a 3-D *rotation* that turns the space of *axes*.
 
@@ -406,6 +409,7 @@ def restrict_rotation(
         rotation: A ``3 x 3`` rotation, see :func:`space_rotation`.
         axes: The axes of *what*, 0-based, all three or two.
         what: What turns, for the message: ``"the grid"``, ``"vector 'V'"``.
+        hint: How to make it 3-D, for the message; ``{axis}`` is the missing axis.
 
     Returns:
         The rotation of those axes, ``3 x 3`` or ``2 x 2``.
@@ -419,11 +423,14 @@ def restrict_rotation(
     (normal,) = {0, 1, 2} - set(axes)
     if not np.isclose(rotation[normal, normal], 1.0, atol=1e-9):
         plane = "".join(_AXES[a].lower() for a in axes)
-        raise ValueError(
+        axis = _AXES[normal].lower()
+        message = (
             f"{what[0].upper()}{what[1:]} lies in the {plane} plane and turns about "
-            f"{_AXES[normal].lower()} only, this matrix moves the "
-            f"{_AXES[normal].lower()} axis."
+            f"{axis} only, this matrix moves the {axis} axis."
         )
+        if hint:
+            message += " " + hint.format(axis=axis, AXIS=axis.upper())
+        raise ValueError(message)
     return rotation[np.ix_(axes, axes)]
 
 

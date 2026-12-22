@@ -1692,6 +1692,19 @@ class TestTecscaleRotate:
             tecio.Dataset(dst).zones[0].get_array("Y"), [1, 0], atol=1e-12
         )
 
+    def test_2d_grid_out_of_plane(self, tmp_path: Path, capsys) -> None:
+        src = tmp_path / "plane.szplt"
+        ds = tecio.Dataset()
+        ds.create_ordered_zone(title="a", data={"x": np.ones(2), "y": np.zeros(2)})
+        ds.set_grid(x="x", y="y")
+        ds.write(src)
+        dst = tmp_path / "out.szplt"
+        assert tecscale(["--rotate", "-y", "90", "-o", str(dst), str(src)]) == 1
+        err = capsys.readouterr().err
+        assert "turns about z only" in err
+        assert "The file has no z coordinate" in err
+        assert not dst.exists()
+
     def test_one_zone_shared_from(self, tmp_path: Path) -> None:
         """Rotating the zone others share the grid from leaves theirs as it was."""
         src = tmp_path / "flow.plt"

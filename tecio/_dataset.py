@@ -2953,8 +2953,22 @@ class Dataset:
             center = np.asarray(origin, dtype=np.float64)
             if center.shape != (n,):
                 raise ValueError(f"origin needs {n} coordinates, got {origin!r}.")
+        coords = ", ".join(
+            f"{k}={self._ref_vars[k]!r}" for k in GRID_VARIABLES if k in self._ref_vars
+        )
         groups: list[tuple[str, tuple[str, ...], npt.NDArray[np.float64]]] = [
-            ("grid", grid, restrict_rotation(space, axes, "the grid"))
+            (
+                "grid",
+                grid,
+                restrict_rotation(
+                    space,
+                    axes,
+                    "the grid",
+                    "To turn it out of its plane, add the coordinate first: "
+                    "zone['{axis}'] = 0.0 in every zone, then "
+                    f"ds.set_grid({coords}, {{axis}}='{{axis}}').",
+                ),
+            )
         ]
         taken = set(grid)
         for kind, found in (("vector", self.vectors), ("tensor", self.tensors)):
@@ -2962,8 +2976,24 @@ class Dataset:
                 dim = len(names) if kind == "vector" else (2 if len(names) < 6 else 3)
                 if names == grid:
                     continue  # a position vector turns with the grid
+                plane = plane_axes(dim, axes)
+                if kind == "vector":
+                    # The components of the 3-D vector, a new one for the missing axis
+                    (missing,) = {0, 1, 2} - set(plane) if dim == 2 else {0}
+                    parts = [repr(n) for n in names]
+                    parts.insert(missing, f"'{group}_{{AXIS}}'")
+                    hint = (
+                        "To turn it out of its plane, make it 3-D first: "
+                        f"zone['{group}_{{AXIS}}'] = 0.0 in every zone, then "
+                        f"ds.set_vector({group!r}, [{', '.join(parts)}])."
+                    )
+                else:
+                    hint = (
+                        "To turn it out of its plane, make it 3-D first with the "
+                        "components for {axis} and set_tensor()."
+                    )
                 r = restrict_rotation(
-                    space, plane_axes(dim, axes), f"the {dim}-D {kind} {group!r}"
+                    space, plane, f"the {dim}-D {kind} {group!r}", hint
                 )
                 if taken & set(names):
                     raise ValueError(

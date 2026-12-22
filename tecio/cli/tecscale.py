@@ -523,7 +523,14 @@ def _rotation_groups(
         (
             "grid",
             [names.index(n) for n in grid],
-            restrict_rotation(space, axes, "the grid"),
+            restrict_rotation(
+                space,
+                axes,
+                "the grid",
+                "The file has no {axis} coordinate: add a {axis} variable, 0 in "
+                "every zone, and make it the grid's {AXIS} (Common.{AXIS}Var) first, "
+                "with tecio.Dataset for example.",
+            ),
             center,
         )
     ]
@@ -537,7 +544,11 @@ def _rotation_groups(
                 else (2 if len(components) < 6 else 3)
             )
             r = restrict_rotation(
-                space, plane_axes(dim, axes), f"the {dim}-D {kind} {name!r}"
+                space,
+                plane_axes(dim, axes),
+                f"the {dim}-D {kind} {name!r}",
+                f"Give the {kind} its {{AXIS}} components first, with tecio.Dataset "
+                "for example.",
             )
             groups.append((kind, [names.index(n) for n in components], r, None))
     return groups

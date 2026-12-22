@@ -697,6 +697,41 @@ class TestRotate:
             ds.rotate(tecio.rotation_matrix(30, "x"))
         np.testing.assert_array_equal(ds.zones[0].get_array("u"), before)
 
+    def test_out_of_plane_after_adding_z(self) -> None:
+        """Turning a 2-D grid out of its plane is refused, with how to add z."""
+        ds = Dataset()
+        zone = ds.create_ordered_zone(
+            title="a",
+            data={
+                "x": np.array([1.0, 2.0]),
+                "y": np.array([0.0, 3.0]),
+                "u": np.ones(2),
+                "v": np.zeros(2),
+            },
+        )
+        ds.set_grid(x="x", y="y")
+        ds.set_vector("Velocity", ["u", "v"])
+        r = tecio.rotation_matrix(90, "y")
+        with pytest.raises(
+            ValueError,
+            match=r"zone\['z'\] = 0.0 in every zone, then "
+            r"ds.set_grid\(x='x', y='y', z='z'\)",
+        ):
+            ds.rotate(r)
+        zone["z"] = 0.0
+        ds.set_grid(x="x", y="y", z="z")
+        with pytest.raises(
+            ValueError,
+            match=r"ds.set_vector\('Velocity', \['u', 'v', 'Velocity_Z'\]\)",
+        ):
+            ds.rotate(r)
+        zone["Velocity_Z"] = 0.0
+        ds.set_vector("Velocity", ["u", "v", "Velocity_Z"])
+        ds.rotate(r)
+        np.testing.assert_allclose(zone.get_array("x"), 0, atol=1e-15)
+        np.testing.assert_allclose(zone.get_array("z"), [-1, -2])
+        np.testing.assert_allclose(zone.get_array("Velocity_Z"), -1)
+
     def test_xz_grid(self) -> None:
         """A grid of x and z turns about y, a 2-D vector on it lies in its plane."""
         ds = Dataset()

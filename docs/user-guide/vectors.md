@@ -144,7 +144,16 @@ The grid and the vectors need not have the same dimension. A 2-D grid of `x`
 and `y` with a 3-D velocity `u`, `v`, `w` is common in CFD: the grid turns in
 its plane, about z, and the velocity turns with the 3-D rotation, so `w` stays
 as it is. A rotation that would take the grid out of its plane, about x for
-example, is refused. A 2-D vector or tensor lies in the plane of a 2-D grid
+example, is refused: add the coordinate first, and the grid is 3-D.
+
+```python
+for zone in ds.zones:
+    zone["z"] = 0.0
+ds.set_grid(x="x", y="y", z="z")
+ds.rotate(tecio.rotation_matrix(90, "y"))  # the x-y plane becomes the y-z plane
+```
+
+A 2-D vector needs its Z component in the same way, the error says how. A 2-D vector or tensor lies in the plane of a 2-D grid
 (the x-z plane for a grid of `x` and `z`), and in the x-y plane of a 3-D grid.
 
 ```python
