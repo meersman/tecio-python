@@ -141,6 +141,7 @@ Requirements
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 import sys
@@ -226,6 +227,7 @@ _VTK_CELL_TYPE: dict[Any, int] = (
 )
 
 
+@functools.cache
 def _wedge_order() -> tuple[int, ...] | None:
     """Return how this VTK numbers the nodes of a Tecplot prism, ``None`` if as Tecplot.
 
@@ -233,7 +235,8 @@ def _wedge_order() -> tuple[int, ...] | None:
     second, node ``i + 3`` above node ``i``. VTK 9.7 numbers a wedge the same way;
     earlier VTK, as its ``vtkWedge`` documentation still says, with the first triangle
     the other way around (VTK merge request 12988). Asking VTK whether the faces of a
-    wedge in Tecplot's order point out works for development builds too.
+    wedge in Tecplot's order point out works for development builds too. Asked on
+    first use: the documentation imports the module without VTK.
 
     Returns:
         ``(0, 2, 1, 3, 5, 4)``, which turns either order into the other, or ``None``.
@@ -251,13 +254,9 @@ def _wedge_order() -> tuple[int, ...] | None:
     return None if outward else (0, 2, 1, 3, 5, 4)
 
 
-#: Node order of a Tecplot prism as a VTK wedge of this VTK, ``None`` if the same
-_WEDGE_ORDER = _wedge_order()
-
-
 # Maps a FEMIXED cell shape to its VTK cell type. Tecplot and VTK number the nodes of
 # every one of these shapes the same way, but a prism (a VTK wedge) before VTK 9.7,
-# see _WEDGE_ORDER.
+# see _wedge_order.
 _VTK_SHAPE_TYPE: dict[Any, int] = (
     {
         FeCellShape.BAR: VTK_LINE,
@@ -843,12 +842,9 @@ def _cells_template(zone: _TecioZone, label: str) -> vtkUnstructuredGrid:
         )
         sizes = np.repeat(widths, counts)
         sections = zip(zone.section_shapes or (), maps, strict=True)
+        wedge = _wedge_order()
         connectivity = np.concatenate([
-            (
-                m[:, list(_WEDGE_ORDER)]
-                if _WEDGE_ORDER and _VTK_SHAPE_TYPE[shape] == VTK_WEDGE
-                else m
-            )
+            (m[:, list(wedge)] if wedge and _VTK_SHAPE_TYPE[shape] == VTK_WEDGE else m)
             .astype(np.int64)
             .ravel()
             for shape, m in sections

@@ -117,6 +117,7 @@ Requirements
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import sys
@@ -178,6 +179,7 @@ _EXTENSIONS = "szplt plt bin dat tec"
 _FILE_DESCRIPTION = "Tecplot 360 Data Files"
 
 
+@functools.cache
 def _wedge_order() -> tuple[int, ...] | None:
     """Return how this VTK numbers the nodes of a Tecplot prism, ``None`` if as Tecplot.
 
@@ -185,7 +187,8 @@ def _wedge_order() -> tuple[int, ...] | None:
     second, node ``i + 3`` above node ``i``. VTK 9.7 numbers a wedge the same way;
     earlier VTK, as its ``vtkWedge`` documentation still says, with the first triangle
     the other way around (VTK merge request 12988). Asking VTK whether the faces of a
-    wedge in Tecplot's order point out works for development builds too.
+    wedge in Tecplot's order point out works for development builds too. Asked on
+    first use: the documentation imports the module without VTK.
 
     Returns:
         ``(0, 2, 1, 3, 5, 4)``, which turns either order into the other, or ``None``.
@@ -203,14 +206,10 @@ def _wedge_order() -> tuple[int, ...] | None:
     return None if outward else (0, 2, 1, 3, 5, 4)
 
 
-#: Node order of a Tecplot prism as a VTK wedge of this VTK, ``None`` if the same
-_WEDGE_ORDER = _wedge_order()
-
-
 # The classic cells: cell dimension, nodes per cell, and the Tecplot zone type and
 # FEMIXED cell shape they become. Wedges and pyramids have no classic zone type. The
 # node order of every one of them is the same in VTK and Tecplot, but a wedge before
-# VTK 9.7, see _WEDGE_ORDER and _cell_nodes.
+# VTK 9.7, see _wedge_order and _cell_nodes.
 _CELLS: dict[int, tuple[int, int, Any, Any]] = (
     {
         VTK_LINE: (1, 2, ZoneType.FELINESEG, FeCellShape.BAR),
@@ -894,8 +893,8 @@ def _cell_nodes(
     The nodes of wedges, *vtk_type* ``VTK_WEDGE``, are put in Tecplot's prism order.
     """
     nodes = connectivity[offsets[cells][:, None] + np.arange(width)]
-    if vtk_type == VTK_WEDGE and _WEDGE_ORDER:
-        nodes = nodes[:, list(_WEDGE_ORDER)]
+    if vtk_type == VTK_WEDGE and (order := _wedge_order()):
+        nodes = nodes[:, list(order)]
     return nodes
 
 
