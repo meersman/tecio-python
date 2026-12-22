@@ -1720,6 +1720,31 @@ class TestTecscaleRotate:
         got = [(z.get_array("u")[0], z.get_array("v")[0]) for z in out.zones]
         np.testing.assert_allclose(got, [(-2, 1), (-4, 3), (-4, 1)], atol=1e-12)
 
+        # Scaled and rotated: zone C takes u scaled in A, v scaled in B
+        assert (
+            tecscale([
+                "-v",
+                "u",
+                "-s",
+                "2",
+                "-v",
+                "v",
+                "--offset",
+                "1",
+                "--rotate",
+                "-z",
+                "90",
+                "-o",
+                str(dst),
+                "-f",
+                str(src),
+            ])
+            == 0
+        )
+        out = tecio.Dataset(dst)
+        got = [(z.get_array("u")[0], z.get_array("v")[0]) for z in out.zones]
+        np.testing.assert_allclose(got, [(-3, 2), (-5, 6), (-5, 2)], atol=1e-12)
+
     def test_2d_grid_out_of_plane(self, tmp_path: Path, capsys) -> None:
         src = tmp_path / "plane.szplt"
         ds = tecio.Dataset()

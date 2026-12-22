@@ -143,7 +143,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -555,13 +555,18 @@ def _rotation_groups(
 
 
 def _rotate_zone(
-    zone: Any, groups: list[_Group], values: dict[int, Any], every_zone: bool
+    zone: Any,
+    groups: list[_Group],
+    values: dict[int, Any],
+    every_zone: bool,
+    transforms: Mapping[int, tuple[float, float]],
 ) -> None:
     """Put the rotated grid, vectors and tensors of *zone* in *values*.
 
     A group shared whole from one other zone keeps the sharing when every zone
     turns, its source zone turns it. Components shared from different zones are
-    read and turned here.
+    read, scaled as *transforms* asks if the scaling left them to their source
+    zone, and turned here.
 
     Raises:
         ValueError: If a group is passive in part.
@@ -582,13 +587,19 @@ def _rotate_zone(
         shared = len(sources) == 1 and None not in sources
         if shared and every_zone and not any(j in values for j in indices):
             continue
-        # The values of the file are read only when not scaled already
-        arrays = [
-            np.asarray(values[j], dtype=np.float64)
-            if j in values
-            else np.asarray(var.values, dtype=np.float64)
-            for j, var in zip(indices, variables, strict=True)
-        ]
+        # The values of the file are read only when not scaled already. A shared
+        # component was left to its source zone, which scales it there: scaled here
+        # too, the group no longer shares it
+        arrays = []
+        for j, var in zip(indices, variables, strict=True):
+            if j in values:
+                arrays.append(np.asarray(values[j], dtype=np.float64))
+                continue
+            array = np.asarray(var.values, dtype=np.float64)
+            if j in transforms:
+                scale, offset = transforms[j]
+                array = array * scale + offset
+            arrays.append(array)
         if kind == "tensor":
             labels = group_labels("tensor", len(arrays))
             rotated = Tensor(dict(zip(labels, arrays, strict=True))).rotate(matrix)
@@ -719,7 +730,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 continue
                             # Promote to float64 to keep precision in the operation
                             scaled[j] = arr.astype(np.float64) * scale + offset
-                        _rotate_zone(zone, groups, scaled, every_zone)
+                        _rotate_zone(zone, groups, scaled, every_zone, transforms)
                         if not every_zone:
                             changed = set(scaled)
                     else:

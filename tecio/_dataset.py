@@ -1831,6 +1831,10 @@ class Dataset:
         Returns:
             The zone of this dataset, *zone* itself unless it was copied or belonged
             to a dataset.
+
+        Raises:
+            ValueError: If the zone holds the components of a vector or tensor of the
+                dataset at different value locations.
         """
         if copy and isinstance(zone, Zone):
             zone = zone.copy(deep=True)
@@ -1838,6 +1842,7 @@ class Dataset:
             # Inserting at the end is allowed, as for a list
             count = len(self._zones)
             index = count if index == count else _as_index(index, count, "zone")
+        self._check_new_zone(zone)
         return self._attach(zone, index)
 
     def _create_zone(
@@ -1854,7 +1859,9 @@ class Dataset:
         """
         if title is None:
             title = f"Zone {len(self._zones) + 1}"
-        return self._attach(Zone(title, zone_type, data, **options))
+        zone = Zone(title, zone_type, data, **options)
+        self._check_new_zone(zone)
+        return self._attach(zone)
 
     @staticmethod
     def _creation_type(
@@ -2278,7 +2285,9 @@ class Dataset:
 
         Raises:
             ValueError: If the variable has data in a zone chosen, if both *values*
-                and *func* are given, or if a result does not fit its zone.
+                and *func* are given, if a result does not fit its zone, or would put
+                a component of a vector or tensor at another location than the
+                others.
             TypeError: If *func* returns ``None``.
 
         Example:
@@ -2348,6 +2357,10 @@ class Dataset:
             array, kind = plan.values[name]
             if kind is ValueLocation.CELL_CENTERED and name in grid:
                 raise ValueError(f"Grid variable {name!r} must stay nodal.")
+            if exists:
+                mismatch = self._component_mismatch(zone, name, kind)
+                if mismatch:
+                    raise ValueError(mismatch)
             # One array given to several zones is shared, so they need one shape
             dims = plan.dims or zone._dims
             if dims is not None and array.ndim:
@@ -2925,6 +2938,24 @@ class Dataset:
             aux[label_key] = label
             aux[size_key] = str(len(names))
 
+    def _groups_of(self, name: str) -> list[tuple[str, str, tuple[str, ...]]]:
+        """Return the whole vectors and tensors that variable *name* is a component of.
+
+        A group the dataset holds in part is not one: its variables are scalars.
+
+        Returns:
+            ``(kind, group, component names)`` of each.
+        """
+        aux = self._var_aux.get(name)
+        if not aux or not any(keys[0] in aux for keys in KINDS.values()):
+            return []
+        return [
+            (kind, group, names)
+            for kind, found in (("vector", self.vectors), ("tensor", self.tensors))
+            for group, names in found.items()
+            if name in names
+        ]
+
     def _component_mismatch(
         self, zone: Zone, name: str, location: ValueLocation
     ) -> str | None:
@@ -2933,19 +2964,9 @@ class Dataset:
         A component of a vector or tensor stays at the location of the other
         components that have data in the zone.
         """
-        aux = self._var_aux.get(name)
-        if not aux:
-            return None
-        for kind, (name_key, _, _) in KINDS.items():
-            group = aux.get(name_key)
-            if group is None:
-                continue
-            for other, other_aux in self._var_aux.items():
-                if (
-                    other == name
-                    or other_aux.get(name_key) != group
-                    or other not in self._var_pos
-                ):
+        for kind, group, names in self._groups_of(name):
+            for other in names:
+                if other == name:
                     continue
                 var = zone._vars[self._var_pos[other]]
                 if var._values is not None and var._location is not location:
@@ -2956,6 +2977,27 @@ class Dataset:
                         f"zone.set_{kind}({group!r}, ...) to change its value location."
                     )
         return None
+
+    def _check_new_zone(self, zone: Zone) -> None:
+        """Check that a zone about to be added holds each vector and tensor at one place.
+
+        Raises:
+            ValueError: If the components of one are at different value locations.
+        """
+        if not isinstance(zone, Zone):
+            return
+        held = {var._name: var for var in zone._vars if var._values is not None}
+        for kind, found in (("vector", self.vectors), ("tensor", self.tensors)):
+            for group, names in found.items():
+                located = {n: held[n]._location for n in names if n in held}
+                if len(set(located.values())) > 1:
+                    where = ", ".join(
+                        f"{n} {loc.name.lower()}" for n, loc in located.items()
+                    )
+                    raise ValueError(
+                        f"The components of {kind} {group!r} must be at one value "
+                        f"location in each zone, zone {zone.title!r} has {where}."
+                    )
 
     def _drop_group(self, kind: str, name: str) -> None:
         """Remove the auxiliary data that makes variables components of *name*."""

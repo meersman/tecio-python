@@ -601,6 +601,45 @@ class TestComponentLocation:
         sub.zones[0]["u"] = sub.zones[0]["u"] * 2
         np.testing.assert_array_equal(sub.zones[0].get_array("u"), 2)
 
+    def test_dataset_add_variable_refused(self) -> None:
+        ds = Dataset()
+        ds.create_ordered_zone(
+            title="a", data={"x": np.arange(4.0), "u": np.ones(4), "v": np.ones(4)}
+        )
+        b = ds.create_ordered_zone(
+            title="b", data={"x": np.arange(4.0), "u": np.ones(4)}
+        )
+        ds.set_vector("V", ["u", "v"])
+        with pytest.raises(ValueError, match="component of vector 'V'"):
+            ds.add_variable("v", np.ones(3), location="cell", zones=[1])
+        assert b.variables["v"].is_passive()
+        ds.add_variable("v", np.ones(4), zones=[1])
+        assert b.vector("V").dimension == 2
+
+    def test_new_zone_refused(self) -> None:
+        ds, zone = self._velocity()
+        data = {"x": np.arange(4.0), "u": np.ones(4), "v": np.ones(3)}
+        with pytest.raises(ValueError, match="zone 'b' has u nodal, v cell_centered"):
+            ds.create_ordered_zone(title="b", data=data, locations={"v": "cell"})
+        other = tecio.Zone("b", data=data, locations={"v": "cell"})
+        with pytest.raises(ValueError, match="zone 'b'"):
+            ds.add_zone(other)
+        assert len(ds.zones) == 1
+        ds.create_ordered_zone(title="c", data={"x": np.arange(4.0), "u": np.ones(4)})
+
+    def test_incomplete_group_is_scalars(self, tmp_path: Path) -> None:
+        """Two components of a 3-D vector loaded: they are scalars, free to move."""
+        ds, zone = self._velocity()
+        zone["w"] = np.ones(4)
+        ds.set_vector("Velocity", None)
+        ds.set_vector("Velocity", ["u", "v", "w"])
+        ds.write(tmp_path / "flow.szplt")
+        sub = tecio.Dataset(tmp_path / "flow.szplt", variables=["x", "u", "v"])
+        assert sub.vectors == {}
+        part = sub.zones[0]
+        part["u"] = part["u"].as_cell_centered()
+        assert part.variables["u"].value_location is ValueLocation.CELL_CENTERED
+
     def test_validate_reports(self, tmp_path: Path) -> None:
         ds, zone = self._velocity()
         # As a file written elsewhere could hold it
