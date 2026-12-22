@@ -142,7 +142,7 @@ def _levels(spec: FieldPlot) -> Any:
     """Return the contour levels of *spec*: given, or *levels* nice bands."""
     from matplotlib import ticker
 
-    if isinstance(spec.levels, int):
+    if not isinstance(spec.levels, np.ndarray):
         return ticker.MaxNLocator(nbins=spec.levels).tick_values(spec.vmin, spec.vmax)
     return np.asarray(spec.levels, dtype=float)
 
@@ -300,7 +300,14 @@ def draw_field(
             values = np.ma.masked_invalid(patch.grid_values)
             if patch.nodal:
                 ax.contourf(
-                    x, y, values, levels=levels, cmap=colormap, extend=extend, **kwargs
+                    x,
+                    y,
+                    values,
+                    levels=levels,
+                    cmap=colormap,
+                    norm=norm,
+                    extend=extend,
+                    **kwargs,
                 )
             else:
                 ax.pcolormesh(x, y, values, cmap=colormap, norm=norm, **kwargs)
@@ -320,6 +327,7 @@ def draw_field(
                 np.where(bad, 0.0, values),
                 levels=levels,
                 cmap=colormap,
+                norm=norm,
                 extend=extend,
                 **kwargs,
             )
@@ -338,7 +346,8 @@ def draw_field(
                 ax.add_collection(artist)
 
     _finish_field(ax, spec, new, three_d)
-    if norm is not None and colorbar is not False:
+    colored = any(patch.values is not None for patch in spec.patches)
+    if norm is not None and colored and colorbar is not False:
         mappable = ScalarMappable(norm=norm, cmap=colormap)
         ax.figure.colorbar(mappable, ax=ax, label=spec.color_label)
     return ax

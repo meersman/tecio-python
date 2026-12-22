@@ -6,6 +6,7 @@ Nothing here imports a plotting library.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from numbers import Integral
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -102,6 +103,7 @@ def _without(blocks: Blocks, hidden: npt.NDArray[np.bool_] | None) -> Blocks:
 
 def _patch(
     zone: Zone,
+    kind: str,
     grid: Sequence[str],
     variable: str | None,
     blank: Blank,
@@ -124,21 +126,27 @@ def _patch(
     blocks = _without(
         outer_faces(zone) if dimension == 3 else cell_blocks(zone), hidden
     )
-    edges = (
-        polygon_edges(zone, None if hidden is None else ~hidden)
-        if polygonal
-        else block_edges(blocks)
-    )
-    patch = Patch(zone_label(zone), points, blocks, edges)
+    patch = Patch(zone_label(zone), points, blocks, np.zeros((0, 2), np.int64))
+
+    def with_edges() -> Patch:
+        patch.edges = (
+            polygon_edges(zone, None if hidden is None else ~hidden)
+            if polygonal
+            else block_edges(blocks)
+        )
+        return patch
+
     if polygonal:
         patch.points = np.vstack([points, centers(zone, points)])
+    if kind == "mesh":
+        return with_edges()
     if variable is None:
         return patch
 
     shown = _blanked(zone, blank) if blank is not None else zone
     values, at = _values(shown, variable)
     if values is None:
-        return patch  # passive: drawn as a mesh
+        return with_edges()  # passive: drawn as a mesh
     patch.nodal = at is ValueLocation.NODAL
     if polygonal and patch.nodal:
         values = np.concatenate([values, centers(zone, values[:, None])[:, 0]])
@@ -182,6 +190,8 @@ def field_plot(
             "A contour, mesh or surface plot needs a grid of 2 or 3 variables, set "
             "it with Dataset.set_grid()."
         )
+    if kind == "contour" and variable is None:
+        raise ValueError("A contour plot needs the variable to color by.")
     if variable is not None and variable not in source.names:
         raise ValueError(
             f"Unknown variable {variable!r}, the variables are {source.names}."
@@ -190,7 +200,7 @@ def field_plot(
     patches = [
         patch
         for zone in chosen
-        if (patch := _patch(zone, grid, variable, blank)) is not None
+        if (patch := _patch(zone, kind, grid, variable, blank)) is not None
     ]
     if not patches:
         raise ValueError("There is nothing to plot: no zone holds the grid variables.")
@@ -216,5 +226,7 @@ def field_plot(
             low, high = low - pad, high + pad
         plot.vmin, plot.vmax = low, high
     if levels is not None:
-        plot.levels = levels if isinstance(levels, int) else np.asarray(levels, float)
+        plot.levels = (
+            int(levels) if isinstance(levels, Integral) else np.asarray(levels, float)
+        )
     return plot

@@ -122,6 +122,8 @@ def outer_faces(zone: Zone) -> Blocks:
     """
     if zone.zone_type is ZoneType.FEPOLYHEDRON:
         return _poly_outer_faces(zone)
+    if zone.zone_type is ZoneType.ORDERED:
+        return _ordered_outer_faces(zone)
     faces: list[npt.NDArray[np.int64]] = []
     owners: list[npt.NDArray[np.int64]] = []
     for shape, node_map, first in _sections(zone):
@@ -140,7 +142,7 @@ def outer_faces(zone: Zone) -> Blocks:
     distinct = np.concatenate(
         [np.ones((len(key), 1), bool), key[:, 1:] != key[:, :-1]], axis=1
     )
-    key = np.where(distinct, key, -1)  # a repeated node counts once
+    key = np.sort(np.where(distinct, key, -1), axis=1)  # a repeated node counts once
     real = distinct.sum(axis=1) >= 3
     _, inverse, counts = np.unique(key, axis=0, return_inverse=True, return_counts=True)
     outer = real & (counts[inverse.ravel()] == 1)
@@ -152,6 +154,30 @@ def outer_faces(zone: Zone) -> Blocks:
     if (~triangle).any():
         blocks.append((corners[~triangle], cells[~triangle]))
     return blocks
+
+
+def _ordered_outer_faces(zone: Zone) -> Blocks:
+    """Return the six I, J, K boundary planes of an ordered volume as quadrilaterals.
+
+    Built from the planes alone, so the cost follows the surface, not the volume.
+    """
+    dims = zone.dimensions
+    nodes = np.arange(int(np.prod(dims)), dtype=np.int64).reshape(dims, order="F")
+    cell_dims = tuple(n - 1 for n in dims)
+    cells = np.arange(int(np.prod(cell_dims)), dtype=np.int64).reshape(
+        cell_dims, order="F"
+    )
+    corners, owners = [], []
+    for axis in range(3):
+        for side in (0, -1):
+            plane = np.take(nodes, side, axis=axis)
+            quads = np.stack(
+                [plane[:-1, :-1], plane[1:, :-1], plane[1:, 1:], plane[:-1, 1:]],
+                axis=-1,
+            )
+            corners.append(quads.reshape(-1, 4))
+            owners.append(np.take(cells, side, axis=axis).reshape(-1))
+    return [(np.concatenate(corners), np.concatenate(owners))]
 
 
 def _poly_outer_faces(zone: Zone) -> Blocks:
@@ -228,11 +254,12 @@ def centers(zone: Zone, values: npt.NDArray[Any]) -> npt.NDArray[Any]:
         np.asarray(zone.face_right_elements),
         zone.num_elements,
     )
-    nodes = np.asarray(zone.face_nodes, dtype=np.int64).reshape(-1, 2)[faces, 0]
+    # Both ends of every edge: each corner counts twice, whichever way edges run
+    ends = np.asarray(zone.face_nodes, dtype=np.int64).reshape(-1, 2)[faces]
     cell = np.repeat(np.arange(zone.num_elements), np.diff(offsets))
     total = np.zeros((zone.num_elements, values.shape[1]))
-    np.add.at(total, cell, values[nodes])
-    return total / np.maximum(np.diff(offsets), 1)[:, None]
+    np.add.at(total, cell, values[ends[:, 0]] + values[ends[:, 1]])
+    return total / np.maximum(2 * np.diff(offsets), 1)[:, None]
 
 
 def triangles(blocks: Blocks) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:

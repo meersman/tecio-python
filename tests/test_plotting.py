@@ -588,6 +588,27 @@ class TestFields:
         assert faces(ds.plot()) == 1
         assert faces(ds.plot(zones=["block"])) == outside
 
+        # Two tets listing their shared face in different orders: 6 outer faces
+        tets = Dataset()
+        tets.create_fe_zone(
+            title="tets",
+            zone_type="FETETRAHEDRON",
+            data={
+                "x": np.array([0.0, 1, 0, 0, 1]),
+                "y": np.array([0.0, 0, 1, 0, 1]),
+                "z": np.array([0.0, 0, 0, 1, 1]),
+            },
+            node_map=[[0, 1, 2, 3], [3, 1, 2, 4]],
+        )
+        tets.set_grid(x="x", y="y", z="z")
+        node_map = np.asarray(tets.zones[0].node_map)
+        expected = int(
+            (
+                tecio.cell_face_neighbors(node_map, tecio.ZoneType.FETETRAHEDRON) == -1
+            ).sum()
+        )
+        assert faces(tets.plot()) == expected == 6
+
         mixed = Dataset()
         mixed.create_femixed_zone(
             title="mixed",
@@ -654,6 +675,19 @@ class TestFields:
         square.set_grid(x="x", y="y")
         cells = _artists(square.plot("c"), PolyCollection)[0]
         assert len(cells.get_array()) == 4  # one triangle per edge
+        # The center of a cell is the mean of its corners, whatever way edges run
+        from tecio.plotting._cells import centers
+
+        mixed_ways = Zone(
+            "square",
+            "FEPOLYGON",
+            data={"x": np.array([0.0, 2, 1, 0]), "y": np.array([0.0, 0, 1, 1])},
+            face_nodes=[0, 1, 2, 1, 2, 3, 0, 3],
+            face_left_elements=[0, -1, 0, -1],
+            face_right_elements=[-1, 0, -1, 0],
+        )
+        points = np.column_stack([mixed_ways["x"], mixed_ways["y"]])
+        np.testing.assert_allclose(centers(mixed_ways, points), [[0.75, 0.5]])
 
     def test_mistakes_and_warnings(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A grid of one variable, a volume in 2-D, 2-D axes for a 3-D grid.
@@ -663,6 +697,8 @@ class TestFields:
         """
         from tecio.plotting import _matplotlib
 
+        with pytest.raises(ValueError, match="needs the variable"):
+            _annulus().plot.contour(None)
         with pytest.raises(ValueError, match="grid of 2 or 3"):
             Zone("z", data={"x": np.zeros((2, 2))}).plot.mesh()
         block = _block()
