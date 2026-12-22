@@ -8,8 +8,12 @@ as a ParaView reader and writer for Tecplot files.
 ParaView already has readers for binary PLT and ASCII Tecplot files. However, it
 has no support for the Tecplot SZL format, and its Tecplot reader does not
 properly read `STRANDID` in the zone headers of DAT files. These plugins also
-carry Tecplot auxiliary data into VTK field data, and read and write polygon and
-polyhedron zones.
+carry Tecplot auxiliary data into VTK field data, read and write polygon,
+polyhedron and mixed-element zones, read GRID and SOLUTION file pairs and file
+series, and write every time step of a pipeline to one file. Vectors and
+tensors of a file become multi-component arrays in ParaView, and the writer makes
+multi-component arrays vectors and tensors of the file again (see
+{doc}`../user-guide/vectors`). Both build on {class}`tecio.Dataset`.
 
 They are intended for users who have access to Tecplot (through a university or
 other institution, for example) but prefer to visualize their data in ParaView.
@@ -62,13 +66,17 @@ by a method of the plugin class.
 
 | Property | Method |
 |---|---|
-| `FileName` | {meth}`~TecplotTecioReader.TecplotReader.SetFileName` |
+| `FileName` | {meth}`~TecplotTecioReader.TecplotReader.AddFileName`, {meth}`~TecplotTecioReader.TecplotReader.RemoveAllFileNames` |
+| `GridFileName` | {meth}`~TecplotTecioReader.TecplotReader.SetGridFileName` |
 | `Arrays` | {meth}`~TecplotTecioReader.TecplotReader.GetDataArraySelection` |
 | `Zones` | {meth}`~TecplotTecioReader.TecplotReader.GetZoneSelection` |
 | `XArray`, `YArray`, `ZArray` | {meth}`~TecplotTecioReader.TecplotReader.SetXArray`, {meth}`~TecplotTecioReader.TecplotReader.SetYArray`, {meth}`~TecplotTecioReader.TecplotReader.SetZArray` |
 | `UArray`, `VArray`, `WArray` | {meth}`~TecplotTecioReader.TecplotReader.SetUArray`, {meth}`~TecplotTecioReader.TecplotReader.SetVArray`, {meth}`~TecplotTecioReader.TecplotReader.SetWArray` |
 | `VariableInfo` | {meth}`~TecplotTecioReader.TecplotReader.GetVariableInfo` |
 | `TimestepValues` | {meth}`~TecplotTecioReader.TecplotReader.GetTimestepValues` |
+| `Redimensionalize` | {meth}`~TecplotTecioReader.TecplotReader.SetRedimensionalize` |
+| `CellDataToPointData` | {meth}`~TecplotTecioReader.TecplotReader.SetCellDataToPointData` |
+| `ReportValidation` | {meth}`~TecplotTecioReader.TecplotReader.SetReportValidation` |
 
 ### Class reference
 
@@ -96,6 +104,15 @@ by a method of the plugin class.
 | Property | Method |
 |---|---|
 | `FileName` | {meth}`~TecplotTecioWriter.TecplotWriter.SetFileName` |
+| `GridFileName` | {meth}`~TecplotTecioWriter.TecplotWriter.SetGridFileName` |
+| `MergeGrids` | {meth}`~TecplotTecioWriter.TecplotWriter.SetMergeGrids` |
+| `WriteAllTimeSteps` | {meth}`~TecplotTecioWriter.TecplotWriter.SetWriteAllTimeSteps` |
+| `Precision` | {meth}`~TecplotTecioWriter.TecplotWriter.SetPrecision` |
+| `Strict` | {meth}`~TecplotTecioWriter.TecplotWriter.SetStrict` |
+
+The plugins are tested with ParaView's `pvpython` by `tests/test_paraview_plugins.py`,
+which finds `pvpython` on the `PATH`, in `/Applications` on macOS, or through the
+`PVPYTHON` environment variable, and is skipped without it.
 
 ### Class reference
 

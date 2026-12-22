@@ -17,13 +17,19 @@
 
    .. autosummary::
    
+      ~TecplotReader.AddFileName
       ~TecplotReader.GetDataArraySelection
       ~TecplotReader.GetTimestepValues
       ~TecplotReader.GetVariableInfo
       ~TecplotReader.GetZoneSelection
+      ~TecplotReader.RemoveAllFileNames
       ~TecplotReader.RequestData
       ~TecplotReader.RequestInformation
+      ~TecplotReader.SetCellDataToPointData
       ~TecplotReader.SetFileName
+      ~TecplotReader.SetGridFileName
+      ~TecplotReader.SetRedimensionalize
+      ~TecplotReader.SetReportValidation
       ~TecplotReader.SetUArray
       ~TecplotReader.SetVArray
       ~TecplotReader.SetWArray

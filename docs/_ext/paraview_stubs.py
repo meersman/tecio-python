@@ -82,6 +82,7 @@ def _install() -> None:
         "vtkmodules.util.vtkAlgorithm",
         "vtkmodules.vtkCommonCore",
         "vtkmodules.vtkCommonDataModel",
+        "vtkmodules.vtkCommonExecutionModel",
         "vtkmodules.vtkFiltersCore",
     )
     for name in names:

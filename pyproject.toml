@@ -128,8 +128,10 @@ fixable = ["ALL"]
     "S101",   # allow assert statements in tests
     "ANN",    # don't require type annotations in tests
     "D",      # don't require docstrings in tests
+    "DOC",    # nor their sections
 ]
 "plugins/paraview/*.py" = ["N"]
+"tests/paraview/*.py" = ["N"]  # VTK algorithm method names
 "docs/_demos/**/*.py" = ["E", "D"]
 
 [tool.ruff.lint.pycodestyle]
