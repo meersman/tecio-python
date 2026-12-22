@@ -231,3 +231,9 @@ genuinely depends on what was written, not on `precision`, e.g. a `count`
 array written alongside `float64` coordinates under `precision=DataType.DOUBLE`
 still declares (and reads back) as `LONGINT`, only the printed digit count
 for the *floating-point* variables changes.
+
+{meth}`Dataset.write <tecio.Dataset.write>` and `teconvert` do not use these
+defaults for PLT and DAT files. Unless `precision` is given, they choose the
+narrowest precision that holds every variable written exactly: single when
+the floating-point arrays are `float32` and, for PLT, the integers have 16 bits
+or fewer; double otherwise.

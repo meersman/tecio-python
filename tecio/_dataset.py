@@ -114,9 +114,22 @@ from ._reference import (
 )
 from ._szl_write import TecplotSzlWriter
 from ._utils import public_dir
-from ._validate import check_format, check_precision, finish
+from ._validate import check_format, check_precision, file_precision, finish
 from ._variable import Variable, as_value_location, check_name
 from ._varmeta import LABEL_KEY, UNITS_KEY, VariableMeta
+from ._vectors import (
+    KINDS,
+    ComponentWarning,
+    Tensor,
+    Vector,
+    check_rotation,
+    component_order,
+    find_groups,
+    group_labels,
+    name_candidates,
+    partial_groups,
+    strip_unit,
+)
 from ._writer import EmptyZoneWarning, TecplotWriter, poly_face_kwargs
 from ._zone import (
     CLASSIC_FE_TYPES,
@@ -127,6 +140,7 @@ from ._zone import (
     NodeMap,
     SectionMaps,
     Zone,
+    _as_sizes,
     _cell_dims,
     _Plan,
     as_zone_type,
@@ -167,6 +181,16 @@ _AXIS_NAME_FORMATS: tuple[str, ...] = (
     "{0}grid",
     "{0}-grid",
     "{0}_grid",
+    "{0} grid",
+    "{0}-coord",
+    "{0}_coordinate",
+    "coordinate{0}",
+    "coordinate_{0}",
+    "coord_{0}",
+    "grid{0}",
+    "grid_{0}",
+    "grid-{0}",
+    "grid {0}",
 )
 
 ZoneKeys = Iterable[int | str] | int | str | None
@@ -248,15 +272,40 @@ def _unique_names(names: Sequence[str]) -> list[str]:
     return unique
 
 
+def _grid_candidates(names: Sequence[str]) -> list[dict[str, str]]:
+    """Return the ways *names* name coordinates, ``{axis: variable}``, best first.
+
+    Each is the variables of one spelling of :data:`_AXIS_NAME_FORMATS` (``x``,
+    ``xgrid``, ``CoordinateX``, ...), in any case and with a unit in brackets at the
+    end left out. The spellings that name more axes come first.
+    """
+    plain = {strip_unit(n).lower(): n for n in reversed(names)}
+    found: list[dict[str, str]] = []
+    for fmt in _AXIS_NAME_FORMATS:
+        axes = {a: plain[fmt.format(a)] for a in "xyz" if fmt.format(a) in plain}
+        if axes and axes not in found:
+            found.append(axes)
+    return sorted(found, key=lambda axes: -len(axes))
+
+
+def _guess_axes(names: Sequence[str]) -> dict[str, str]:
+    """Return the variables of *names* that look like coordinates, ``{axis: name}``.
+
+    The spelling that names the most axes is taken, and an axis it does not name is
+    taken from the next spelling that does, so ``X, Y, z_grid`` is a 3-D grid.
+    """
+    found = _grid_candidates(names)
+    grid: dict[str, str] = {}
+    for axis in "xyz":
+        name = next((axes[axis] for axes in found if axis in axes), None)
+        if name is not None and name not in grid.values():
+            grid[axis] = name
+    return grid
+
+
 def _guess_grid(names: Sequence[str]) -> list[str]:
     """Return the variables of *names* that look like X, Y, and Z coordinates."""
-    grid: list[str] = []
-    for axis in "xyz":
-        synonyms = {fmt.format(axis) for fmt in _AXIS_NAME_FORMATS}
-        match = next((n for n in names if n.strip().lower() in synonyms), None)
-        if match is not None:
-            grid.append(match)
-    return grid
+    return list(_guess_axes(names).values())
 
 
 def _merge_aux(target: AuxData, source: Mapping[str, str]) -> None:
@@ -369,14 +418,17 @@ def _read_zones(
     zone_indices: Sequence[int],
     var_indices: Sequence[int],
     names: Sequence[str],
+    connectivity: bool = True,
 ) -> list[Zone]:
     """Return the selected zones of a file, read into memory.
 
     Shared variables and connectivity are read once and referenced by every zone
-    sharing them, also when the zone they are shared from is not selected.
+    sharing them, also when the zone they are shared from is not selected. Without
+    *connectivity*, as for a SOLUTION file, whose GRID file holds it, the zones only
+    get their sizes.
     """
     arrays: dict[tuple[int, int], npt.NDArray[Any]] = {}
-    connectivity: dict[int, Connectivity] = {}
+    read: dict[int, Connectivity] = {}
     uids: list[object | None] = [None] * len(zones)
     loaded: list[Zone] = []
     for index in zone_indices:
@@ -391,11 +443,22 @@ def _read_zones(
         )
         if isinstance(source, TecplotOrderedZoneReader):
             zone._dims = source.dimensions
+        elif not connectivity:
+            sized = cast(
+                "TecplotFEZoneReader | TecplotFEMixedZoneReader | TecplotPolyZoneReader",
+                source,
+            )
+            zone._sizes = _as_sizes(
+                sized.zone_type,
+                sized.num_nodes,
+                sized.num_elements,
+                getattr(sized, "num_faces", None),
+            )
         else:
             owner = _connectivity_owner(zones, index)
-            conn = connectivity.get(owner)
+            conn = read.get(owner)
             if conn is None:
-                conn = connectivity[owner] = _read_connectivity(zones[owner])
+                conn = read[owner] = _read_connectivity(zones[owner])
             zone._conn = conn
 
         ref = weakref.ref(zone)
@@ -419,7 +482,7 @@ def _read_zones(
 
     # Zones named by cross-zone connectivity are positions in this file
     frame = tuple(uids)
-    for conn in connectivity.values():
+    for conn in read.values():
         if (isinstance(conn, NodeMap) and conn.face_neighbor_mode in GLOBAL_MODES) or (
             isinstance(conn, FaceMap) and conn.boundary_connection_zones is not None
         ):
@@ -1436,7 +1499,15 @@ class Dataset:
             len(file_names),
             options.reference,
         )
-        read = list(_read_zones(file_zones, zone_indices, var_indices, names))
+        read = list(
+            _read_zones(
+                file_zones,
+                zone_indices,
+                var_indices,
+                names,
+                connectivity=reader.file_type is not FileType.SOLUTION,
+            )
+        )
         self._attach_all(read, options, states if options.reference else None)
 
     def _load_dataset(
@@ -2488,6 +2559,424 @@ class Dataset:
         """
         return VariableMeta(self, LABEL_KEY)
 
+    # -- Vectors and tensors -----------------------------------------------------------
+
+    @property
+    def vectors(self) -> dict[str, tuple[str, ...]]:
+        """The vectors of the dataset, ``{name: component variable names}``.
+
+        Components are in X, Y, Z order. Set with :meth:`set_vector`, or read from a
+        file, where they are the variable auxiliary data ``VectorName`` and
+        ``VectorComponent`` of each component. A vector that misses a component, a
+        variable deleted or left out of a load, is not listed, its variables are
+        plain scalars. Get the values of one zone with :meth:`Zone.vector
+        <tecio.Zone.vector>`.
+
+        Example:
+            >>> ds.set_vector("Velocity", ["u", "v", "w"])
+            >>> ds.vectors
+            {'Velocity': ('u', 'v', 'w')}
+        """
+        return find_groups("vector", self._var_names, self._var_aux)[0]
+
+    @property
+    def tensors(self) -> dict[str, tuple[str, ...]]:
+        """The tensors of the dataset, ``{name: component variable names}``.
+
+        Components are in the order of :data:`tecio.TENSOR_LABELS`. Set with
+        :meth:`set_tensor`, or read from a file, as for :attr:`vectors`, with the
+        variable auxiliary data ``TensorName`` and ``TensorComponent``.
+        """
+        return find_groups("tensor", self._var_names, self._var_aux)[0]
+
+    def set_vector(
+        self,
+        name: str,
+        components: Sequence[int | str] | Mapping[str, int | str] | None,
+    ) -> None:
+        """Make variables the components of a vector, or ``None`` to unset it.
+
+        The variables keep their names and data, the vector is the variable
+        auxiliary data ``VectorName`` and ``VectorComponent`` of each, written with
+        the file. Tecplot 360 keeps them when it saves the file, and a vector
+        survives renaming or reordering its variables.
+
+        Args:
+            name: Name of the vector.
+            components: Two or three variables, names or 0-based indices, in X, Y, Z
+                order, or a mapping of ``"X"``, ``"Y"``, ``"Z"`` to them. ``None``
+                unsets the vector and keeps its variables.
+
+        Raises:
+            ValueError: If the number of components is not 2 or 3, a variable is
+                listed twice, or is a component of another vector or tensor.
+            KeyError: If a variable is not in the dataset.
+
+        Example:
+            >>> ds.set_vector("Velocity", ["u", "v", "w"])
+            >>> ds.set_vector("WallShear", {"X": "tau_x", "Y": "tau_y"})
+        """
+        self._set_group("vector", name, components)
+
+    def set_tensor(
+        self,
+        name: str,
+        components: Sequence[int | str] | Mapping[str, int | str] | None,
+    ) -> None:
+        """Make variables the components of a tensor, or ``None`` to unset it.
+
+        Like :meth:`set_vector`, kept as the variable auxiliary data ``TensorName``
+        and ``TensorComponent``.
+
+        Args:
+            name: Name of the tensor.
+            components: Variables in the order of :data:`tecio.TENSOR_LABELS`: 3 for
+                a symmetric 2-D tensor (XX, YY, XY), 4 for a 2-D one (XX, XY, YX, YY),
+                6 for a symmetric 3-D one (XX, YY, ZZ, XY, YZ, XZ), 9 for a 3-D one
+                row by row. Or a mapping of labels to variables. ``None`` unsets it.
+
+        Raises:
+            ValueError: As :meth:`set_vector`, for a number of components that is
+                not 3, 4, 6 or 9.
+            KeyError: If a variable is not in the dataset.
+
+        Example:
+            >>> ds.set_tensor("Stress", ["sxx", "syy", "szz", "sxy", "syz", "sxz"])
+        """
+        self._set_group("tensor", name, components)
+
+    def guess_grid(self) -> tuple[str, ...]:
+        """Find the grid variables by name, set them, and return them.
+
+        Names like ``x``, ``X [m]``, ``xgrid``, ``x_coord`` or ``CoordinateX`` are
+        coordinates, the spelling that names the most axes is taken. A variable
+        that is cell-centered in a zone is not a coordinate, nor one passive in every
+        zone. The grid is left as it is if nothing is found.
+
+        Returns:
+            The grid variables found, in X, Y, Z order, or ``()``.
+
+        Example:
+            >>> ds = tecio.Dataset("mesh.dat")
+            >>> ds.grid
+            ()
+            >>> ds.guess_grid()
+            ('X [m]', 'Y [m]')
+        """
+        candidates = _grid_candidates(self._var_names)
+        # The axes of mixed spellings, X, Y, z_grid, first
+        mixed = _guess_axes(self._var_names)
+        for axes in [mixed, *candidates] if mixed not in candidates else candidates:
+            if all(
+                self._component_problem([n], nodal=True) is None for n in axes.values()
+            ):
+                self.set_grid(**axes)
+                return self.grid
+        return ()
+
+    def guess_vectors(self) -> dict[str, tuple[str, ...]]:
+        """Find vectors by the names of their components and set them.
+
+        Variables whose names differ only in a component label make a vector named
+        after the rest: ``Velocity_X``, ``Velocity_Y``, ``Velocity_Z`` (also with
+        ``-``, ``.`` or a space), ``X Velocity``, ``Vx`` or ``xvel``, a 2-D or 3-D
+        vector, labels in any case, a unit in brackets at the end of a name left
+        out. The reference variables ``u``, ``v``, ``w`` (``Common.UVar``...) and
+        variables named ``u``, ``v``, ``w`` make one if no name does: named
+        ``Velocity`` for variables named so, and for reference variables
+        ``Velocity`` if ``Common.VectorVarsAreVelocity`` says so, else ``Momentum``,
+        Tecplot's default. The grid, the components of
+        vectors and tensors already set, and variables that complete a tensor by
+        name are left out.
+
+        A vector whose components are not all passive or all with data in a zone,
+        or at different value locations, is not set, with a
+        :class:`~tecio.ComponentWarning`.
+
+        Returns:
+            The vectors set, ``{name: component variables}``.
+
+        Example:
+            >>> ds.guess_vectors()
+            {'Velocity': ('Velocity_X', 'Velocity_Y', 'Velocity_Z')}
+        """
+        taken = self._grouped() | set(self.grid or _guess_grid(self._var_names))
+        free = [n for n in self._var_names if n not in taken]
+        for _, labels in name_candidates("tensor", free):
+            taken |= set(labels.values())
+        free = [n for n in self._var_names if n not in taken]
+        candidates = name_candidates("vector", free)
+        reference = [self._ref_vars.get(k) for k in ("u", "v", "w")]
+        if reference[0] and reference[1]:
+            is_velocity = dict(self.reference.property).get("vector_vars_are_velocity")
+            named = "Velocity" if is_velocity else "Momentum"
+            parts = [n for n in reference if n]
+            candidates.append((named, dict(zip("XYZ", parts, strict=False))))
+        plain = {n.strip().lower(): n for n in free}
+        if "u" in plain and "v" in plain:
+            parts = [plain[k] for k in ("u", "v", "w") if k in plain]
+            candidates.append(("Velocity", dict(zip("XYZ", parts, strict=False))))
+        return self._guess_groups("vector", candidates, taken)
+
+    def guess_tensors(self) -> dict[str, tuple[str, ...]]:
+        """Find tensors by the names of their components and set them.
+
+        Like :meth:`guess_vectors`, with two-letter labels: ``tau_xx``, ``tau_xy``,
+        ... or ``sxx``, ``syy``, ``szz``, ``sxy``, ``syz``, ``sxz``, every component of
+        one of the shapes of :data:`tecio.TENSOR_LABELS`.
+
+        Returns:
+            The tensors set, ``{name: component variables}``.
+        """
+        taken = self._grouped() | set(self.grid or _guess_grid(self._var_names))
+        free = [n for n in self._var_names if n not in taken]
+        return self._guess_groups("tensor", name_candidates("tensor", free), taken)
+
+    def _grouped(self) -> set[str]:
+        """Return the variables that are a component of a vector or tensor."""
+        names: set[str] = set()
+        for kind in KINDS:
+            for components in find_groups(kind, self._var_names, self._var_aux)[
+                0
+            ].values():
+                names |= set(components)
+        return names
+
+    def _guess_groups(
+        self,
+        kind: str,
+        candidates: list[tuple[str, dict[str, str]]],
+        taken: set[str],
+    ) -> dict[str, tuple[str, ...]]:
+        """Set the *kind* groups of *candidates* whose variables are free and agree.
+
+        Returns:
+            The groups set.
+        """
+        existing = set(self.vectors) | set(self.tensors)
+        found: dict[str, tuple[str, ...]] = {}
+        for name, labels in candidates:
+            names = list(labels.values())
+            if taken & set(names) or name in existing or name in found:
+                continue
+            problem = self._component_problem(names)
+            if problem is not None:
+                warnings.warn(
+                    f"{names} look like the {kind} {name!r} but {problem}, it is not "
+                    "set.",
+                    ComponentWarning,
+                    stacklevel=3,
+                )
+                continue
+            self._set_group(kind, name, labels)
+            order = component_order(kind, labels)
+            assert order is not None  # narrowed: candidates are whole groups
+            found[name] = tuple(labels[label] for label in order)
+            taken |= set(names)
+        return found
+
+    def _component_problem(
+        self, names: Sequence[str], *, nodal: bool = False
+    ) -> str | None:
+        """Return why variables *names* cannot be one vector, ``None`` if they can.
+
+        In every zone they must all be passive or all hold data, at one value
+        location (nodal with *nodal*), and hold data in one zone at least.
+        """
+        positions = [self._var_pos[n] for n in names]
+        active = False
+        for zone in self._zones:
+            variables = [zone._vars[i] for i in positions]
+            have = [var._values is not None for var in variables]
+            if not any(have):
+                continue
+            if not all(have):
+                return f"some are passive in zone {zone.title!r}"
+            locations = {var._location for var in variables}
+            if nodal and locations != {ValueLocation.NODAL}:
+                return f"are not nodal in zone {zone.title!r}"
+            if len(locations) > 1:
+                return f"are at different value locations in zone {zone.title!r}"
+            active = True
+        if self._zones and not active:
+            return "are passive in every zone"
+        return None
+
+    def _set_group(
+        self,
+        kind: str,
+        name: str,
+        components: Sequence[int | str] | Mapping[str, int | str] | None,
+    ) -> None:
+        """Set or unset the *kind* group *name*, see :meth:`set_vector`.
+
+        Raises:
+            TypeError: If *name* is not a string or *components* a single variable.
+            ValueError: As :meth:`set_vector`.
+        """
+        if not isinstance(name, str) or not name.strip():
+            raise TypeError(f"A {kind} name is a non-empty string, got {name!r}.")
+        name_key, label_key, size_key = KINDS[kind]
+        if components is None:
+            self._drop_group(kind, name)
+            return
+        if isinstance(components, Mapping):
+            pairs = {str(k).strip().upper(): v for k, v in components.items()}
+            if component_order(kind, pairs) is None:
+                raise ValueError(
+                    f"Components {sorted(pairs)} are not a whole {kind}, see "
+                    f"tecio.{kind.upper()}_LABELS."
+                )
+        elif isinstance(components, (str, int, np.integer)):
+            raise TypeError(
+                f"The components of a {kind} are a sequence or a mapping of variables, "
+                f"got {components!r}."
+            )
+        else:
+            items = list(components)
+            pairs = dict(zip(group_labels(kind, len(items)), items, strict=True))
+        names = {
+            label: self._var_names[self._var_index(var)] for label, var in pairs.items()
+        }
+        if len(set(names.values())) != len(names):
+            raise ValueError(
+                f"A variable is listed more than once for {kind} {name!r}."
+            )
+        for var in names.values():
+            aux = self._var_aux.get(var, {})
+            for other, (other_key, _, _) in KINDS.items():
+                held = aux.get(other_key)
+                if held is not None and (other, held) != (kind, name):
+                    raise ValueError(
+                        f"Variable {var!r} is a component of {other} {held!r}, unset "
+                        f"it first with set_{other}({held!r}, None)."
+                    )
+        self._drop_group(kind, name)
+        for label, var in names.items():
+            aux = self._var_auxdata(var)
+            aux[name_key] = name
+            aux[label_key] = label
+            aux[size_key] = str(len(names))
+
+    def _drop_group(self, kind: str, name: str) -> None:
+        """Remove the auxiliary data that makes variables components of *name*."""
+        for aux in self._var_aux.values():
+            if aux.get(KINDS[kind][0]) == name:
+                for key in KINDS[kind]:
+                    if key in aux:
+                        del aux[key]
+
+    def _partial_groups(self, names: Sequence[str]) -> dict[str, tuple[str, ...]]:
+        """Return the group items to leave out of a file that holds variables *names*.
+
+        A vector or tensor that the file holds only in part, or that is not whole in
+        the dataset, is written as plain scalars, with a :class:`ComponentWarning`.
+
+        Returns:
+            The aux keys to leave out, by variable name.
+        """
+        drop, messages = partial_groups(names, self._var_aux)
+        for message in messages:
+            warnings.warn(message, ComponentWarning, stacklevel=4)
+        return drop
+
+    def rotate(
+        self,
+        matrix: npt.ArrayLike,
+        *,
+        origin: Sequence[float] | None = None,
+        zones: ZoneKeys = None,
+    ) -> None:
+        """Rotate the grid, and with it every vector and tensor, by *matrix*.
+
+        Each array is rotated once and replaced, so zones that share a grid or a
+        vector still share it, and data that other zones hold is not changed. The
+        grid turns about *origin*, vectors and tensors (``R · T · Rᵀ``) keep their
+        place. Rotated arrays keep the floating-point type of the data, and the
+        nondimensional state.
+
+        Args:
+            matrix: A rotation matrix of the dimension of the grid, see
+                :func:`tecio.rotation_matrix` and :func:`tecio.euler_matrix`. A
+                3-D rotation about z turns a 2-D grid.
+            origin: Point the grid turns about, the origin by default.
+            zones: Zones to rotate, 0-based indices or titles. Defaults to all.
+
+        Raises:
+            ValueError: If *matrix* is not a rotation (a reflection, say), the
+                dataset has no grid, a vector or tensor has another
+                dimension than the grid or shares a variable with it in part, or the
+                components of one are not all passive or all with data in a zone, at
+                one value location, and in one nondimensional state. Nothing is
+                changed then.
+
+        Example:
+            >>> ds.rotate(tecio.rotation_matrix(5, "y"), origin=(0.25, 0, 0))
+        """
+        grid = self.grid
+        n = len(grid)
+        if n not in (2, 3):
+            raise ValueError("rotate() needs a 2-D or 3-D grid, see set_grid().")
+        r = check_rotation(matrix, n)
+        center = None
+        if origin is not None:
+            center = np.asarray(origin, dtype=np.float64)
+            if center.shape != (n,):
+                raise ValueError(f"origin needs {n} coordinates, got {origin!r}.")
+        groups: list[tuple[str, tuple[str, ...]]] = [("grid", grid)]
+        taken = set(grid)
+        for kind, found in (("vector", self.vectors), ("tensor", self.tensors)):
+            for group, names in found.items():
+                dim = len(names) if kind == "vector" else (2 if len(names) < 6 else 3)
+                if names == grid:
+                    continue  # a position vector turns with the grid
+                if dim != n:
+                    raise ValueError(
+                        f"The {kind} {group!r} is {dim}-D and the grid {n}-D."
+                    )
+                if taken & set(names):
+                    raise ValueError(
+                        f"The {kind} {group!r} shares variables "
+                        f"{sorted(taken & set(names))} with the grid or another "
+                        f"vector or tensor."
+                    )
+                taken |= set(names)
+                groups.append((kind, names))
+
+        plans: list[tuple[str, list[Variable], list[npt.NDArray[Any]]]] = []
+        for zone in (self._zones[i] for i in self._zone_indices(zones)):
+            for kind, names in groups:
+                variables = [zone._vars[self._var_pos[name]] for name in names]
+                values = [var._values for var in variables]
+                if all(v is None for v in values):
+                    continue
+                label = "grid" if kind == "grid" else f"{kind} {names}"
+                if any(v is None for v in values):
+                    raise ValueError(
+                        f"The {label} is passive in part in zone {zone.title!r}."
+                    )
+                if len({var._location for var in variables}) > 1:
+                    raise ValueError(
+                        f"The components of the {label} are at different value "
+                        f"locations in zone {zone.title!r}."
+                    )
+                if len({get_state(v) for v in values}) > 1:
+                    raise ValueError(
+                        f"The components of the {label} are not in one "
+                        f"nondimensional state in zone {zone.title!r}."
+                    )
+                plans.append((kind, variables, cast("list[npt.NDArray[Any]]", values)))
+
+        done: dict[tuple[int, ...], list[npt.NDArray[Any]]] = {}
+        for kind, variables, values in plans:
+            key = tuple(id(v) for v in values)
+            rotated = done.get(key)
+            if rotated is None:
+                about = center if kind == "grid" else None
+                rotated = done[key] = _rotated(kind, values, r, about)
+            for var, array in zip(variables, rotated, strict=True):
+                var._values = array
+
     @property
     def reference(self) -> DatasetReference:
         """The reference state: variables, constants and properties, read-only.
@@ -3458,7 +3947,7 @@ class Dataset:
         zones: Sequence[Zone],
         var_indices: Sequence[int],
         fmt: str | None,
-        precision: DataType,
+        precision: DataType | None,
         face_connections: bool | None,
         skip_empty_zones: bool,
     ) -> tuple[list[str], list[Zone], int]:
@@ -3576,7 +4065,7 @@ class Dataset:
             )
         selected = [self._zones[i] for i in self._zone_indices(zones)]
         fmt = check_format(_validated_ext(Path(path)))
-        precision = check_precision(options.get("precision", DataType.DOUBLE))
+        precision = check_precision(options.get("precision"))
         problems, written, repeated = self._split_check(
             selected, var_indices, fmt, precision, face_connections, skip_empty_zones
         )
@@ -3770,7 +4259,7 @@ class Dataset:
         zones: ZoneKeys = None,
         variables: VariableKeys = None,
         format: str | None = None,  # noqa: A002
-        precision: DataType | str = DataType.DOUBLE,
+        precision: DataType | str | None = None,
         writable: bool = False,
         grid: str | os.PathLike | bool = True,
         face_connections: bool | None = None,
@@ -3802,7 +4291,9 @@ class Dataset:
                 and the zone types its writer refuses (poly zones in SZPLT, FEMIXED
                 zones in PLT and DAT). Whether data can be written depends on the
                 format, so without it only what holds for every format is checked.
-            precision: Storage precision of PLT files, ``"single"`` or ``"double"``.
+            precision: Storage precision of PLT and DAT files, ``"single"`` or
+                ``"double"``. By default the narrowest that holds the variables
+                checked exactly, as :meth:`Dataset.write` chooses it.
             writable: Also check what :meth:`write` checks: there are variables and
                 data to write, every zone written has data of its own, a variable is
                 in one nondimensional state in the zones written, and the writer
@@ -3870,7 +4361,7 @@ class Dataset:
         zones: Sequence[Zone],
         var_indices: Sequence[int],
         fmt: str | None,
-        precision: DataType,
+        precision: DataType | None,
         face_connections: bool | None,
         skip_empty_zones: bool,
         branch: bool = False,
@@ -3916,6 +4407,27 @@ class Dataset:
         return problems, plans, skipped
 
     @staticmethod
+    def _precision(
+        zones: Sequence[Zone],
+        indices: Sequence[int],
+        fmt: str | None,
+        precision: DataType | None,
+    ) -> DataType:
+        """Return *precision*, or the narrowest that holds *indices* of *zones* exactly.
+
+        See :func:`~tecio._validate.file_precision`.
+        """
+        if precision is not None:
+            return precision
+        dtypes = (
+            values.dtype
+            for zone in zones
+            for i in indices
+            if (values := zone._vars[i]._values) is not None
+        )
+        return file_precision(dtypes, fmt)
+
+    @staticmethod
     def _format_problems(zones: Sequence[Zone], fmt: str | None) -> list[str]:
         """Return the zones of which the writers of format *fmt* cannot write the type."""
         found = (zone._format_problem(fmt) for zone in zones)
@@ -3926,9 +4438,10 @@ class Dataset:
         zones: Sequence[Zone],
         indices: Sequence[int],
         fmt: str | None,
-        precision: DataType,
+        precision: DataType | None,
     ) -> list[str]:
         """Return what is inconsistent in the variables *indices* of *zones*."""
+        precision = self._precision(zones, indices, fmt, precision)
         problems: list[str] = []
         for zone in zones:
             problems.extend(
@@ -4021,7 +4534,12 @@ class Dataset:
                 warning class is raised, for example :class:`~tecio.SharingWarning`.
                 Warnings are filtered for the whole process while writing, so do not
                 write from several threads at once with it.
-            **options: Further arguments of the writer, such as ``precision``.
+            **options: Further arguments of the writer. ``precision``, ``"single"``
+                or ``"double"``, sets the one precision of a PLT file, and of the
+                floating-point variables of a DAT file. By default it is the
+                narrowest that holds every variable written exactly: single when
+                the arrays are float32, or for PLT integers of 16 bits or fewer,
+                double otherwise. SZPLT files store each variable at its own type.
 
         Raises:
             ValueError: If there is nothing to write: no variables, or no zone with
@@ -4119,7 +4637,12 @@ class Dataset:
         # Nothing is created until every zone is known to be writable
         target = Path(path)
         fmt = check_format(_validated_ext(target))
-        precision = check_precision(options.get("precision", DataType.DOUBLE))
+        precision = self._precision(
+            selected, var_indices, fmt, check_precision(options.get("precision"))
+        )
+        if fmt in ("plt", "dat"):
+            # One precision for the file, the narrowest unless one was given
+            options = {**options, "precision": precision}
         out_type = self._file_type if file_type is None else file_type
         limits = self._format_problems(selected, fmt)
         if limits:
@@ -4144,6 +4667,7 @@ class Dataset:
         finish(problems, True)
 
         names = [self._var_names[i] for i in var_indices]
+        partial = self._partial_groups(names) if aux else {}
         dataset_aux: dict[str, str] = dict(self._auxdata) if aux else {}
         if reference:
             dataset_aux.update(self._reference_aux(names))
@@ -4152,6 +4676,8 @@ class Dataset:
             items: dict[str, str] = {}
             if aux and self._var_aux.get(name):
                 items.update(self._var_aux[name])
+                for key in partial.get(name, ()):
+                    items.pop(key, None)
             state = (
                 self._nondim_state(name, [p.zone for p in plans]) if reference else None
             )
@@ -4320,3 +4846,41 @@ class Dataset:
                 **faces,
                 **common,
             )
+
+
+def _rotated(
+    kind: str,
+    values: list[npt.NDArray[Any]],
+    matrix: npt.NDArray[np.float64],
+    center: npt.NDArray[np.float64] | None,
+) -> list[npt.NDArray[Any]]:
+    """Return the components *values* of a grid, vector or tensor rotated by *matrix*.
+
+    A grid turns about *center*, given for a grid only. The arrays keep a
+    floating-point type of the data, ``float64`` for integers, and the nondimensional
+    state.
+
+    Returns:
+        The rotated components, in the order given.
+    """
+    dtype = np.result_type(*values)
+    if dtype.kind != "f":
+        dtype = np.dtype(np.float64)
+    if kind == "tensor":
+        labels = group_labels("tensor", len(values))
+        rotated = list(Tensor(dict(zip(labels, values, strict=True))).rotate(matrix))
+    else:
+        parts: list[Any] = list(values)
+        if center is not None:
+            parts = [part - c for part, c in zip(parts, center, strict=True)]
+        rotated = list(Vector(parts).rotate(matrix))
+        if center is not None:
+            rotated = [part + c for part, c in zip(rotated, center, strict=True)]
+    state = get_state(values[0])
+    out = []
+    for array in rotated:
+        array = np.asarray(array).astype(dtype, copy=False)
+        if state is not None:
+            set_state(array, state)
+        out.append(array)
+    return out

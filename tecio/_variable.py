@@ -38,7 +38,7 @@ from ._located import PassiveVariable
 from ._nondim import carry_state
 from ._szl_write import _infer_data_type
 from ._utils import public_dir
-from ._validate import check_format, check_precision, finish
+from ._validate import check_format, check_precision, file_precision, finish
 from ._writer import integer_range_problem
 
 if TYPE_CHECKING:
@@ -505,7 +505,7 @@ class Variable:
         raise_errors: bool = True,
         *,
         format: str | None = None,  # noqa: A002
-        precision: DataType | str = DataType.DOUBLE,
+        precision: DataType | str | None = None,
     ) -> list[str]:
         """Check that the data of this variable is consistent with its zone.
 
@@ -520,7 +520,9 @@ class Variable:
             format: ``"plt"``, ``"szplt"`` or ``"dat"``, to also check that the data
                 can be stored exactly in that format. Integers outside the range of
                 their stored type are a problem.
-            precision: Storage precision of PLT files, ``"single"`` or ``"double"``.
+            precision: Storage precision of PLT and DAT files, ``"single"`` or
+                ``"double"``. By default the narrowest that holds the
+                variable exactly, as :meth:`Dataset.write` chooses it.
 
         Returns:
             The problems found, an empty list if there are none.
@@ -530,6 +532,10 @@ class Variable:
                 is not a Tecplot format.
         """
         fmt, kind = check_format(format), check_precision(precision)
+        if kind is None:
+            values = self._values
+            dtypes = [values.dtype] if isinstance(values, np.ndarray) else []
+            kind = file_precision(dtypes, fmt)
         return finish(self._problems(fmt, kind), raise_errors)
 
     def _problems(self, fmt: str | None, precision: DataType) -> list[str]:

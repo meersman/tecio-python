@@ -3,7 +3,8 @@
 The counterpart to ``TecplotTecioReader``: writes whatever is on the input port out as
 a Tecplot SZL/PLT/DAT file, so a pipeline (or a filter's output) can be exported without
 going through ParaView's own, more limited Tecplot writer. As with the reader, the
-output format is chosen by the saved file's extension.
+output format is chosen by the saved file's extension. The zones are collected in a
+:class:`tecio.Dataset`, which checks them against the format and writes the file.
 
 Output structure
     The input may be a single ``vtkDataSet`` or a ``vtkMultiBlockDataSet``; every leaf
@@ -13,16 +14,26 @@ Output structure
     * ``vtkStructuredGrid``, ``vtkRectilinearGrid``, and ``vtkImageData`` become
       ``ORDERED`` (IJK) zones.
     * ``vtkPolyData`` and ``vtkUnstructuredGrid`` (and any other dataset exposing
-      explicit points and cells) become finite-element zones, one per VTK cell type
-      present: line, triangle, quadrilateral, tetrahedron, and hexahedron cells give
-      classic ``FELINESEG``/``FETRIANGLE``/``FEQUADRILATERAL``/``FETETRAHEDRON``/
-      ``FEBRICK`` zones, ``VTK_POLYGON`` cells give an ``FEPOLYGON`` zone, and
-      ``VTK_POLYHEDRON`` cells give an ``FEPOLYHEDRON`` zone. A block mixing cell types
-      (e.g. a surface with both triangles and polygons) is split into one zone per
-      type, each zone keeping only the points its own cells reference.
-    * Any other cell type (triangle strip, vertex, wedge, pyramid, ...) is not
-      representable by these zone types and is skipped with a printed warning -- the
-      rest of the block is still written.
+      explicit points and cells) become finite-element zones, one per cell dimension:
+
+      - Cells of one classic type become a classic zone: line, triangle,
+        quadrilateral, tetrahedron, and hexahedron cells give ``FELINESEG``/
+        ``FETRIANGLE``/``FEQUADRILATERAL``/``FETETRAHEDRON``/``FEBRICK`` zones.
+      - Surface cells of both types, or volume cells of several types or wedges and
+        pyramids (tetrahedron, hexahedron, wedge, pyramid), become one ``FEMIXED``
+        zone in ``.szplt`` files, one section per cell shape. The cells are grouped
+        by shape in the zone, and the cell data follows them. Other formats cannot
+        hold ``FEMIXED`` zones, so there they become one ``FEQUADRILATERAL`` or
+        ``FEBRICK`` zone in the order of the cells, the smaller cells stored as
+        bricks or quadrilaterals with repeated nodes as Tecplot does.
+      - ``VTK_POLYGON`` cells give an ``FEPOLYGON`` zone and ``VTK_POLYHEDRON``
+        cells an ``FEPOLYHEDRON`` zone.
+
+      A block that gives several zones (e.g. a surface with both triangles and
+      polygons) has the Tecplot zone type added to the title of each, and each zone
+      keeps only the points its own cells reference.
+    * Any other cell type (triangle strip, vertex, pixel, voxel, ...) is skipped
+      with a printed warning, the rest of the block is still written.
     * Polygon and polyhedron zones are stored face by face, each face with the one or
       two elements on its sides, so the faces are matched up between neighboring
       cells. Polyhedron faces are turned to point out of their cell (using the sign of
@@ -32,23 +43,42 @@ Output structure
 
 Coordinates
     The first three dataset variables are always named ``x``, ``y``, ``z`` and
-    carry each zone's point coordinates (``z`` is all-zero for 2-D geometry). The
-    dataset aux items ``Common.XVar``/``YVar``/``ZVar`` are set to ``1``/``2``/``3``
-    so this plugin's own reader (and Tecplot 360 itself) auto-detect them on reopen.
+    carry each zone's point coordinates (``z`` is all-zero for 2-D geometry). They
+    are the grid of the dataset, written as the dataset aux items
+    ``Common.XVar``/``YVar``/``ZVar``, so this plugin's own reader (and Tecplot 360
+    itself) detect them on reopen.
+
+Sharing
+    With ``MergeGrids`` (the default), zones with the same grid share it in the file
+    instead of storing it again: the coordinates and the connectivity, and zones whose
+    points move but whose cells do not share the connectivity alone. A grid is
+    compared with the earlier zones of its type and size, the range of each
+    coordinate first, so different grids cost little to tell apart.
+
+Time steps
+    By default the writer writes the input at the current time. With
+    ``WriteAllTimeSteps``, it steps the pipeline through every time step of its
+    input and writes them all to one file: each zone has its solution time, and the
+    zones of one block at every time form one strand (the n-th zone of each time step
+    has strand ID n). The grid of each zone is compared with that of the first zone
+    of its strand as each step is added, so a grid that does not move is kept once.
+    The data of every time step is held in memory until the file is written.
 
 Variables
     Every point-data and cell-data array across every block contributes to one
     dataset-wide variable list (in first-seen order, after the three coordinates); a
     block missing a given array has that variable marked passive for its own zone(s).
     A multi-component array (a vector or tensor) has no scalar equivalent in classic
-    Tecplot zones, so each component becomes its own scalar variable: 2- and
-    3-component arrays use ``"<name>_X"``/``"_Y"``/``"_Z"`` suffixes, matching how
-    ``TecplotTecioReader`` reassembles ``Common.UVar``/``VVar``/``WVar`` into one
-    vector array; wider arrays fall back to ``"<name>_0"``, ``"<name>_1"``, etc. An
-    array named exactly ``"Velocity"`` or ``"Momentum"`` additionally gets
-    ``Common.UVar``/``VVar``/``WVar`` (and, for ``"Velocity"``,
-    ``Common.VectorVarsAreVelocity``) pointing at its decomposed components, so it
-    round-trips back into one vector array when reopened through this plugin's reader.
+    Tecplot zones, so each component becomes its own scalar variable, named by the
+    array's component name if it has one, else ``"<name>_X"``/``"_Y"``/``"_Z"`` for
+    2 and 3 components and ``"<name>_XX"``, ``"_YY"``, ... for 6 (a symmetric tensor,
+    in VTK's order) and 9. The components of such an array are made a vector or
+    tensor of the dataset (:meth:`tecio.Dataset.set_vector`), written as variable
+    auxiliary data that ``TecplotTecioReader`` assembles into one array again. Other
+    widths are numbered ``"<name>_0"``, ``"<name>_1"``, ... An array named exactly
+    ``"Velocity"`` or ``"Momentum"`` additionally gets ``Common.UVar``/``VVar``/
+    ``WVar`` (and, for ``"Velocity"``, ``Common.VectorVarsAreVelocity``) pointing at
+    its components, unless the input names a vector already.
 
 Auxiliary data
     The input's field data has no first-class Tecplot equivalent, so it is mapped the
@@ -57,18 +87,18 @@ Auxiliary data
     name is split back into variable-level aux for that variable, if the name
     resolves), and each block's own field data becomes that zone's aux data. Only the
     first value of a multi-valued field-data array is kept, since Tecplot aux items
-    are single strings.
+    are single strings. Items such as ``Common.PressureVar`` that name a variable by
+    its number in another file are left out, the numbers do not hold in this one.
 
-Known limitations (first pass)
-    * No coordinate, connectivity, or variable sharing is attempted between zones.
-      Zone-to-zone sharing (as used elsewhere in this project, e.g. ``tecmerge``'s grid
-      sharing) would reduce output size for such pipelines, but is not implemented here.
-    * This plugin writes one static snapshot of its input. It does not loop over the
-      pipeline's time steps itself; ParaView's own "write a file per time step"
-      animation/file-series mechanism, where supported by the installed ParaView
-      version, is the way to export a transient pipeline through this writer.
-    * Triangle-strip, vertex, wedge, and pyramid cells are skipped rather than
-      approximated. A polygon edge or polyhedron face shared by more than two cells
+Other options
+    ``GridFileName`` writes the coordinates to a separate GRID file and the other
+    variables to the chosen file as a SOLUTION file. ``Precision`` chooses single or
+    double precision for floating-point data, and ``Strict`` refuses to write a file
+    that would emit a warning.
+
+Known limitations
+    * Triangle-strip, vertex, pixel, and voxel cells are skipped rather than
+      converted. A polygon edge or polyhedron face shared by more than two cells
       cannot be stored, and the cells of that type in that block are skipped.
     * Points not referenced by any kept cell are dropped from their zone rather than
       written as isolated, cell-less nodes (classic Tecplot FE zones have no concept
@@ -76,9 +106,9 @@ Known limitations (first pass)
 
 Indexing
     ``tecio``'s Python API is 0-based, so an unnamed block is titled ``"Zone <n>"``
-    counting from 0 and variable-level aux data is keyed by 0-based variable index.
-    Values that Tecplot defines as 1-based in the file (``Common.XVar``/``YVar``/
-    ``ZVar``/``UVar``/``VVar``/``WVar``) are still written as 1-based variable numbers.
+    counting from 0. Values that Tecplot defines as 1-based in the file
+    (``Common.XVar``/``YVar``/``ZVar``/``UVar``/``VVar``/``WVar``) are still written
+    as 1-based variable numbers.
 
 Requirements
     The ``tecio`` package must be importable from the same Python interpreter ParaView
@@ -88,12 +118,13 @@ Requirements
 from __future__ import annotations
 
 import os
+import re
 import sys
 from typing import Any
 
 import numpy as np
 import numpy.typing as npt
-from paraview.util.vtkAlgorithm import smdomain, smproperty, smproxy
+from paraview.util.vtkAlgorithm import smdomain, smhint, smproperty, smproxy
 from vtkmodules.util import numpy_support
 from vtkmodules.util.vtkAlgorithm import VTKPythonAlgorithmBase
 from vtkmodules.vtkCommonCore import vtkDataArray, vtkIdList, vtkStringArray
@@ -102,9 +133,11 @@ from vtkmodules.vtkCommonDataModel import (
     VTK_LINE,
     VTK_POLYGON,
     VTK_POLYHEDRON,
+    VTK_PYRAMID,
     VTK_QUAD,
     VTK_TETRA,
     VTK_TRIANGLE,
+    VTK_WEDGE,
     vtkCompositeDataSet,
     vtkDataObject,
     vtkDataSet,
@@ -116,6 +149,7 @@ from vtkmodules.vtkCommonDataModel import (
     vtkStructuredGrid,
     vtkUnstructuredGrid,
 )
+from vtkmodules.vtkCommonExecutionModel import vtkStreamingDemandDrivenPipeline
 from vtkmodules.vtkFiltersCore import vtkAppendFilter
 
 # Same escape hatch as TecplotTecioReader: ParaView's bundled Python can't have tecio
@@ -127,12 +161,12 @@ if _TECIO_FALLBACK_PATH and _TECIO_FALLBACK_PATH not in sys.path:
 
 try:
     import tecio
-    from tecio import FileType, ValueLocation, ZoneType
+    from tecio import FeCellShape, ValueLocation, ZoneType
 
     _TECIO_IMPORT_ERROR: Exception | None = None
 except Exception as exc:  # pragma: no cover - environment-dependent  # noqa: BLE001
     tecio = None  # ty: ignore[invalid-assignment]
-    FileType = ValueLocation = ZoneType = None  # ty: ignore[invalid-assignment]
+    FeCellShape = ValueLocation = ZoneType = None  # ty: ignore[invalid-assignment]
     _TECIO_IMPORT_ERROR = exc
 
 # --------------------------------------------------------------------------------------
@@ -142,52 +176,142 @@ except Exception as exc:  # pragma: no cover - environment-dependent  # noqa: BL
 _EXTENSIONS = "szplt plt bin dat tec"
 _FILE_DESCRIPTION = "Tecplot 360 Data Files"
 
-# Maps a VTK cell type to the Tecplot zone type it becomes. Fixed-size, single-shape
-# cells become classic finite-element zones, polygons and polyhedra become face-based
-# zones; anything else is skipped.
-_ZONE_TYPE_FOR_VTK_CELL: dict[int, Any] = (
+# The classic cells: cell dimension, nodes per cell, and the Tecplot zone type and
+# FEMIXED cell shape they become. Wedges and pyramids have no classic zone type. The
+# node order of every one of them is the same in VTK and Tecplot.
+_CELLS: dict[int, tuple[int, int, Any, Any]] = (
     {
-        VTK_LINE: ZoneType.FELINESEG,
-        VTK_TRIANGLE: ZoneType.FETRIANGLE,
-        VTK_QUAD: ZoneType.FEQUADRILATERAL,
-        VTK_TETRA: ZoneType.FETETRAHEDRON,
-        VTK_HEXAHEDRON: ZoneType.FEBRICK,
-        VTK_POLYGON: ZoneType.FEPOLYGON,
-        VTK_POLYHEDRON: ZoneType.FEPOLYHEDRON,
+        VTK_LINE: (1, 2, ZoneType.FELINESEG, FeCellShape.BAR),
+        VTK_TRIANGLE: (2, 3, ZoneType.FETRIANGLE, FeCellShape.TRIANGLE),
+        VTK_QUAD: (2, 4, ZoneType.FEQUADRILATERAL, FeCellShape.QUADRILATERAL),
+        VTK_TETRA: (3, 4, ZoneType.FETETRAHEDRON, FeCellShape.TETRAHEDRON),
+        VTK_PYRAMID: (3, 5, None, FeCellShape.PYRAMID),
+        VTK_WEDGE: (3, 6, None, FeCellShape.PRISM),
+        VTK_HEXAHEDRON: (3, 8, ZoneType.FEBRICK, FeCellShape.HEXAHEDRON),
     }
     if tecio is not None
     else {}
 )
 
-# Number of nodes per cell of the classic types
-_NODES_PER_CELL: dict[int, int] = {
-    VTK_LINE: 2,
-    VTK_TRIANGLE: 3,
-    VTK_QUAD: 4,
-    VTK_TETRA: 4,
-    VTK_HEXAHEDRON: 8,
-}
+# Order of the sections of a FEMIXED zone
+_SECTION_ORDER = (
+    VTK_LINE,
+    VTK_TRIANGLE,
+    VTK_QUAD,
+    VTK_TETRA,
+    VTK_PYRAMID,
+    VTK_WEDGE,
+    VTK_HEXAHEDRON,
+)
 
-_COMPONENT_SUFFIXES: dict[int, tuple[str, ...]] = {2: ("X", "Y"), 3: ("X", "Y", "Z")}
+# Where formats without FEMIXED zones keep mixed cells: the zone type of each cell
+# dimension, and the node positions that make each cell one of that type by repeating
+# nodes (the degenerate cells Tecplot itself writes, see tecio.classify_cells).
+_DEGENERATE: dict[int, tuple[Any, dict[int, tuple[int, ...]]]] = (
+    {
+        2: (
+            ZoneType.FEQUADRILATERAL,
+            {VTK_TRIANGLE: (0, 1, 2, 2), VTK_QUAD: (0, 1, 2, 3)},
+        ),
+        3: (
+            ZoneType.FEBRICK,
+            {
+                VTK_TETRA: (0, 1, 2, 2, 3, 3, 3, 3),
+                VTK_PYRAMID: (0, 1, 2, 3, 4, 4, 4, 4),
+                VTK_WEDGE: (0, 1, 2, 2, 3, 4, 5, 5),
+                VTK_HEXAHEDRON: (0, 1, 2, 3, 4, 5, 6, 7),
+            },
+        ),
+    }
+    if tecio is not None
+    else {}
+)
+
+# Component labels of a multi-component VTK array: a vector, or a tensor in VTK's
+# order, symmetric (6) or row by row (9)
+_ARRAY_LABELS: dict[int, tuple[str, str, tuple[str, ...]]] = (
+    {
+        2: ("vector", "Vector", tecio.VECTOR_LABELS[2]),
+        3: ("vector", "Vector", tecio.VECTOR_LABELS[3]),
+        6: ("tensor", "Tensor", tecio.TENSOR_LABELS[6]),
+        9: ("tensor", "Tensor", tecio.TENSOR_LABELS[9]),
+    }
+    if tecio is not None
+    else {}
+)
 
 # Arrays with one of these names are additionally advertised as a Common.*Var vector,
-# matching how TecplotTecioReader names the vector it assembles on read.
-_VECTOR_ARRAY_NAMES = frozenset({"Velocity", "Momentum"})
+# matching how TecplotTecioReader names the vector it assembles on read. The first one
+# found wins.
+_VECTOR_ARRAY_NAMES = ("Velocity", "Momentum")
+
+# Dataset aux items that name a variable by its number in a file, e.g. Common.XVar
+_VARIABLE_NUMBER_AUX = re.compile(r"^Common\.\w+Var$")
+
+_PRECISIONS = {1: "single", 2: "double"}
+
+_GRID = ("x", "y", "z")
 
 
-def _component_name(base_name: str, num_components: int, component: int) -> str:
-    """Return the scalar variable name for one component of a multi-component array.
+def _array_components(arr: Any) -> tuple[str | None, list[tuple[int, str, str]]]:
+    """Return the kind of a VTK array and the variable of each component it gives.
 
     Classic Tecplot zones only carry scalar variables, so each component of a vector
-    or tensor array becomes its own variable. 2- and 3-component arrays use the
-    conventional ``_X``/``_Y``/``_Z`` suffixes; wider arrays fall back to a numeric
-    ``_<i>`` suffix.
+    or tensor array becomes its own variable, named by the array's component name
+    when it has one (this plugin's reader sets them to the variable names), else
+    ``<name>_<label>``: ``_X``/``_Y``/``_Z`` for 2 and 3 components, ``_XX``,
+    ``_YY``, ... for 6 (a symmetric tensor, in VTK's order) and 9. Other widths are
+    numbered ``_0``, ``_1``, ... and are no vector or tensor. A component without a
+    name in an array whose other components are named is padding, the zero Z of a
+    2-D vector the reader gave three components, and is left out.
+
+    Returns:
+        The kind, ``"vector"``, ``"tensor"`` or ``None``, and ``(index, label,
+        variable name)`` of each component kept.
     """
-    if num_components == 1:
-        return base_name
-    suffixes = _COMPONENT_SUFFIXES.get(num_components)
-    suffix = suffixes[component] if suffixes is not None else str(component)
-    return f"{base_name}_{suffix}"
+    name = arr.GetName()
+    count = arr.GetNumberOfComponents()
+    if count == 1:
+        return None, [(0, "", name)]
+    kind, _, labels = _ARRAY_LABELS.get(count, (None, "", ()))
+    given = [arr.GetComponentName(c) or "" for c in range(count)]
+    named = any(given)
+    out = []
+    for c in range(count):
+        label = labels[c] if labels else str(c)
+        if named and not given[c]:
+            continue
+        out.append((c, label, given[c] or f"{name}_{label}"))
+    return kind, out
+
+
+def _define_groups(ds: Any, dataset: vtkDataSet) -> None:
+    """Make the components of each vector and tensor array of *dataset* a group.
+
+    A group is set once, from the first block that has the array, and left alone if
+    its variables do not make a whole vector or tensor or belong to another group.
+    """
+    known = {**ds.vectors, **ds.tensors}
+    names = set(ds.variable_names)
+    for attributes in (dataset.GetPointData(), dataset.GetCellData()):
+        for i in range(attributes.GetNumberOfArrays()):
+            arr = attributes.GetArray(i)
+            if arr is None or not arr.GetName() or arr.GetName() in known:
+                continue
+            kind, components = _array_components(arr)
+            mapping = {label: var for _, label, var in components}
+            if kind is None or not set(mapping.values()) <= names:
+                continue
+            setter = ds.set_vector if kind == "vector" else ds.set_tensor
+            try:
+                setter(arr.GetName(), mapping)
+            except (ValueError, KeyError) as exc:
+                print(
+                    f"[TecplotTecioWriter] '{arr.GetName()}' is written as scalars: "
+                    f"{exc}"
+                )
+                continue
+            known[arr.GetName()] = tuple(mapping.values())
 
 
 def _coerce_field_value(arr: Any) -> str | None:
@@ -238,7 +362,8 @@ def _split_variable_aux(
     ``TecplotTecioReader`` writes variable-level aux back to the root field data as
     ``"<variable name>::<key>"``; this reverses that only for names whose prefix
     matches a real variable, so ordinary dataset aux (which may happen to contain
-    "::") is left alone.
+    "::") is left alone. Dataset items that name a variable by its number, such as
+    ``Common.XVar``, are left out: the numbers belong to another file.
 
     Returns:
         tuple: Tuple of the dataset-level aux dict and the per-variable aux dicts, keyed by
@@ -251,90 +376,73 @@ def _split_variable_aux(
         prefix, sep, rest = key.partition("::")
         if sep and prefix in var_name_set:
             var_aux.setdefault(prefix, {})[rest] = value
-        else:
+        elif not _VARIABLE_NUMBER_AUX.match(key):
             dataset_aux[key] = value
     return dataset_aux, var_aux
 
 
+def _own(values: npt.NDArray) -> npt.NDArray:
+    """Return *values* as an array of its own, not a view of VTK's memory.
+
+    Upstream filters may reuse their output arrays when the pipeline runs again, so
+    arrays kept from one time step to the next must not be views of them.
+    """
+    return values if values.flags.owndata else values.copy()
+
+
 # --------------------------------------------------------------------------------------
-# Per-zone intermediate representation
+# Zone data
 # --------------------------------------------------------------------------------------
 
 
-class _ZoneBuild:
-    """Everything needed to emit one Tecplot zone via the ``tecio`` Write API.
+class _ZoneData:
+    """The variables of one zone being built: ``{name: values}`` and their locations.
 
     A plain class rather than a dataclass: ParaView executes a plugin file before
     registering it in ``sys.modules``, and ``dataclasses`` looks the defining module up
     there, so a ``@dataclass`` makes the whole plugin fail to load.
-
-    Attributes:
-        title: Zone title.
-        zone_type: ``ZoneType`` of a finite-element or face-based zone, or ``None``
-            for an ORDERED zone.
-        dims: ``(imax, jmax, kmax)``, ORDERED zones only.
-        node_map: 0-based node map, classic finite-element zones only.
-        face_map: Keyword arguments for ``write_poly_zone`` that describe the faces,
-            polygon and polyhedron zones only.
-        arrays: Variable name -> ``(values, value_location)``.
-        aux: Zone-level auxiliary data.
     """
 
-    def __init__(
-        self,
-        title: str,
-        zone_type: Any | None,
-        dims: tuple[int, int, int] | None = None,
-        node_map: npt.NDArray[np.int64] | None = None,
-        face_map: dict[str, npt.NDArray[np.int64]] | None = None,
-    ) -> None:
-        self.title = title
-        self.zone_type = zone_type
-        self.dims = dims
-        self.node_map = node_map
-        self.face_map = face_map
-        self.arrays: dict[str, tuple[npt.NDArray, Any]] = {}
-        self.aux: dict[str, str] = {}
+    def __init__(self, copy: bool) -> None:
+        self.data: dict[str, npt.NDArray] = {}
+        self.locations: dict[str, Any] = {}
+        self._copy = copy
+
+    def add(self, name: str, values: npt.NDArray, location: Any) -> None:
+        self.data[name] = _own(values) if self._copy else values
+        self.locations[name] = location
+
+    def add_points(self, points: npt.NDArray) -> None:
+        """Add the ``x``, ``y``, ``z`` coordinates of *points*, ``(n, 3)`` or IJK."""
+        for axis, name in enumerate(_GRID):
+            self.add(name, points[..., axis], ValueLocation.NODAL)
+
+    def add_arrays(self, attributes: Any, flatten: Any, location: Any) -> None:
+        """Add every named array of point or cell *attributes*, one per component.
+
+        *flatten* turns VTK's flat layout into the one the zone needs: an IJK reshape
+        for structured data, a selection of points or cells for unstructured data.
+        """
+        for i in range(attributes.GetNumberOfArrays()):
+            arr = attributes.GetArray(i)
+            if arr is None or not arr.GetName():
+                continue  # not a numeric array, or unnamed
+            values = numpy_support.vtk_to_numpy(arr)
+            for c, _, name in _array_components(arr)[1]:
+                component = values if values.ndim == 1 else values[:, c]
+                self.add(name, flatten(component), location)
 
 
-def _decompose_array(arr: Any, flatten: Any) -> list[tuple[str, npt.NDArray]] | None:
-    """Return ``[(component_name, flat_values), ...]`` for one VTK data array.
-
-    *flatten* converts the array's natural VTK layout into the flat, per-node or
-    per-cell order the caller needs (a no-op ``vtk_to_numpy`` for unstructured data,
-    an IJK reshape for structured data). Returns ``None`` for an unnamed array.
-    """
-    name = arr.GetName()
-    if not name:
-        return None
-    values = numpy_support.vtk_to_numpy(arr)
-    num_components = 1 if values.ndim == 1 else values.shape[1]
-    return [
-        (
-            _component_name(name, num_components, c),
-            flatten(values if num_components == 1 else values[:, c]),
-        )
-        for c in range(num_components)
-    ]
-
-
-def _structured_coordinates(
+def _structured_points(
     dataset: vtkImageData | vtkRectilinearGrid | vtkStructuredGrid,
     dims: tuple[int, int, int],
-) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]]:
-    """Return per-axis ``(ni, nj, nk)`` nodal coordinate arrays for a structured block."""
+) -> npt.NDArray[np.float64]:
+    """Return the ``(ni, nj, nk, 3)`` point coordinates of a structured block."""
     ni, nj, nk = dims
 
     if isinstance(dataset, vtkStructuredGrid):
         points = numpy_support.vtk_to_numpy(dataset.GetPoints().GetData())
-        x = points[:, 0].reshape(dims, order="F")
-        y = points[:, 1].reshape(dims, order="F")
-        z = points[:, 2].reshape(dims, order="F")
-        return (
-            x.astype(np.float64, copy=False),
-            y.astype(np.float64, copy=False),
-            z.astype(np.float64, copy=False),
-        )
+        return points.astype(np.float64, copy=False).reshape((*dims, 3), order="F")
 
     if isinstance(dataset, vtkRectilinearGrid):
         xs = numpy_support.vtk_to_numpy(dataset.GetXCoordinates())
@@ -347,12 +455,8 @@ def _structured_coordinates(
         ys = oy + sy * np.arange(nj, dtype=np.float64)
         zs = oz + sz * np.arange(nk, dtype=np.float64)
 
-    x, y, z = np.meshgrid(xs, ys, zs, indexing="ij")
-    return (
-        x.astype(np.float64, copy=False),
-        y.astype(np.float64, copy=False),
-        z.astype(np.float64, copy=False),
-    )
+    grids = np.meshgrid(xs, ys, zs, indexing="ij")
+    return np.stack(grids, axis=-1).astype(np.float64, copy=False)
 
 
 def _structured_dims(
@@ -369,41 +473,47 @@ def _structured_dims(
     return (dims[0], dims[1], dims[2])
 
 
-def _build_ordered_zone(
-    title: str, dataset: vtkImageData | vtkRectilinearGrid | vtkStructuredGrid
-) -> _ZoneBuild:
-    """Build an ORDERED zone from a structured VTK dataset.
+def _add_ordered_zone(
+    ds: Any,
+    title: str,
+    dataset: vtkImageData | vtkRectilinearGrid | vtkStructuredGrid,
+    time: dict[str, Any],
+    copy: bool,
+) -> int:
+    """Add an ORDERED zone for a structured VTK block to *ds*.
 
     Returns:
-        The ordered zone description.
+        int: The number of zones added, 1.
     """
     dims = _structured_dims(dataset)
-    x, y, z = _structured_coordinates(dataset, dims)
     cell_dims = tuple(max(n - 1, 1) for n in dims)
 
-    zone = _ZoneBuild(title, None, dims=dims)
-    zone.arrays["x"] = (x, ValueLocation.NODAL)
-    zone.arrays["y"] = (y, ValueLocation.NODAL)
-    zone.arrays["z"] = (z, ValueLocation.NODAL)
+    zone = _ZoneData(copy)
+    zone.add_points(_structured_points(dataset, dims))
+    zone.add_arrays(
+        dataset.GetPointData(),
+        lambda values: values.reshape(dims, order="F"),
+        ValueLocation.NODAL,
+    )
+    zone.add_arrays(
+        dataset.GetCellData(),
+        lambda values: values.reshape(cell_dims, order="F"),
+        ValueLocation.CELL_CENTERED,
+    )
+    ds.create_ordered_zone(
+        title=title,
+        dimensions=dims,
+        data=zone.data,
+        locations=zone.locations,
+        aux=_field_data_to_aux(dataset.GetFieldData()),
+        **time,
+    )
+    return 1
 
-    def nodal(values: npt.NDArray) -> npt.NDArray:
-        return values.reshape(dims, order="F")
 
-    def cell_centered(values: npt.NDArray) -> npt.NDArray:
-        return values.reshape(cell_dims, order="F")
-
-    point_data, cell_data = dataset.GetPointData(), dataset.GetCellData()
-    for i in range(point_data.GetNumberOfArrays()):
-        for name, values in _decompose_array(point_data.GetArray(i), nodal) or []:
-            zone.arrays[name] = (values, ValueLocation.NODAL)
-    for i in range(cell_data.GetNumberOfArrays()):
-        for name, values in (
-            _decompose_array(cell_data.GetArray(i), cell_centered) or []
-        ):
-            zone.arrays[name] = (values, ValueLocation.CELL_CENTERED)
-
-    zone.aux = _field_data_to_aux(dataset.GetFieldData())
-    return zone
+# --------------------------------------------------------------------------------------
+# Unstructured blocks
+# --------------------------------------------------------------------------------------
 
 
 def _as_unstructured_grid(dataset: vtkPointSet) -> vtkUnstructuredGrid:
@@ -682,17 +792,98 @@ def _polyhedron_face_map(
     }
 
 
-def _build_fe_zones(title: str, dataset: vtkPointSet) -> list[_ZoneBuild]:
-    """Build one finite-element or face-based zone per supported cell type in *dataset*.
+class _CellGroup:
+    """The cells of one block that become one zone.
 
-    A block containing only one supported cell type yields a single zone named
-    *title*; a block mixing types (e.g. triangles and polygons on one surface) yields
-    one zone per type, suffixed with the Tecplot zone type name so each is
-    identifiable. Unsupported cell types (triangle strip, vertex, wedge, pyramid,
-    ...) are skipped with a printed warning.
+    Attributes:
+        key: The cell dimension (1, 2 or 3) for classic cells, or the VTK type of
+            polygons and polyhedra.
+        cells: The cell ids of the block, in the order of the zone.
+        types: The VTK cell types in the group.
+    """
+
+    def __init__(self, key: int, cells: npt.NDArray[np.int64], types: list[int]):
+        self.key = key
+        self.cells = cells
+        self.types = types
+
+
+def _group_cells(
+    types: npt.NDArray[np.int64], femixed: bool
+) -> tuple[list[_CellGroup], list[int]]:
+    """Split the cells of a block into the zones they become.
+
+    Classic cells are grouped by dimension, polygons and polyhedra each form their own
+    group. In a FEMIXED zone the cells are put in section order, otherwise they keep
+    the order of the block.
 
     Returns:
-        list: The zones, one per supported cell type.
+        The groups, in order of the first cell of each, and the VTK types that are not
+        supported.
+    """
+    present, first_seen = np.unique(types, return_index=True)
+    present = [int(t) for t in present[np.argsort(first_seen)]]
+    unsupported = [
+        t for t in present if t not in _CELLS and t not in (VTK_POLYGON, VTK_POLYHEDRON)
+    ]
+
+    keys: list[int] = []
+    members: dict[int, list[int]] = {}
+    for vtk_type in present:
+        if vtk_type in unsupported:
+            continue
+        key = _CELLS[vtk_type][0] if vtk_type in _CELLS else vtk_type
+        if key not in members:
+            keys.append(key)
+        members.setdefault(key, []).append(vtk_type)
+
+    groups: list[_CellGroup] = []
+    for key in keys:
+        group_types = members[key]
+        if femixed and len(group_types) > 1:
+            ordered = [t for t in _SECTION_ORDER if t in group_types]
+            cells = np.concatenate([np.flatnonzero(types == t) for t in ordered])
+            group_types = ordered
+        else:
+            cells = np.flatnonzero(np.isin(types, group_types))
+        groups.append(_CellGroup(key, cells, group_types))
+    return groups, unsupported
+
+
+def _cell_nodes(
+    connectivity: npt.NDArray[np.int64],
+    offsets: npt.NDArray[np.int64],
+    cells: npt.NDArray[np.int64],
+    width: int,
+) -> npt.NDArray[np.int64]:
+    """Return the ``(len(cells), width)`` point ids of cells of one size."""
+    return connectivity[offsets[cells][:, None] + np.arange(width)]
+
+
+def _add_fe_zones(
+    ds: Any,
+    title: str,
+    dataset: vtkPointSet,
+    time: dict[str, Any],
+    copy: bool,
+    femixed: bool,
+) -> int:
+    """Add the finite-element or face-based zones of an unstructured block to *ds*.
+
+    One zone per cell dimension, and one each for polygons and polyhedra, see the
+    module docstring. Unsupported cell types (triangle strip, vertex, ...) are skipped
+    with a printed warning.
+
+    Args:
+        ds: The dataset being built.
+        title: Title of the block.
+        dataset: The block.
+        time: ``solution_time`` and ``strand_id`` keywords for the zones.
+        copy: Copy arrays that are views of VTK memory.
+        femixed: Mixed classic cells become FEMIXED zones, else degenerate cells.
+
+    Returns:
+        int: The number of zones added.
     """
     grid = _as_unstructured_grid(dataset)
     types = _cell_type_array(grid)
@@ -701,97 +892,129 @@ def _build_fe_zones(title: str, dataset: vtkPointSet) -> list[_ZoneBuild]:
     point_data, cell_data = grid.GetPointData(), grid.GetCellData()
     field_aux = _field_data_to_aux(dataset.GetFieldData())
 
-    present, first_seen = np.unique(types, return_index=True)
-    present = present[np.argsort(first_seen)]  # zones in order of first appearance
-    supported = [int(t) for t in present if int(t) in _ZONE_TYPE_FOR_VTK_CELL]
-    for vtk_type in sorted(int(t) for t in present if int(t) not in supported):
+    groups, unsupported = _group_cells(types, femixed)
+    for vtk_type in sorted(unsupported):
         print(
             f"[TecplotTecioWriter] '{title}': skipping {int((types == vtk_type).sum())} "
             f"cell(s) of unsupported VTK cell type {vtk_type} (only line, triangle, "
-            "quadrilateral, tetrahedron, hexahedron, polygon, and polyhedron cells "
-            "become Tecplot zones)."
+            "quadrilateral, tetrahedron, hexahedron, wedge, pyramid, polygon, and "
+            "polyhedron cells become Tecplot zones)."
         )
 
-    zones: list[_ZoneBuild] = []
-    multiple = len(supported) > 1
-    for vtk_cell_type in supported:
-        zone_type = _ZONE_TYPE_FOR_VTK_CELL[vtk_cell_type]
-        zone_title = f"{title} ({zone_type.name})" if multiple else title
-        cell_idx = np.flatnonzero(types == vtk_cell_type)
-        starts = offsets[cell_idx]
-        sizes = offsets[cell_idx + 1] - starts
-
-        node_map: npt.NDArray[np.int64] | None = None
-        face_map: dict[str, npt.NDArray[np.int64]] | None = None
+    added = 0
+    for group in groups:
+        cells = group.cells
+        kwargs: dict[str, Any] = {}
         try:
-            if vtk_cell_type == VTK_POLYHEDRON:
-                per_cell, per_face, face_nodes = _polyhedron_cell_faces(grid, cell_idx)
+            if group.key == VTK_POLYHEDRON:
+                zone_type = ZoneType.FEPOLYHEDRON
+                per_cell, per_face, face_nodes = _polyhedron_cell_faces(grid, cells)
                 used = np.unique(face_nodes)
-                face_map = _polyhedron_face_map(per_cell, per_face, face_nodes, points)
-            elif vtk_cell_type == VTK_POLYGON:
+                kwargs = _polyhedron_face_map(per_cell, per_face, face_nodes, points)
+            elif group.key == VTK_POLYGON:
+                zone_type = ZoneType.FEPOLYGON
+                starts = offsets[cells]
+                sizes = offsets[cells + 1] - starts
                 loops = connectivity[_gather_ranges(starts, sizes)]
                 used = np.unique(loops)
-                face_map = _polygon_face_map(_csr_offsets(sizes), loops, points)
-            else:
-                global_ids = connectivity[
-                    starts[:, None] + np.arange(_NODES_PER_CELL[vtk_cell_type])
+                kwargs = _polygon_face_map(_csr_offsets(sizes), loops, points)
+            elif len(group.types) == 1 and _CELLS[group.types[0]][2] is not None:
+                _, width, zone_type, _ = _CELLS[group.types[0]]
+                node_map = _cell_nodes(connectivity, offsets, cells, width)
+                used = np.unique(node_map)
+                kwargs = {"node_map": np.searchsorted(used, node_map)}
+            elif femixed:
+                zone_type = ZoneType.FEMIXED
+                maps = [
+                    _cell_nodes(
+                        connectivity,
+                        offsets,
+                        cells[types[cells] == vtk_type],
+                        _CELLS[vtk_type][1],
+                    )
+                    for vtk_type in group.types
                 ]
-                used = np.unique(global_ids)
-                node_map = np.searchsorted(used, global_ids)
+                used = np.unique(np.concatenate([m.ravel() for m in maps]))
+                kwargs = {
+                    "cell_shapes": [_CELLS[t][3] for t in group.types],
+                    "node_maps": [np.searchsorted(used, m) for m in maps],
+                }
+            else:
+                zone_type, columns = _DEGENERATE[group.key]
+                node_map = np.empty(
+                    (len(cells), len(columns[group.types[0]])), np.int64
+                )
+                for vtk_type in group.types:
+                    rows = types[cells] == vtk_type
+                    nodes = _cell_nodes(
+                        connectivity, offsets, cells[rows], _CELLS[vtk_type][1]
+                    )
+                    node_map[rows] = nodes[:, list(columns[vtk_type])]
+                used = np.unique(node_map)
+                kwargs = {"node_map": np.searchsorted(used, node_map)}
         except ValueError as exc:
             print(
-                f"[TecplotTecioWriter] '{title}': skipping {zone_type.name} cells: {exc}."
+                f"[TecplotTecioWriter] '{title}': skipping "
+                f"{', '.join(str(t) for t in group.types)} cells: {exc}."
             )
             continue
-        if face_map is not None:
-            face_map["face_nodes"] = np.searchsorted(used, face_map["face_nodes"])
+        if "face_nodes" in kwargs:
+            kwargs["face_nodes"] = np.searchsorted(used, kwargs["face_nodes"])
 
-        zone = _ZoneBuild(
-            title=zone_title, zone_type=zone_type, node_map=node_map, face_map=face_map
+        zone = _ZoneData(copy)
+        zone.add_points(points[used].astype(np.float64, copy=False))
+        zone.add_arrays(
+            point_data, lambda values, ids=used: values[ids], ValueLocation.NODAL
         )
-        local_points = points[used]
-        zone.arrays["x"] = (local_points[:, 0].copy(), ValueLocation.NODAL)
-        zone.arrays["y"] = (local_points[:, 1].copy(), ValueLocation.NODAL)
-        zone.arrays["z"] = (local_points[:, 2].copy(), ValueLocation.NODAL)
+        zone.add_arrays(
+            cell_data,
+            lambda values, ids=cells: values[ids],
+            ValueLocation.CELL_CENTERED,
+        )
+        zone_title = f"{title} ({zone_type.name})" if len(groups) > 1 else title
+        common: dict[str, Any] = {
+            "title": zone_title,
+            "data": zone.data,
+            "locations": zone.locations,
+            "aux": dict(field_aux),
+            "num_nodes": len(used),
+            **time,
+        }
+        if zone_type is ZoneType.FEMIXED:
+            ds.create_femixed_zone(**kwargs, **common)
+        elif "node_map" in kwargs:
+            ds.create_fe_zone(zone_type=zone_type, **kwargs, **common)
+        else:
+            ds.create_poly_zone(
+                zone_type=zone_type, num_elements=len(cells), **kwargs, **common
+            )
+        added += 1
+    return added
 
-        def nodal(values: npt.NDArray, _ids: npt.NDArray = used) -> npt.NDArray:
-            return values[_ids]
 
-        def cell_centered(
-            values: npt.NDArray, _idx: npt.NDArray = cell_idx
-        ) -> npt.NDArray:
-            return values[_idx]
-
-        for i in range(point_data.GetNumberOfArrays()):
-            for name, values in _decompose_array(point_data.GetArray(i), nodal) or []:
-                zone.arrays[name] = (values, ValueLocation.NODAL)
-        for i in range(cell_data.GetNumberOfArrays()):
-            for name, values in (
-                _decompose_array(cell_data.GetArray(i), cell_centered) or []
-            ):
-                zone.arrays[name] = (values, ValueLocation.CELL_CENTERED)
-
-        zone.aux = dict(field_aux)
-        zones.append(zone)
-    return zones
-
-
-def _build_zones(name: str, dataset: vtkDataSet) -> list[_ZoneBuild]:
-    """Build the Tecplot zone(s) for one input block, or ``[]`` if unsupported.
+def _add_zones(
+    ds: Any,
+    name: str,
+    dataset: vtkDataSet,
+    time: dict[str, Any],
+    copy: bool,
+    femixed: bool,
+) -> int:
+    """Add the Tecplot zone(s) for one input block to *ds*.
 
     Returns:
-        list: The zones for the block, empty if the dataset type is unsupported.
+        int: The number of zones added, 0 if the dataset type is unsupported.
     """
     if isinstance(dataset, (vtkImageData, vtkRectilinearGrid, vtkStructuredGrid)):
-        return [_build_ordered_zone(name, dataset)]
+        return _add_ordered_zone(ds, name, dataset, time, copy)
     if isinstance(dataset, vtkPointSet):
-        return _build_fe_zones(name, dataset)
+        return _add_fe_zones(ds, name, dataset, time, copy, femixed)
     print(
         f"[TecplotTecioWriter] '{name}': dataset type {type(dataset).__name__} is not "
         "supported (expected a structured grid, polydata, or unstructured grid); "
         "skipping."
     )
-    return []
+    return 0
 
 
 def _iter_blocks(data: vtkDataObject) -> list[tuple[str, vtkDataSet]]:
@@ -827,39 +1050,26 @@ def _iter_blocks(data: vtkDataObject) -> list[tuple[str, vtkDataSet]]:
     return []
 
 
-def _assemble_global_variables(
-    zones: list[_ZoneBuild],
-) -> list[str]:
-    """Return the dataset-wide variable list: ``x``, ``y``, ``z``, then first-seen order."""
-    names = ["x", "y", "z"]
-    seen = set(names)
-    for zone in zones:
-        for name in zone.arrays:
-            if name not in seen:
-                seen.add(name)
-                names.append(name)
-    return names
-
-
-def _add_vector_aux(dataset_aux: dict[str, str], var_names: list[str]) -> None:
+def _set_vector(ds: Any) -> None:
     """Advertise ``Common.UVar``/``VVar``/``WVar`` for a ``Velocity``/``Momentum`` array.
 
-    Lets this plugin's own reader (and Tecplot 360) reassemble the decomposed ``_X``/
-    ``_Y``/``_Z`` components back into one vector array on reopen. Silently does
-    nothing if no array with a recognized name was decomposed.
+    Lets Tecplot 360 use the components of the vector array as its vector. Does
+    nothing if the file names a vector already, or no array with a recognized name
+    was decomposed.
     """
-    name_to_index = {name: i for i, name in enumerate(var_names)}
+    if any(k in ds.reference.variable for k in ("u", "v", "w")):
+        return
+    vectors = ds.vectors
     for array_name in _VECTOR_ARRAY_NAMES:
-        components = [f"{array_name}_{axis}" for axis in ("X", "Y", "Z")]
-        if components[0] not in name_to_index:
+        components = vectors.get(array_name)
+        if components is None:
             continue
-        for key, comp in zip(
-            ("Common.UVar", "Common.VVar", "Common.WVar"), components, strict=False
-        ):
-            if comp in name_to_index:
-                dataset_aux[key] = str(name_to_index[comp] + 1)  # 1-based, per format
+        ds.set_reference_variable(
+            **dict(zip(("u", "v", "w"), components, strict=False))
+        )
         if array_name == "Velocity":
-            dataset_aux["Common.VectorVarsAreVelocity"] = "1"
+            ds.set_reference_property(vector_vars_are_velocity=True)
+        return
 
 
 # ======================================================================================
@@ -882,16 +1092,27 @@ class TecplotWriter(VTKPythonAlgorithmBase):
     """Writes the input's current data as one Tecplot SZL/PLT/DAT file.
 
     One zone per leaf block (or a single zone for a non-composite input); see the
-    module docstring for the full mapping, including variable decomposition and
-    auxiliary data.
+    module docstring for the full mapping, including variable decomposition, sharing,
+    time steps and auxiliary data.
     """
 
     def __init__(self) -> None:
         """Initialize from VTK object."""
         super().__init__(nInputPorts=1, nOutputPorts=0, inputType="vtkDataObject")
         self._filename: str | None = None
+        self._grid_filename: str | None = None
+        self._merge_grids = True
+        self._write_all_time_steps = False
+        self._precision = 0
+        self._strict = False
 
-    # -- FileName ------------------------------------------------------------------
+        # State of a write over all time steps
+        self._time_steps: list[float] = []
+        self._step = 0
+        self._dataset: Any = None
+        self._strands: dict[int, int] = {}
+
+    # -- Properties -------------------------------------------------------------------
 
     @smproperty.stringvector(name="FileName", panel_visibility="never")
     @smdomain.filelist()
@@ -900,6 +1121,89 @@ class TecplotWriter(VTKPythonAlgorithmBase):
         name = name or None
         if self._filename != name:
             self._filename = name
+            self.Modified()
+
+    @smproperty.stringvector(name="GridFileName", default_values=[""])
+    @smdomain.filelist()
+    @smhint.filechooser(extensions=_EXTENSIONS, file_description=_FILE_DESCRIPTION)
+    def SetGridFileName(self, name: str | None) -> None:
+        """Write the coordinates to this GRID file, the rest as a SOLUTION file.
+
+        Leave empty to write one file with everything. Both files must have the same
+        extension.
+        """
+        name = name or None
+        if self._grid_filename != name:
+            self._grid_filename = name
+            self.Modified()
+
+    @smproperty.xml("""
+        <IntVectorProperty name="MergeGrids" command="SetMergeGrids"
+                           number_of_elements="1" default_values="1">
+          <BooleanDomain name="bool"/>
+          <Documentation>
+            Zones with the same grid share it in the file instead of storing it
+            again: the coordinates and the connectivity.
+          </Documentation>
+        </IntVectorProperty>
+    """)
+    def SetMergeGrids(self, value: int) -> None:
+        """Share the grid of zones that have the same one."""
+        if self._merge_grids != bool(value):
+            self._merge_grids = bool(value)
+            self.Modified()
+
+    @smproperty.xml("""
+        <IntVectorProperty name="WriteAllTimeSteps" command="SetWriteAllTimeSteps"
+                           number_of_elements="1" default_values="0">
+          <BooleanDomain name="bool"/>
+          <Documentation>
+            Write every time step of the input to one file, each zone with its
+            solution time, the zones of one block forming one strand.
+          </Documentation>
+        </IntVectorProperty>
+    """)
+    def SetWriteAllTimeSteps(self, value: int) -> None:
+        """Write every time step of the input instead of the current one."""
+        if self._write_all_time_steps != bool(value):
+            self._write_all_time_steps = bool(value)
+            self.Modified()
+
+    @smproperty.xml("""
+        <IntVectorProperty name="Precision" command="SetPrecision"
+                           number_of_elements="1" default_values="0">
+          <EnumerationDomain name="enum">
+            <Entry value="0" text="Default"/>
+            <Entry value="1" text="Single"/>
+            <Entry value="2" text="Double"/>
+          </EnumerationDomain>
+          <Documentation>
+            Precision of floating-point data in the file. Default keeps the precision
+            of each array in SZPLT files, and for PLT and DAT files takes the
+            narrowest that holds every array exactly.
+          </Documentation>
+        </IntVectorProperty>
+    """)
+    def SetPrecision(self, value: int) -> None:
+        """Choose the precision of floating-point data, 0 for the format's default."""
+        if self._precision != int(value):
+            self._precision = int(value)
+            self.Modified()
+
+    @smproperty.xml("""
+        <IntVectorProperty name="Strict" command="SetStrict"
+                           number_of_elements="1" default_values="0">
+          <BooleanDomain name="bool"/>
+          <Documentation>
+            Refuse to write a file that would emit a warning, for example data that
+            departs from Tecplot conventions.
+          </Documentation>
+        </IntVectorProperty>
+    """)
+    def SetStrict(self, value: int) -> None:
+        """Treat warnings while writing as errors."""
+        if self._strict != bool(value):
+            self._strict = bool(value)
             self.Modified()
 
     # -- Pipeline ---------------------------------------------------------------------
@@ -914,8 +1218,39 @@ class TecplotWriter(VTKPythonAlgorithmBase):
         self.Modified()
         self.Update()
 
+    def RequestInformation(self, request: Any, inInfoVec: Any, outInfoVec: Any) -> int:
+        """Note the time steps of the input, for ``WriteAllTimeSteps``.
+
+        Returns:
+            int: ``1``, the VTK pipeline value for success.
+        """
+        info = inInfoVec[0].GetInformationObject(0)
+        key = vtkStreamingDemandDrivenPipeline.TIME_STEPS()
+        steps = info.Get(key) if info.Has(key) else None
+        self._time_steps = (
+            list(steps) if self._write_all_time_steps and steps is not None else []
+        )
+        return 1
+
+    def RequestUpdateExtent(self, request: Any, inInfoVec: Any, outInfoVec: Any) -> int:
+        """Ask the input for the time step being written.
+
+        Returns:
+            int: ``1``, the VTK pipeline value for success.
+        """
+        if self._time_steps:
+            info = inInfoVec[0].GetInformationObject(0)
+            info.Set(
+                vtkStreamingDemandDrivenPipeline.UPDATE_TIME_STEP(),
+                self._time_steps[self._step],
+            )
+        return 1
+
     def RequestData(self, request: Any, inInfoVec: Any, outInfoVec: Any) -> int:
         """Write the current input to :attr:`_filename`.
+
+        With ``WriteAllTimeSteps`` each call adds one time step of the input, and the
+        pipeline is asked to run again until the last one, when the file is written.
 
         Returns:
             int: ``1`` on success, ``0`` if nothing was written (the reason is printed).
@@ -933,94 +1268,99 @@ class TecplotWriter(VTKPythonAlgorithmBase):
             print("[TecplotTecioWriter] No output FileName set; nothing written.")
             return 0
 
+        transient = bool(self._time_steps)
+        if self._step == 0:
+            self._dataset = tecio.Dataset(title="ParaView export")
+            self._strands = {}
+        ds = self._dataset
         input0 = self.GetInputData(inInfoVec, 0, 0)
-        blocks = _iter_blocks(input0)
-        if not blocks:
-            print(
-                f"[TecplotTecioWriter] '{self._filename}': input has no data to write."
-            )
+        try:
+            self._add_input(ds, input0, transient)
+        except Exception as exc:  # noqa: BLE001 - report instead of failing the GUI
+            print(f"[TecplotTecioWriter] Error converting the input: {exc}")
+            self._finish(request)
             return 0
 
-        zones: list[_ZoneBuild] = []
-        for name, dataset in blocks:
-            zones.extend(_build_zones(name, dataset))
-        if not zones:
+        if transient and self._step < len(self._time_steps) - 1:
+            self._step += 1
+            request.Set(vtkStreamingDemandDrivenPipeline.CONTINUE_EXECUTING(), 1)
+            return 1
+
+        self._finish(request)
+        return self._write(ds, input0)
+
+    def _finish(self, request: Any) -> None:
+        """End a write over all time steps, if one is going on."""
+        self._step = 0
+        self._dataset = None
+        request.Remove(vtkStreamingDemandDrivenPipeline.CONTINUE_EXECUTING())
+
+    def _add_input(self, ds: Any, data: vtkDataObject, transient: bool) -> None:
+        """Add the zones of the current input to *ds*.
+
+        Zones of a time step get its solution time, and the n-th zone of every step
+        strand ID n. Their grids are compared with the first zone of their strand.
+        """
+        femixed = (self._filename or "").lower().endswith(".szplt")
+        first = ds.num_zones
+        for name, dataset in _iter_blocks(data):
+            time: dict[str, Any] = {}
+            if transient:
+                time = {
+                    "solution_time": float(self._time_steps[self._step]),
+                    "strand_id": ds.num_zones - first + 1,
+                }
+            if _add_zones(ds, name, dataset, time, transient, femixed):
+                _define_groups(ds, dataset)
+        if ds.num_zones == first:
+            return
+
+        if not ds.grid:
+            ds.set_grid(*_GRID)
+        if transient and self._merge_grids:
+            for index in range(first, ds.num_zones):
+                strand = ds.zones[index].strand_id
+                source = self._strands.setdefault(strand, index)
+                if source != index:
+                    ds.merge_grids(zones=[source, index])
+                    ds.merge_connectivity(zones=[source, index])
+
+    def _write(self, ds: Any, data: vtkDataObject) -> int:
+        """Write *ds* to the output file, with the field data of the input *data*.
+
+        Returns:
+            int: ``1`` on success, ``0`` if nothing was written (the reason is printed).
+        """
+        if ds.num_zones == 0:
             print(
                 f"[TecplotTecioWriter] '{self._filename}': no zone could be built from "
                 "the input (see warnings above)."
             )
             return 0
-        if self._filename.lower().endswith(".szplt") and any(
-            zone.face_map is not None for zone in zones
-        ):
-            print(
-                f"[TecplotTecioWriter] '{self._filename}': polygon and polyhedron "
-                "zones cannot be written to SZPLT files yet. Save as .plt or .dat "
-                "instead."
-            )
-            return 0
 
-        var_names = _assemble_global_variables(zones)
-        root_dataset_aux, root_var_aux = _split_variable_aux(
-            _field_data_to_aux(input0.GetFieldData()), var_names
+        dataset_aux, var_aux = _split_variable_aux(
+            _field_data_to_aux(data.GetFieldData()), list(ds.variable_names)
         )
-        root_dataset_aux.setdefault("Common.XVar", "1")
-        root_dataset_aux.setdefault("Common.YVar", "2")
-        root_dataset_aux.setdefault("Common.ZVar", "3")
-        _add_vector_aux(root_dataset_aux, var_names)
+        ds.auxdata.update(dataset_aux)
+        for name, items in var_aux.items():
+            ds.get_var_auxdata(name).update(items)
 
+        options: dict[str, Any] = {}
+        if self._precision in _PRECISIONS:
+            options["precision"] = _PRECISIONS[self._precision]
         try:
-            with tecio.open(
+            _set_vector(ds)
+            if self._merge_grids and not self._time_steps:
+                ds.merge_grids()
+                ds.merge_connectivity()
+            ds.write(
                 self._filename,
-                "w",
-                title="ParaView export",
-                variables=var_names,
-                file_type=FileType.FULL,
-            ) as writer:
-                if root_dataset_aux:
-                    writer.add_auxdataset_dict(root_dataset_aux)
-                if root_var_aux:
-                    name_to_index = {name: i for i, name in enumerate(var_names)}
-                    writer.add_auxvar_dict({
-                        name_to_index[name]: aux
-                        for name, aux in root_var_aux.items()
-                        if name in name_to_index
-                    })
-
-                for zone in zones:
-                    passive_vars = {n for n in var_names if n not in zone.arrays}
-                    data = [zone.arrays[n][0] for n in var_names if n in zone.arrays]
-                    value_locations = [
-                        zone.arrays[n][1] for n in var_names if n in zone.arrays
-                    ]
-                    common_kw: dict[str, Any] = {
-                        "title": zone.title,
-                        "value_locations": value_locations,
-                        "passive_vars": passive_vars,
-                        "aux": zone.aux or None,
-                    }
-                    if zone.zone_type is None:
-                        writer.write_ordered_zone(data=data, **common_kw)
-                    elif zone.face_map is not None:
-                        writer.write_poly_zone(
-                            data=data,
-                            zone_type=zone.zone_type,
-                            **zone.face_map,
-                            **common_kw,
-                        )
-                    else:
-                        writer.write_fe_zone(
-                            data=data,
-                            zone_type=zone.zone_type,
-                            node_map=zone.node_map,
-                            **common_kw,
-                        )
-        except Exception as exc:  # noqa: BLE001 - report and leave no half-written file
+                grid=self._grid_filename or "auto",
+                strict=self._strict,
+                skip_empty_zones=True,
+                **options,
+            )
+        except Exception as exc:  # noqa: BLE001 - report; no partial file is left
             print(f"[TecplotTecioWriter] Error writing '{self._filename}': {exc}")
-            try:
-                os.unlink(self._filename)
-            except OSError:
-                pass
             return 0
-
         return 1

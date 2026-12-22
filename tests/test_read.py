@@ -580,6 +580,145 @@ class TestDatPointFormat:
 
 
 # ======================================================================================
+# DAT values located at open, parsed when read
+# ======================================================================================
+
+
+def _dat_contents(path: Path) -> list[tuple]:
+    """Return every zone's values and connectivity of a DAT file, for comparison.
+
+    Returns:
+        One tuple per zone: variable arrays, then node map or face arrays.
+    """
+    out = []
+    with tecio.open(str(path)) as reader:
+        for zone in reader.zones:
+            arrays = [var.values for var in zone.variables]
+            if zone.zone_type in (ZoneType.FEPOLYGON, ZoneType.FEPOLYHEDRON):
+                arrays += [zone.face_nodes, zone.face_left_elements]
+            elif zone.zone_type is not ZoneType.ORDERED:
+                arrays.append(zone.node_map)
+            out.append(tuple(arrays))
+    return out
+
+
+def _assert_same_contents(got: list[tuple], expected: list[tuple]) -> None:
+    assert len(got) == len(expected)
+    for zone_got, zone_expected in zip(got, expected, strict=True):
+        for a, b in zip(zone_got, zone_expected, strict=True):
+            if b is None:
+                assert a is None
+            else:
+                np.testing.assert_array_equal(a, b)
+
+
+class TestDatLazyBlocks:
+    """The DAT reader finds each numeric block at open and parses it when read."""
+
+    @pytest.mark.parametrize("name", ["Onera.dat", "Sphere.dat"])
+    def test_tiny_read_pieces(
+        self, tests_dir: Path, name: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Values cut across many read pieces read the same as in one piece."""
+        from tecio import _dat_read
+
+        expected = _dat_contents(tests_dir / name)
+        monkeypatch.setattr(_dat_read, "_PARSE_CHUNK", 7)
+        monkeypatch.setattr(_dat_read, "_LINE_CHUNK", 5)
+        _assert_same_contents(_dat_contents(tests_dir / name), expected)
+
+    def test_crlf_line_endings(self, tests_dir: Path, output_path: Callable) -> None:
+        """Windows line endings read the same as Unix ones."""
+        text = (tests_dir / "Onera.dat").read_bytes().replace(b"\n", b"\r\n")
+        path = output_path("onera_crlf.dat")
+        path.write_bytes(text)
+        _assert_same_contents(
+            _dat_contents(path), _dat_contents(tests_dir / "Onera.dat")
+        )
+
+    def test_values_read_when_asked(self, output_path: Callable) -> None:
+        """Values come from the file when read, not from the time it was opened."""
+        text = textwrap.dedent("""\
+            VARIABLES = "x" "p"
+            ZONE T="a", I=3, DATAPACKING=BLOCK, DT=(DOUBLE DOUBLE)
+            1 2 3
+            4 5 6
+            """)
+        path = _write_text_fixture(output_path, "lazy.dat", text)
+        reader = tecio.open(str(path))
+        path.write_text(text.replace("4 5 6", "7 8 9"), encoding="utf-8")
+        np.testing.assert_array_equal(
+            reader.zones[0].variables[1].values.ravel(), [7, 8, 9]
+        )
+        path.write_text("", encoding="utf-8")
+        with pytest.raises(ValueError, match="changed after it was opened"):
+            _ = reader.zones[0].variables[0].values
+
+    def test_shared_values_parsed_once(self, output_path: Callable) -> None:
+        """A shared variable gives the same array as the zone it shares."""
+        text = textwrap.dedent("""\
+            VARIABLES = "x" "p"
+            ZONE T="a", I=3, DT=(DOUBLE DOUBLE)
+            1 2 3
+            4 5 6
+            ZONE T="b", I=3, VARSHARELIST=([1]=1), DT=(DOUBLE DOUBLE)
+            7 8 9
+            ZONE T="c", I=3, VARSHARELIST=([1]=2), DT=(DOUBLE DOUBLE)
+            1 1 1
+            """)
+        path = _write_text_fixture(output_path, "shared.dat", text)
+        with tecio.open(str(path)) as reader:
+            x = [zone.variables[0].values for zone in reader.zones]
+            assert x[0] is x[1] is x[2]
+            np.testing.assert_array_equal(x[2].ravel(), [1, 2, 3])
+            p = reader.zones[0].variables[1]
+            assert p.values is not p.values
+
+    def test_block_text_forms(self, output_path: Callable) -> None:
+        """Comments, mid-line block starts, and integers written as floats."""
+        text = textwrap.dedent("""\
+            VARIABLES = "x" "y" "p"
+            ZONE T="tri", NODES=4, ELEMENTS=2, ZONETYPE=FETRIANGLE
+             DATAPACKING=BLOCK, VARLOCATION=([3]=CELLCENTERED), DT=(DOUBLE DOUBLE DOUBLE)
+            0 1 0 1 0
+            # y follows
+            0 1 1
+            10 20
+            1.0 2.0 3.0
+            2 4 3
+            """)
+        path = _write_text_fixture(output_path, "forms.dat", text)
+        with tecio.open(str(path)) as reader:
+            zone = reader.zones[0]
+            np.testing.assert_array_equal(zone.variables[0].values, [0, 1, 0, 1])
+            np.testing.assert_array_equal(zone.variables[1].values, [0, 0, 1, 1])
+            np.testing.assert_array_equal(zone.variables[2].values, [10, 20])
+            np.testing.assert_array_equal(zone.node_map, [[0, 1, 2], [1, 3, 2]])
+
+    def test_point_section_parsed_once_per_zone(self, output_path: Callable) -> None:
+        """Every column of a POINT section comes from one parse of it."""
+        rows = "\n".join(f"{i} {2 * i} {3 * i}" for i in range(6))
+        text = f"""VARIABLES = "x" "y" "p"
+ZONE T="a", I=6, DATAPACKING=POINT, DT=(DOUBLE SINGLE LONGINT)
+{rows}
+ZONE T="b", I=6, DATAPACKING=POINT, DT=(DOUBLE SINGLE LONGINT)
+{rows}
+"""
+        path = _write_text_fixture(output_path, "point_lazy.dat", text)
+        with tecio.open(str(path)) as reader:
+            for zone in reader.zones:
+                x, y, p = (var.values.ravel() for var in zone.variables)
+                np.testing.assert_array_equal(x, np.arange(6))
+                np.testing.assert_array_equal(y, 2 * np.arange(6))
+                np.testing.assert_array_equal(p, 3 * np.arange(6))
+                assert (x.dtype, y.dtype, p.dtype) == (
+                    np.float64,
+                    np.float32,
+                    np.int32,
+                )
+
+
+# ======================================================================================
 # Poly (FEPOLYHEDRON) zones (PLT and DAT only)
 # ======================================================================================
 

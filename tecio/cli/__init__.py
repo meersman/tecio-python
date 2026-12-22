@@ -17,3 +17,36 @@ available on ``PATH`` immediately after installation. Every tool accepts ``--hel
 a full description of its arguments.
 
 """
+
+import sys
+from pathlib import Path
+
+
+def refuse_overwriting_input(dst: Path, *sources: Path) -> bool:
+    """Print an error and return ``True`` if *dst* is one of the input files.
+
+    The tools read their input zone by zone while they write, so writing over it would
+    lose the zones not read yet.
+
+    Returns:
+        Whether *dst* is one of *sources*.
+    """
+    for src in sources:
+        if dst.resolve() == src.resolve():
+            print(
+                f"Error: the output would overwrite the input file {src}; give another "
+                "-o/--output.",
+                file=sys.stderr,
+            )
+            return True
+    return False
+
+
+def distinct_names(names: list[str]) -> list[str]:
+    """Return *names* with repeated ones numbered, ``p``, ``p (2)``, as a key per variable."""
+    seen: dict[str, int] = {}
+    keys: list[str] = []
+    for name in names:
+        seen[name] = seen.get(name, 0) + 1
+        keys.append(name if seen[name] == 1 else f"{name} ({seen[name]})")
+    return keys

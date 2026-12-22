@@ -3485,3 +3485,101 @@ class TestSZLFlush:
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"] + sys.argv[1:]))
+
+
+def test_szl_node_map_written_in_pieces(
+    output_path: Callable, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Node maps are written 0-based over several TecIO calls, without a full copy.
+
+    Demonstrates:
+    - A classic FE node map and the sections of a FEMIXED zone round-trip when each
+      is written in pieces smaller than a cell
+    """
+    from tecio import _szl_write
+
+    monkeypatch.setattr(_szl_write, "_NODE_MAP_PIECE", 5)
+    x, y, z, shapes, maps = create_femixed_volume()
+    node_map = np.array([[0, 1, 2, 16], [1, 4, 5, 17], [6, 8, 9, 7]], dtype=np.int64)
+    path = output_path("node_map_pieces.szplt")
+    with tecio.open(str(path), "w", title="t", variables=["x", "y", "z"]) as writer:
+        writer.write_fe_zone(
+            zone_type=ZoneType.FETETRAHEDRON, data=[x, y, z], node_map=node_map
+        )
+        writer.write_femixed_zone(data=[x, y, z], cell_shapes=shapes, node_maps=maps)
+    with tecio.open(str(path)) as reader:
+        np.testing.assert_array_equal(reader.zones[0].node_map, node_map)
+        for written, read in zip(maps, reader.zones[1].node_maps, strict=True):
+            np.testing.assert_array_equal(read, written)
+
+
+class TestDatasetFilePrecision:
+    """Dataset.write chooses the narrowest PLT and DAT precision that holds the data."""
+
+    @staticmethod
+    def _dataset(**arrays: np.ndarray) -> tecio.Dataset:
+        ds = tecio.Dataset()
+        ds.create_ordered_zone(title="a", data=arrays)
+        return ds
+
+    @pytest.mark.parametrize(
+        "dtypes,expected",
+        [
+            (("f4", "f4"), DataType.FLOAT),
+            (("f4", "i2"), DataType.FLOAT),
+            (("f4", "u1"), DataType.FLOAT),
+            (("f4", "f8"), DataType.DOUBLE),
+            (("f4", "i4"), DataType.DOUBLE),
+        ],
+    )
+    def test_plt_precision_from_dtypes(
+        self, output_path: Callable, dtypes: tuple[str, str], expected: DataType
+    ) -> None:
+        """Every variable of the PLT file is stored at the chosen precision, exactly."""
+        x = np.array([0.1, 1 / 3, 2.0], dtype=dtypes[0])
+        p = np.array([1, 2, 3] if dtypes[1][0] in "iu" else [0.1, 1 / 3, 7], dtypes[1])
+        path = output_path("precision.plt")
+        self._dataset(x=x, p=p).write(path)
+        with tecio.open(str(path)) as reader:
+            read_x, read_p = reader.zones[0].variables
+            assert read_x.data_type is read_p.data_type is expected
+            np.testing.assert_array_equal(read_x.values.ravel(), x)
+            np.testing.assert_array_equal(read_p.values.ravel(), p)
+
+    def test_given_precision_wins(self, output_path: Callable) -> None:
+        """An explicit precision is used as given."""
+        path = output_path("given.plt")
+        self._dataset(x=np.arange(3, dtype="f4")).write(path, precision="double")
+        with tecio.open(str(path)) as reader:
+            assert reader.zones[0].variables[0].data_type is DataType.DOUBLE
+
+    @pytest.mark.parametrize(
+        "dtypes,expected",
+        [
+            (("f4", "i4"), (DataType.FLOAT, DataType.INT32)),
+            (("f8", "i4"), (DataType.DOUBLE, DataType.INT32)),
+            (("f4", "f8"), (DataType.DOUBLE, DataType.DOUBLE)),
+        ],
+    )
+    def test_dat_precision_from_dtypes(
+        self, output_path: Callable, dtypes: tuple[str, str], expected: tuple
+    ) -> None:
+        """DAT floats take the narrowest precision; integers keep their own type."""
+        x = np.array([0.1, 1 / 3, 2.0], dtype=dtypes[0])
+        p = np.array([1, 2, 3] if dtypes[1][0] == "i" else [0.1, 1 / 3, 7], dtypes[1])
+        path = output_path("precision.dat")
+        self._dataset(x=x, p=p).write(path)
+        with tecio.open(str(path)) as reader:
+            read_x, read_p = reader.zones[0].variables
+            assert (read_x.data_type, read_p.data_type) == expected
+            np.testing.assert_array_equal(read_x.values.ravel(), x)
+            np.testing.assert_array_equal(read_p.values.ravel(), p)
+
+    def test_validate_uses_the_same_precision(self) -> None:
+        """Integers single precision cannot hold are a problem only if single is asked."""
+        ds = self._dataset(x=np.arange(3, dtype="f4"), n=np.array([1, 2, 2**24 + 1]))
+        assert ds.validate(raise_errors=False, format="plt") == []
+        assert ds.validate(raise_errors=False, format="plt", precision="single")
+        zone = ds.zones[0]
+        assert zone.validate(raise_errors=False, format="plt") == []
+        assert zone.variables["n"].validate(raise_errors=False, format="plt") == []

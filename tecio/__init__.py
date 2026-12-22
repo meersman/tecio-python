@@ -11,7 +11,7 @@ from importlib import metadata
 try:
     __version__ = metadata.version("tecio")
 except metadata.PackageNotFoundError:
-    __version__ = "0.5.0"
+    __version__ = "0.5.1"
 
 from . import cli, libtecio
 from ._aliases import ALIAS_FILE_NAME, find_alias_file, read_alias_file
@@ -83,6 +83,15 @@ from ._reference import ReferenceWarning
 from ._szl_read import TecplotSzlReader
 from ._szl_write import TecplotSzlWriter
 from ._variable import Sharing, Variable
+from ._vectors import (
+    TENSOR_LABELS,
+    VECTOR_LABELS,
+    ComponentWarning,
+    Tensor,
+    Vector,
+    euler_matrix,
+    rotation_matrix,
+)
 from ._writer import EmptyZoneWarning, TecplotWriter
 from ._zone import Zone
 
@@ -100,6 +109,8 @@ for _func in (
     ignore_divide_by_zero,
     load_tecplot,
     match_cells,
+    euler_matrix,
+    rotation_matrix,
     match_nodes,
     read_alias_file,
     shape_counts,
@@ -134,9 +145,12 @@ for _cls in (
     EmptyZoneWarning,
     SharingWarning,
     ReferenceWarning,
+    ComponentWarning,
     Located,
     PassiveVariable,
     Sharing,
+    Vector,
+    Tensor,
     Boolean,
     DataPacking,
     DataType,
@@ -191,9 +205,16 @@ __all__ = [
     "EmptyZoneWarning",
     "SharingWarning",
     "ReferenceWarning",
+    "ComponentWarning",
     "Located",
     "PassiveVariable",
     "Sharing",
+    "Vector",
+    "Tensor",
+    "VECTOR_LABELS",
+    "TENSOR_LABELS",
+    "rotation_matrix",
+    "euler_matrix",
     "ignore_divide_by_zero",
     "load_tecplot",
     "ALIAS_FILE_NAME",

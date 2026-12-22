@@ -71,15 +71,20 @@
       ~Zone.get_face_connections
       ~Zone.initialize
       ~Zone.isel
+      ~Zone.normals
       ~Zone.resolve_face_connections
       ~Zone.set_face_neighbors
       ~Zone.set_faces
       ~Zone.set_passive
       ~Zone.set_reference_property
       ~Zone.set_sections
+      ~Zone.set_tensor
+      ~Zone.set_vector
       ~Zone.share_connectivity
       ~Zone.share_variables
+      ~Zone.tensor
       ~Zone.to_dict
       ~Zone.validate
+      ~Zone.vector
    
    

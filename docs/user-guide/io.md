@@ -35,8 +35,10 @@ library. See {doc}`../installation` and {doc}`../api/writers` for details.
 Integer values must fit the stored representation. SZL supports specific
 integer types; DAT writes integers as text. In PLT, an integer stored as a
 single-precision float is guaranteed to be exact through $2^{24}$,
-and a double through $2^{53}$ (in absolute value). Validate using the
-intended output format and precision.
+and a double through $2^{53}$ (in absolute value). Unless `precision` is
+given, {meth}`~tecio.Dataset.write` stores PLT files in double precision when a
+variable holds integers wider than 16 bits, so they stay exact. Validate using
+the intended output format and precision.
 
 ## Validating
 

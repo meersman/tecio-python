@@ -43,26 +43,21 @@ import tempfile
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, overload
 
-import numpy.typing as npt
-
-from ._constants import FileType, ValueLocation, ZoneType
+from ._constants import FileType, ZoneType
 from ._containers import ZoneList
+from ._copy import copy_zone
 from ._dat_read import TecplotDatReader, _peek_dat_metadata
 from ._dat_write import TecplotDatWriter
 from ._plt_read import TecplotPltReader, _is_legacy_plt
 from ._plt_write import TecplotPltWriter
 from ._reader import (
     TecplotAuxDataReader,
-    TecplotFEMixedZoneReader,
-    TecplotFEZoneReader,
-    TecplotOrderedZoneReader,
-    TecplotPolyZoneReader,
     TecplotReader,
     TecplotZoneReader,
 )
 from ._szl_read import TecplotSzlReader
 from ._szl_write import TecplotSzlWriter
-from ._writer import TecplotWriter, poly_face_kwargs
+from ._writer import TecplotWriter
 
 # --------------------------------------------------------------------------------------
 # Dispatch table
@@ -154,7 +149,8 @@ def _copy_zones(reader: TecplotReader, writer: TecplotWriter) -> None:
     Each zone is copied variable-by-variable at its original data type and value
     location. Both variable sharing (``var_sharing``) and FE connectivity sharing
     (``con_sharing``) are preserved: a zone that shares its connectivity is
-    re-emitted as a share rather than a duplicated node map.
+    re-emitted as a share rather than a duplicated node map. Face-neighbor connections
+    are copied too, unless the writer is SZL, which cannot hold them.
 
     Args:
         reader: An already-opened ``Read`` instance.
@@ -166,69 +162,7 @@ def _copy_zones(reader: TecplotReader, writer: TecplotWriter) -> None:
 
     """
     for zone in reader.zones:
-        # Collect per-variable metadata and data arrays
-        data: list[npt.NDArray] = []
-        value_locations: list[ValueLocation] = []
-        passive_vars: set[str] = set()
-        var_sharing: dict[str, int] = {}
-
-        for var in zone.variables:
-            sv = var.shared_zone  # None, or the 0-based source-zone index shared from
-            if var.is_passive():
-                passive_vars.add(var.name)
-            elif sv is not None:
-                var_sharing[var.name] = sv
-            else:
-                data.append(var.values)  # ty: ignore[invalid-argument-type]
-                value_locations.append(var.value_location)
-
-        common_kw: dict[str, Any] = {
-            "title": zone.title,
-            "value_locations": value_locations,
-            "passive_vars": passive_vars,
-            "var_sharing": var_sharing,
-            "solution_time": zone.solution_time,
-            "strand_id": zone.strand_id,
-            "aux": dict(zone.auxdata.items()) or None,
-        }
-
-        if isinstance(zone, TecplotOrderedZoneReader):
-            writer.write_ordered_zone(data=data, **common_kw)
-        elif isinstance(zone, TecplotPolyZoneReader):
-            con_sharing = zone.shared_connectivity
-            writer.write_poly_zone(
-                zone_type=zone.zone_type,
-                data=data,
-                con_sharing=con_sharing,
-                **({} if con_sharing is not None else poly_face_kwargs(zone)),
-                **common_kw,
-            )
-        elif isinstance(zone, TecplotFEZoneReader):
-            # Forward connectivity sharing: when shared, pass ``con_sharing`` and omit
-            # the node map so the writer derives the node/cell counts from the source
-            # zone; otherwise write this zone's own node map.
-            con_sharing = zone.shared_connectivity  # None, or 0-based source-zone index
-            writer.write_fe_zone(
-                zone_type=zone.zone_type,
-                data=data,
-                node_map=None if con_sharing is not None else zone.node_map,
-                con_sharing=con_sharing,
-                **common_kw,
-            )
-        elif isinstance(zone, TecplotFEMixedZoneReader):
-            con_sharing = zone.shared_connectivity
-            writer.write_femixed_zone(
-                data=data,
-                cell_shapes=None if con_sharing is not None else zone.section_shapes,
-                node_maps=None if con_sharing is not None else zone.node_maps,
-                con_sharing=con_sharing,
-                **common_kw,
-            )
-        else:
-            raise NotImplementedError(
-                f"Zone '{zone.title}' is neither an ordered, classic FE, FEMIXED, nor "
-                "poly zone, copying it is not supported by the Write API yet."
-            )
+        copy_zone(zone, writer)
 
 
 # --------------------------------------------------------------------------------------

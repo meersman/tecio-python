@@ -181,20 +181,12 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 from .. import (
-    TecplotFEMixedZoneReader,
-    TecplotFEZoneReader,
-    TecplotOrderedZoneReader,
-    TecplotPolyZoneReader,
     TecplotReader,
-    TecplotSzlWriter,
-    TecplotWriter,
-    TecplotZoneReader,
 )
 from .. import open as tecio_open
-from .._writer import poly_face_kwargs
+from .._copy import copy_zone
+from . import refuse_overwriting_input
 
 
 class _ArgError(Exception):
@@ -568,135 +560,6 @@ def _collect_all_aux(reader: TecplotReader) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------------------
-# Per-zone processing
-# --------------------------------------------------------------------------------------
-
-
-def _process_zone(
-    zone: TecplotZoneReader,
-) -> tuple[list[np.ndarray], list[Any], set[str], dict[str, int], dict[str, str]]:
-    """Copy one zone's variable data/metadata verbatim.
-
-    Sharing references are passed through unchanged: this tool writes every zone in the
-    same order as the source, so source zone N is always output zone N.
-
-    Returns:
-        A 5-tuple: ``(data, value_locations, passive_vars, var_sharing,
-        existing_aux)``, where the first two cover active, non-shared variables only.
-    """
-    data: list[np.ndarray] = []
-    value_locations: list[Any] = []
-    passive_vars: set[str] = set()
-    var_sharing: dict[str, int] = {}
-
-    for var in zone.variables:
-        sv = var.shared_zone  # 0-based source zone index, or None
-
-        if var.is_passive():
-            passive_vars.add(var.name)
-            continue
-        if sv is not None:
-            var_sharing[var.name] = sv
-            continue
-
-        arr = var.values
-        if arr is None or arr.size == 0:
-            passive_vars.add(var.name)
-        else:
-            data.append(arr)
-            value_locations.append(var.value_location)
-
-    existing_aux: dict[str, str] = {}
-    if len(zone.auxdata) > 0:
-        existing_aux = dict(zone.auxdata.items())
-
-    return data, value_locations, passive_vars, var_sharing, existing_aux
-
-
-def _write_zone_data(
-    writer: TecplotWriter,
-    zone: TecplotZoneReader,
-    writer_data: list[np.ndarray],
-    writer_locs: list[Any],
-    passive_vars: set[str],
-    var_sharing: dict[str, int],
-    zone_aux: dict[str, str] | None,
-) -> None:
-    """Perform the actual write zone call for one already processed zone.
-
-    Shared between add-mode (``main()``) and strip/export-mode
-    (``_run_strip_or_export()``) -- the only thing that differs between them
-    is what *zone_aux* is (a merged dict, or ``None`` when stripping), so
-    this is the one piece worth keeping in exactly one place rather than
-    risking the ``con_sharing``/``node_map`` handling drifting between two
-    copies.
-
-    Args:
-        writer:       Open writer instance for the destination file.
-        zone:         Source zone reader being copied.
-        writer_data:  Active, non-shared variable arrays (from ``_process_zone``).
-        writer_locs:  Matching value locations (from ``_process_zone``).
-        passive_vars: Variable names marked passive.
-        var_sharing:  ``{variable name: source zone}`` mapping.
-        zone_aux:     Zone-level aux to write, or ``None`` for none at all.
-
-    """
-    zt = zone.zone_type
-    common_kw: dict[str, Any] = {
-        "title": zone.title,
-        "value_locations": writer_locs,
-        "passive_vars": passive_vars,
-        "var_sharing": var_sharing,
-        "solution_time": zone.solution_time,
-        "strand_id": zone.strand_id,
-        "aux": zone_aux,
-    }
-
-    if isinstance(zone, TecplotOrderedZoneReader):
-        writer.write_ordered_zone(data=writer_data, **common_kw)
-    elif isinstance(zone, TecplotPolyZoneReader):
-        con_sharing = zone.shared_connectivity
-        writer.write_poly_zone(
-            zone_type=zt,
-            data=writer_data,
-            con_sharing=con_sharing,
-            **({} if con_sharing is not None else poly_face_kwargs(zone)),
-            **common_kw,
-        )
-    elif isinstance(zone, TecplotFEZoneReader):
-        con_sharing = zone.shared_connectivity
-        fe_kw = common_kw.copy()
-
-        # Face-neighbor connections
-        if zone.face_neighbor_mode is not None and not isinstance(
-            writer, TecplotSzlWriter
-        ):
-            fe_kw["face_neighbors"] = zone.get_face_connections()
-            fe_kw["face_neighbor_mode"] = zone.face_neighbor_mode
-        writer.write_fe_zone(
-            zone_type=zt,
-            data=writer_data,
-            node_map=None if con_sharing is not None else zone.node_map,
-            con_sharing=con_sharing,
-            **fe_kw,
-        )
-    elif isinstance(zone, TecplotFEMixedZoneReader):
-        con_sharing = zone.shared_connectivity
-        writer.write_femixed_zone(
-            data=writer_data,
-            cell_shapes=None if con_sharing is not None else zone.section_shapes,
-            node_maps=None if con_sharing is not None else zone.node_maps,
-            con_sharing=con_sharing,
-            **common_kw,
-        )
-    else:
-        raise NotImplementedError(
-            f"Zone '{zone.title}' is neither an ordered, classic FE, FEMIXED nor poly "
-            "zone; writing is not supported for it."
-        )
-
-
-# --------------------------------------------------------------------------------------
 # Main entry point
 # --------------------------------------------------------------------------------------
 
@@ -733,6 +596,8 @@ def _run_strip_or_export(args: argparse.Namespace, src: Path) -> int:
             file=sys.stderr,
         )
         return 1
+    if args.strip and refuse_overwriting_input(strip_dst, src):
+        return 1
     if args.strip and strip_dst.exists() and not args.force:
         print(
             (
@@ -760,21 +625,10 @@ def _run_strip_or_export(args: argparse.Namespace, src: Path) -> int:
                     variables=reader.variable_names,
                     file_type=reader.file_type,
                 ) as writer:
+                    # No dataset/var aux is ever added to the writer, and every
+                    # zone is written without its aux data.
                     for zone in reader.zones:
-                        writer_data, writer_locs, passive_vars, var_sharing, _ = (
-                            _process_zone(zone)
-                        )
-                        # No dataset/var aux is ever added to the writer, and zone_aux
-                        # is unconditionally None here.
-                        _write_zone_data(
-                            writer,
-                            zone,
-                            writer_data,
-                            writer_locs,
-                            passive_vars,
-                            var_sharing,
-                            None,
-                        )
+                        copy_zone(zone, writer, aux={})
                 print(f"Done. Stripped output written to: {strip_dst}")
 
     except Exception as exc:  # noqa: BLE001
@@ -819,6 +673,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         else src.with_stem(src.stem + "_aux")
     )
 
+    if refuse_overwriting_input(dst, src):
+        return 1
     if dst.exists() and not args.force:
         print(
             f"Error: output file already exists: {dst}\nUse --force to overwrite.",
@@ -933,29 +789,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 # already open (eager), so that automatic trigger never fires.
                 writer.flush_aux()
 
+                # Sharing references stay valid: every zone is written in the order
+                # of the source.
                 for zone_num, zone in enumerate(reader.zones):
-                    (
-                        writer_data,
-                        writer_locs,
-                        passive_vars,
-                        var_sharing,
-                        existing_zone_aux,
-                    ) = _process_zone(zone)
-
-                    merged_zone_aux = {
-                        **existing_zone_aux,
-                        **zone_broadcast,
-                        **zone_by_target.get(zone_num, {}),
-                    } or None
-
-                    _write_zone_data(
-                        writer,
+                    copy_zone(
                         zone,
-                        writer_data,
-                        writer_locs,
-                        passive_vars,
-                        var_sharing,
-                        merged_zone_aux,
+                        writer,
+                        aux={
+                            **dict(zone.auxdata.items()),
+                            **zone_broadcast,
+                            **zone_by_target.get(zone_num, {}),
+                        },
                     )
 
     except Exception as exc:  # noqa: BLE001

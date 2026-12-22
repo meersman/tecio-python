@@ -734,7 +734,10 @@ class TecplotPltWriter(TecplotWriter):
         # the dtype cast (not forced by the shared preparation step, which
         # leaves it to each format) happens here, right before dispatch.
         face_neighbors_arr: npt.NDArray | None = None
-        if prepared.face_neighbors_arr is not None:
+        if self.file_type is FileType.SOLUTION:
+            # Face neighbors are connectivity, which the GRID file holds
+            face_neighbor_mode, num_face_cons = None, 0
+        elif prepared.face_neighbors_arr is not None:
             face_neighbors_arr = prepared.face_neighbors_arr.astype(np.int32)
 
         # Write zone header.
@@ -773,8 +776,9 @@ class TecplotPltWriter(TecplotWriter):
             self.current_var = var_idx
             _write_data(arr, dtype)
 
-        # Write connectivity (if not shared). Must come after all data arrays.
-        if con_sharing is None:
+        # Write connectivity (if not shared). Must come after all data arrays. A
+        # SOLUTION file has none, TecIO takes it from the GRID file.
+        if con_sharing is None and self.file_type is not FileType.SOLUTION:
             assert node_map is not None
             face_flat = None
             if face_neighbors_arr is not None:

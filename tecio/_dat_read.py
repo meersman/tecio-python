@@ -7,8 +7,10 @@ Supported ``DATAPACKING`` modes:
       commonly produced by third-party exporters and tools that treat the file like a
       CSV with a header.
 
-The entire file is parsed into memory at construction, no lazy disk reads, unlike SZL
-and (for data values) PLT.
+Opening a file reads its headers and finds where each numeric block starts and ends,
+without converting a number. A block is parsed when its values are read, from that byte
+range only, so like PLT a zone's data is in memory only while it is used. A block that
+is not plain numbers (a comment inside it, for instance) is parsed at open instead.
 """
 
 from __future__ import annotations
@@ -16,7 +18,10 @@ from __future__ import annotations
 import contextlib
 import os
 import re
-from typing import Any, NamedTuple
+import warnings
+from collections.abc import Callable
+from functools import partial
+from typing import IO, Any, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
@@ -160,9 +165,13 @@ _STR_TO_DATATYPE: dict[str, DataType] = {
 #: Values per line for Write data blocks.
 _VALUES_PER_LINE: int = 5
 
-# Safety cap on the number of grow-and-reparse iterations the vectorized block readers
-# will attempt before giving up and falling back to the tolerant token-by-token parser
-_MAX_FAST_BLOCK_ITERATIONS: int = 64
+# Bytes read at a time when finding or parsing a numeric block, and for header lines
+_PARSE_CHUNK: int = 1 << 24
+_LINE_CHUNK: int = 1 << 16
+
+# The bytes of a block of plain numbers; any other byte leaves the block to the
+# tolerant line parser
+_NUMBER_BYTES: bytes = b"0123456789+-.eE \t\r\n\x0b\x0c"
 
 
 # ======================================================================================
@@ -363,7 +372,7 @@ def _determine_zone_type(kv: dict[str, str]) -> ZoneType:
         return ZoneType.ORDERED
 
 
-def _collect_zone_header_lines(tokens: _LineBuffer) -> list[str]:
+def _collect_zone_header_lines(tokens: _LineBuffer | _FileBuffer) -> list[str]:
     """Collect a ZONE block's header lines, stopping before data begins.
 
     Shared by the full parser and the metadata-only scanner (:func:`peek_dat_metadata`)
@@ -738,15 +747,8 @@ def _apply_varauxdata(line: str, var_auxdata_list: list[dict[str, str]]) -> None
 class _LineBuffer:
     """Peekable iterator over stripped, comment-free text lines.
 
-    Also exposes a small *raw* interface (:meth:`take_raw`, :meth:`position`,
-    :meth:`seek`) used only by the vectorized numeric-block readers
-    (:meth:`TecplotDatReader._read_float_block_fast`/
-    :meth:`TecplotDatReader._read_int_block_fast`). Those readers bypass per-line
-    comment-stripping for speed and instead detect the rare line that *isn't* plain
-    numeric data (a comment, a header keyword) by letting NumPy's parser fail on it,
-    then falling back to this class's ordinary stripped-line interface. Keeping both
-    interfaces on one object means the fast path can hand back an exact resume position
-    for that fallback via :meth:`position`/:meth:`seek`.
+    Used for the header text of :func:`_peek_dat_metadata`; files are read through
+    :class:`_FileBuffer`, which has the same line interface.
 
     Example:
         >>> buf = _LineBuffer(lines)
@@ -797,61 +799,261 @@ class _LineBuffer:
         self._peeked_pos = -1
         return value
 
-    def skip_blank(self) -> None:
-        """Advance past blank and comment-only lines.
 
-        The vectorized integer readers parse raw lines, so a ``# face nodes`` style
-        section comment must be skipped before them or they fall back to the slow path.
-        """
-        self._peeked = None
-        self._peeked_pos = -1
-        pos, n = self._pos, len(self._lines)
-        while pos < n and not _strip_comment(self._lines[pos]).strip():
-            pos += 1
-        self._pos = pos
+class _Range(NamedTuple):
+    """Byte range of a file holding *count* whitespace-separated numbers."""
 
-    def take_raw(self, count: int) -> list[str]:
-        """Consume and return up to *count* **unprocessed** source lines.
+    start: int
+    end: int
+    count: int
 
-        Unlike :meth:`next_stripped`, this does not strip comments, skip blank lines, or
-        strip whitespace -- it is a raw slice of the underlying line list, advancing the
-        position by exactly how many lines were returned (fewer than *count* at end of
-        file). Any pending :meth:`peek_stripped` lookahead is discarded first, since
-        this call always resumes from the true unconsumed position.
 
-        Intended only for the numeric fast-path readers, which feed the result straight
-        to a whitespace-tolerant NumPy parser and don't need per-line preprocessing.
+class _Lazy(NamedTuple):
+    """Values left in the file until read: what reads them, and what they will be."""
+
+    load: Callable[[], npt.NDArray[Any]]
+    size: int
+    dtype: np.dtype[Any]
+
+
+class _Kept:
+    """What parses a block on its first read and keeps the values for later reads."""
+
+    __slots__ = ("_load", "_values")
+
+    def __init__(self, load: Callable[[], npt.NDArray[Any]]) -> None:
+        self._load = load
+        self._values: npt.NDArray[Any] | None = None
+
+    def __call__(self) -> npt.NDArray[Any]:
+        if self._values is None:
+            self._values = self._load()
+        return self._values
+
+
+def _whitespace_end(data: bytes) -> int:
+    """Return the length of *data* through its last whitespace byte, 0 if none."""
+    size = len(data)
+    start = max(0, size - 4096)
+    while True:
+        cut = max(data.rfind(c, start) for c in (b" ", b"\n", b"\t", b"\r")) + 1
+        if cut or not start:
+            return cut
+        start = max(0, 2 * start - size)
+
+
+def _numbers(data: bytes, parse: type[np.generic]) -> npt.NDArray[Any]:
+    """Parse whitespace-separated numbers as *parse*, token by token if NumPy cannot.
+
+    The token fallback reads integers written as floats (``1.0``) too.
+
+    Raises:
+        ValueError: If a token is not a number.
+
+    Returns:
+        NDArray: The numbers.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        try:
+            return np.fromstring(data, dtype=parse, sep=" ")  # type: ignore[call-overload]
+        except (ValueError, DeprecationWarning):
+            pass
+    try:
+        return np.array([float(tok) for tok in data.split()]).astype(parse)
+    except ValueError as exc:
+        raise ValueError(
+            f"DAT data holds a value that is not a number: {exc}"
+        ) from None
+
+
+def _read_range(
+    fh: IO[bytes], rng: _Range, dtype: npt.DTypeLike, parse: type[np.generic]
+) -> npt.NDArray[Any]:
+    """Parse the numbers of *rng* from an open file into an array of *dtype*.
+
+    The range is read in pieces cut at whitespace, so at most one piece of text is in
+    memory beside the result.
+
+    Raises:
+        ValueError: If the range does not hold *count* numbers, which means the file
+            changed after it was opened.
+
+    Returns:
+        NDArray: ``rng.count`` values.
+    """
+    out = np.empty(rng.count, dtype=dtype)
+    have, pos = 0, rng.start
+    while pos < rng.end and have < rng.count:
+        fh.seek(pos)
+        data = fh.read(min(_PARSE_CHUNK, rng.end - pos))
+        if not data:
+            break
+        if pos + len(data) < rng.end:
+            data = data[: _whitespace_end(data) or len(data)]
+        pos += len(data)
+        piece = _numbers(data, parse)
+        take = min(piece.size, rng.count - have)
+        out[have : have + take] = piece[:take]
+        have += take
+    if have != rng.count:
+        raise ValueError(
+            f"Expected {rng.count} values at byte {rng.start}, found {have}: the file "
+            "changed after it was opened."
+        )
+    return out
+
+
+class _FileBuffer:
+    """Stripped lines of an open binary file, read in pieces and positioned by byte.
+
+    Has the line interface of :class:`_LineBuffer`, for headers, and
+    :meth:`skip_values`, which steps over a block of numbers without converting them
+    and so finds the byte range to parse later.
+
+    Example:
+        >>> with open(path, "rb") as fh:
+        ...     buf = _FileBuffer(fh)
+    """
+
+    __slots__ = ("_fh", "_size", "_pos", "_win", "_win_start", "_peeked", "_peeked_pos")
+
+    def __init__(self, fh: IO[bytes]) -> None:
+        self._fh = fh
+        self._size: int = os.fstat(fh.fileno()).st_size
+        self._pos: int = 0
+        self._win: bytes = b""
+        self._win_start: int = 0
+        self._peeked: str | None = None
+        self._peeked_pos: int = -1
+
+    def _read(self, pos: int, size: int) -> bytes:
+        self._fh.seek(pos)
+        return self._fh.read(size)
+
+    def _line(self, pos: int) -> tuple[bytes, int]:
+        """Return the raw line starting at byte *pos* and the offset after it."""
+        size = _LINE_CHUNK
+        while True:
+            win, base = self._win, self._win_start
+            i = pos - base
+            if 0 <= i <= len(win):
+                end = win.find(b"\n", i)
+                if end >= 0:
+                    return win[i:end], base + end + 1
+                if base + len(win) >= self._size:
+                    return win[i:], base + len(win)
+                size = max(size, 2 * (len(win) - i))  # a line longer than the window
+            self._win = self._read(pos, size)
+            self._win_start = pos
+
+    def has_more(self) -> bool:
+        """Return ``True`` if there are unconsumed lines."""
+        return self._peeked is not None or self._pos < self._size
+
+    def peek_stripped(self) -> str:
+        """Return the next non-blank stripped line without consuming it."""
+        if self._peeked is not None:
+            return self._peeked
+        pos = self._pos
+        while pos < self._size:
+            raw, pos = self._line(pos)
+            stripped = _strip_comment(raw.decode("utf-8", "replace")).strip()
+            if stripped:
+                self._peeked = stripped
+                self._peeked_pos = pos
+                return stripped
+        self._peeked = ""
+        self._peeked_pos = pos
+        return ""
+
+    def next_stripped(self) -> str:
+        """Consume and return the next non-blank stripped line.
 
         Returns:
-            list: The raw lines, fewer than *count* at the end of the file.
-
-        Example:
-            >>> lines = buf.take_raw(64)
+            str: The next non-blank line, or an empty string at the end of the file.
         """
+        if self._peeked is None:
+            self.peek_stripped()
+        value = self._peeked or ""
+        self._pos = self._peeked_pos
         self._peeked = None
         self._peeked_pos = -1
-        end = min(self._pos + count, len(self._lines))
-        out = self._lines[self._pos : end]
-        self._pos = end
-        return out
+        return value
+
+    def skip_blank(self) -> None:
+        """Advance past blank and comment-only lines."""
+        self._peeked = None
+        self._peeked_pos = -1
+        pos = self._pos
+        while pos < self._size:
+            raw, after = self._line(pos)
+            if _strip_comment(raw.decode("utf-8", "replace")).strip():
+                break
+            pos = after
+        self._pos = pos
 
     def position(self) -> int:
-        """Return an opaque marker for the current position.
-
-        Example:
-            >>> marker = buf.position()
-        """
+        """Return the byte offset of the next unconsumed line or value."""
         return self._pos
 
     def seek(self, marker: int) -> None:
-        """Restore the position to a marker previously returned by :meth:`position`.
-
-        Example:
-            >>> buf.seek(marker)
-        """
+        """Return to a byte offset given by :meth:`position`."""
         self._pos = marker
         self._peeked = None
         self._peeked_pos = -1
+
+    def skip_values(self, count: int) -> int | None:
+        """Step over the next *count* numbers without converting them.
+
+        Only plain numbers separated by whitespace qualify: a comment, keyword, or any
+        other text before the last of them leaves the position unchanged.
+
+        Returns:
+            int | None: The byte offset just after the last number, which becomes the
+                position, or ``None`` if the numbers are not all plain or run short.
+        """
+        self._peeked = None
+        self._peeked_pos = -1
+        pos, need = self._pos, count
+        size = min(_PARSE_CHUNK, max(1 << 12, 32 * count))
+        while need > 0 and pos < self._size:
+            data = self._read(pos, size)
+            size = _PARSE_CHUNK
+            if pos + len(data) < self._size:
+                cut = _whitespace_end(data)
+                if not cut:
+                    return None
+                data = data[:cut]
+            # Bytes up to 32 separate numbers: a number starts at a byte above 32
+            # after one at most 32, or at the start of the piece
+            space = np.frombuffer(data, dtype=np.uint8) <= 32
+            begins = space[:-1] & ~space[1:]
+            first = 0 if space[0] else 1
+            found = first + int(np.count_nonzero(begins))
+            if found < need:
+                if data.translate(None, _NUMBER_BYTES):
+                    return None
+                need -= found
+                pos += len(data)
+                continue
+            starts = np.flatnonzero(begins)
+            last = 0 if need == 1 and first else int(starts[need - 1 - first]) + 1
+            gap = int(np.argmax(space[last:]))
+            end = last + gap if space[last + gap] else len(data)
+            if data[:end].translate(None, _NUMBER_BYTES):
+                return None
+            self._pos = pos + end
+            return self._pos
+        return self._pos if need <= 0 else None
+
+    def read_values(self, rng: _Range, parse: type[np.generic]) -> npt.NDArray[Any]:
+        """Parse the numbers of *rng* as *parse*.
+
+        Returns:
+            NDArray: ``rng.count`` values.
+        """
+        return _read_range(self._fh, rng, parse, parse)
 
 
 # ======================================================================================
@@ -882,11 +1084,34 @@ class TecplotDatAuxDataReader(TecplotAuxDataReader):
 # ======================================================================================
 
 
+# Connectivity parsed at open, or what parses it on first access
+_Loader = npt.NDArray[Any] | Callable[[], npt.NDArray[Any] | None]
+
+
+def _fit_shape(arr: npt.NDArray[Any], shape: tuple[int, ...]) -> npt.NDArray[Any]:
+    """Return *arr* in the ordered zone *shape* if it has that many values.
+
+    Returns:
+        NDArray: *arr* itself if already shaped or of another size, else a view.
+    """
+    if arr.shape != shape and arr.size == np.prod(shape):
+        return arr.reshape(shape, order="F")
+    return arr
+
+
+def _load_shaped(
+    load: Callable[[], npt.NDArray[Any]], shape: tuple[int, ...]
+) -> npt.NDArray[Any]:
+    """Return the values *load* gives, in the ordered zone *shape*."""
+    return _fit_shape(load(), shape)
+
+
 class TecplotDatVariableReader(TecplotVariableReader):
     """Variable reader for ASCII DAT files.
 
-    The entire file is parsed into memory up front, so every property here is a plain
-    stored value, no disk I/O happens after construction. ``is_enabled`` is not
+    Values are parsed from the file each time they are read, and not kept, unless the
+    block could not be located at open, see :class:`TecplotDatReader`. A shared
+    variable reads the values of the variable it shares. ``is_enabled`` is not
     overridden here, DAT has no dataset-level enabled flag, so the base class default
     (``not is_passive()``) applies.
     """
@@ -895,7 +1120,8 @@ class TecplotDatVariableReader(TecplotVariableReader):
         "zone_index",
         "var_index",
         "_name",
-        "_array",
+        "_data",
+        "_shape",
         "_value_location",
         "_passive",
         "_shared_zone",
@@ -903,7 +1129,8 @@ class TecplotDatVariableReader(TecplotVariableReader):
     zone_index: int
     var_index: int
     _name: str
-    _array: npt.NDArray[Any] | None
+    _data: npt.NDArray[Any] | _Lazy | TecplotVariableReader | None
+    _shape: tuple[int, ...] | None
     _value_location: ValueLocation
     _passive: bool
     _shared_zone: int | None
@@ -913,18 +1140,37 @@ class TecplotDatVariableReader(TecplotVariableReader):
         zone_index: int,
         var_index: int,
         name: str,
-        data: npt.NDArray[Any] | None,
+        data: npt.NDArray[Any] | _Lazy | TecplotVariableReader | None,
         value_location: ValueLocation = ValueLocation.NODAL,
         is_passive: bool = False,
         shared_zone: int | None = None,
+        shape: tuple[int, ...] | None = None,
     ) -> None:
         object.__setattr__(self, "zone_index", zone_index)
         object.__setattr__(self, "var_index", var_index)
         object.__setattr__(self, "_name", name)
-        object.__setattr__(self, "_array", data)
+        if shape is not None and isinstance(data, np.ndarray):
+            data = _fit_shape(data, shape)
+        elif shape is not None and isinstance(data, _Lazy):
+            data = data._replace(load=partial(_load_shaped, data.load, shape))
+        object.__setattr__(self, "_data", data)
+        object.__setattr__(self, "_shape", shape)
         object.__setattr__(self, "_value_location", value_location)
         object.__setattr__(self, "_passive", is_passive)
         object.__setattr__(self, "_shared_zone", shared_zone)
+
+    def _keep(self) -> None:
+        """Keep the values once read, for a variable that other zones share.
+
+        Shared variables read their source's values, so without this a grid shared by
+        every time step would be parsed again for each one. The node map of shared
+        connectivity is kept the same way, by the base class cache.
+        """
+        data = self._data
+        if isinstance(data, TecplotDatVariableReader):
+            data._keep()
+        elif isinstance(data, _Lazy) and not isinstance(data.load, _Kept):
+            object.__setattr__(self, "_data", data._replace(load=_Kept(data.load)))
 
     @property
     def name(self) -> str:
@@ -933,15 +1179,18 @@ class TecplotDatVariableReader(TecplotVariableReader):
 
     @property
     def data_type(self) -> DataType:
-        """Data type inferred from the stored NumPy dtype.
+        """Data type of the values, without reading them.
 
-        A shared variable reports the source zone's actual dtype, since its data array
-        is resolved from that zone. Only a passive variable (which has no data array
-        anywhere in the file) returns DataType.FLOAT as a placeholder.
+        A shared variable reports the source zone's data type. Only a passive variable
+        (which has no data anywhere in the file) returns DataType.FLOAT as a
+        placeholder.
         """
-        if self._array is None:
+        data = self._data
+        if isinstance(data, TecplotVariableReader):
+            return data.data_type
+        if data is None:
             return DataType.FLOAT
-        dt = self._array.dtype
+        dt = data.dtype
         if dt == np.float64:
             return DataType.DOUBLE
         if dt == np.float32:
@@ -975,7 +1224,10 @@ class TecplotDatVariableReader(TecplotVariableReader):
     @property
     def num_values(self) -> int:
         """Number of values stored for this variable."""
-        return 0 if self._array is None else self._array.size
+        data = self._data
+        if isinstance(data, TecplotVariableReader):
+            return data.num_values
+        return 0 if data is None else int(data.size)
 
     def get_values(
         self,
@@ -989,19 +1241,29 @@ class TecplotDatVariableReader(TecplotVariableReader):
 
         Returns:
             The array (or a slice of it), or None for a passive variable. A shared
-            variable resolves to the source zone's array, per :attr:`values`.
+            variable resolves to the source zone's values. Ordered zones give arrays
+            of the zone's ``(I, J, K)`` shape.
 
         Raises:
             ValueError: If only one of start/end is given.
         """
-        if self._array is None:
-            return None
         start, end = value_range
-        if start is None and end is None:
-            return self._array
-        if start is None or end is None:
+        if (start is None) != (end is None):
             raise ValueError("Both start and end indices must be specified.")
-        return self._array[start - 1 : end - 1]
+        data = self._data
+        if isinstance(data, TecplotVariableReader):
+            arr = data.get_values()
+        elif isinstance(data, _Lazy):
+            arr = data.load()
+        else:
+            arr = data
+        if arr is None:
+            return None
+        if self._shape is not None:
+            arr = _fit_shape(arr, self._shape)
+        if start is None or end is None:
+            return arr
+        return arr[start - 1 : end - 1]
 
 
 # ======================================================================================
@@ -1012,11 +1274,9 @@ class TecplotDatVariableReader(TecplotVariableReader):
 class TecplotDatOrderedZoneReader(TecplotOrderedZoneReader):
     """Ordered (IJK) zone reader for ASCII DAT files.
 
-    The entire zone (variable arrays, aux data) is already fully parsed and held in
-    memory by the time this is constructed, so the base class's lazy-loading hooks below
-    do no real work, they just wrap already-computed values on first access, for
-    interface consistency with SZL and PLT.  ``is_enabled`` is not overridden here, DAT
-    has no concept of a disabled zone, so the base class default (always True) applies.
+    Variable values are parsed from the file when read, see
+    :class:`TecplotDatVariableReader`. ``is_enabled`` is not overridden here, DAT has
+    no concept of a disabled zone, so the base class default (always True) applies.
     """
 
     __slots__ = ("_variables", "_aux_raw")
@@ -1059,10 +1319,8 @@ class TecplotDatOrderedZoneReader(TecplotOrderedZoneReader):
 class TecplotDatFEZoneReader(TecplotFEZoneReader):
     """Finite-element zone reader for ASCII DAT files.
 
-    The entire zone (variable arrays, node map, aux data) is already fully parsed and
-    held in memory by the time this is constructed, so the base class's lazy-loading
-    hooks below do no real work, they just wrap already-computed values on first access,
-    for interface consistency with SZL and PLT. ``is_enabled`` is not overridden here,
+    The node map and face connections are parsed from the file on first access, which
+    the base class caches, as for SZL and PLT. ``is_enabled`` is not overridden here,
     DAT has no concept of a disabled zone, so the base class default (always True)
     applies.
 
@@ -1079,11 +1337,11 @@ class TecplotDatFEZoneReader(TecplotFEZoneReader):
         "_face_neighbors_complete",
     )
     _variables: list[TecplotVariableReader]
-    _node_map: npt.NDArray[Any] | None
+    _node_map: _Loader | None
     _aux_raw: dict[str, str]
     _face_neighbor_mode: FaceNeighborMode | None
     _num_face_connections: int | None
-    _face_connections: npt.NDArray[np.int64] | None
+    _face_connections: _Loader | None
     _face_neighbors_complete: bool | None
 
     def __init__(
@@ -1097,12 +1355,12 @@ class TecplotDatFEZoneReader(TecplotFEZoneReader):
         strand_id: int,
         variables: list[TecplotVariableReader],
         auxdata: dict[str, str],
-        node_map: npt.NDArray[Any] | None = None,
+        node_map: _Loader | None = None,
         datapacking: DataPacking = DataPacking.BLOCK,
         shared_connectivity: int | None = None,
         face_neighbor_mode: FaceNeighborMode | None = None,
         num_face_connections: int | None = None,
-        face_connections: npt.NDArray[np.int64] | None = None,
+        face_connections: _Loader | None = None,
         face_neighbors_complete: bool | None = None,
     ) -> None:
         super().__init__(
@@ -1128,7 +1386,10 @@ class TecplotDatFEZoneReader(TecplotFEZoneReader):
         return self._variables
 
     def _load_node_map(self) -> npt.NDArray[Any] | None:
-        return self._node_map
+        node_map = self._node_map
+        if node_map is None or isinstance(node_map, np.ndarray):
+            return node_map
+        return node_map()
 
     def _load_face_neighbor_meta(
         self,
@@ -1142,8 +1403,13 @@ class TecplotDatFEZoneReader(TecplotFEZoneReader):
         )
 
     def _load_face_connections(self) -> npt.NDArray[np.int64]:
-        assert self._face_connections is not None  # narrowed: meta already confirmed
-        return self._face_connections
+        connections = self._face_connections
+        assert connections is not None  # narrowed: meta already confirmed
+        if isinstance(connections, np.ndarray):
+            return connections
+        loaded = connections()
+        assert loaded is not None  # narrowed: face connections always load
+        return loaded
 
     def _load_auxdata(self) -> TecplotAuxDataReader:
         return TecplotDatAuxDataReader(self._aux_raw)
@@ -1152,9 +1418,8 @@ class TecplotDatFEZoneReader(TecplotFEZoneReader):
 class TecplotDatPolyZoneReader(TecplotPolyZoneReader):
     """Poly (FEPOLYGON / FEPOLYHEDRON) zone reader for ASCII DAT files.
 
-    Like :class:`TecplotDatFEZoneReader`, the whole zone is already parsed and held in
-    memory at construction, so the lazy hooks just hand back stored arrays. The face
-    map is already converted to the public 0-based convention.
+    The face map is parsed when the file is opened, already converted to the public
+    0-based convention; variable values are parsed when read.
     """
 
     __slots__ = ("_variables", "_aux_raw", "_face_map")
@@ -1381,9 +1646,9 @@ def _face_map_of(zone: TecplotPolyZoneReader) -> dict[str, npt.NDArray[np.int64]
 class TecplotDatReader(TecplotReader):
     """Reader for Tecplot ASCII DAT files.
 
-    The entire file is parsed into memory at construction. Holds no open file handle
-    between accesses, :meth:`close` is a no-op (inherited from the base class default),
-    same as PLT.
+    Opening reads the headers and the byte range of every numeric block; values are
+    parsed from their range when read. Holds no open file handle between accesses,
+    :meth:`close` only drops the cached POINT section, same as PLT.
 
     Args:
         path: Path to the ``.dat`` file.
@@ -1404,6 +1669,7 @@ class TecplotDatReader(TecplotReader):
         "_dataset_auxdata",
         "_var_auxdata_raw",
         "_deferred_var_aux_lines",
+        "_point_cache",
     )
 
     def __init__(self, path: str) -> None:
@@ -1425,6 +1691,8 @@ class TecplotDatReader(TecplotReader):
         # _parse_file_header() and applied once _var_auxdata_raw is allocated with the
         # correct length (num_vars isn't known until the header finishes parsing).
         self._deferred_var_aux_lines: list[str] = []
+        # The last POINT-packed section parsed, by byte range, for its other columns
+        self._point_cache: tuple[_Range, npt.NDArray[np.float64]] | None = None
         self._parse()
 
     @property
@@ -1474,6 +1742,52 @@ class TecplotDatReader(TecplotReader):
     def _var_auxdata_at(self, var_index: int) -> TecplotAuxDataReader:
         return TecplotDatAuxDataReader(self._var_auxdata_raw[var_index])
 
+    def close(self) -> None:
+        """Drop the cached POINT section; the file is not held open."""
+        self._point_cache = None
+
+    # -- values ------------------------------------------------------------------------
+
+    def _parse_range(
+        self,
+        rng: _Range,
+        dtype: npt.DTypeLike,
+        parse: type[np.generic] = np.float64,
+    ) -> npt.NDArray[Any]:
+        """Parse the numbers in *rng* of the file into an array of *dtype*.
+
+        Returns:
+            NDArray: ``rng.count`` values.
+        """
+        with open(self._path, "rb") as fh:
+            return _read_range(fh, rng, dtype, parse)
+
+    def _point_column(
+        self, rng: _Range, num_columns: int, column: int, dtype: npt.DTypeLike
+    ) -> npt.NDArray[Any]:
+        """Return one variable of a POINT-packed section, parsing it once for all.
+
+        Returns:
+            NDArray: The column as a contiguous array of *dtype*.
+        """
+        cached = self._point_cache
+        if cached is None or cached[0] != rng:
+            matrix = self._parse_range(rng, np.float64).reshape(-1, num_columns)
+            self._point_cache = cached = (rng, matrix)
+        return np.ascontiguousarray(cached[1][:, column], dtype=dtype)
+
+    def _node_map_loader(
+        self, rng: _Range, num_cells: int, nodes_per_cell: int
+    ) -> Callable[[], npt.NDArray[np.int64]]:
+        """Return what parses a node map block into 0-based ``(cells, nodes)``."""
+
+        def load() -> npt.NDArray[np.int64]:
+            node_map = self._parse_range(rng, np.int64, np.int64)
+            node_map -= 1
+            return node_map.reshape(num_cells, nodes_per_cell)
+
+        return load
+
     # -- parser ------------------------------------------------------------------------
 
     def _parse(self) -> None:
@@ -1482,10 +1796,11 @@ class TecplotDatReader(TecplotReader):
         Example:
             >>> self._parse()
         """
-        with open(self._path, encoding="utf-8", errors="replace") as fh:
-            lines = fh.readlines()
+        with open(self._path, "rb") as fh:
+            self._parse_tokens(_FileBuffer(fh))
 
-        tokens = _LineBuffer(lines)
+    def _parse_tokens(self, tokens: _FileBuffer) -> None:
+        """Parse the file header and every zone from *tokens*."""
         self._parse_file_header(tokens)
 
         # Build per-variable aux data slots now that num_vars is known.
@@ -1516,7 +1831,7 @@ class TecplotDatReader(TecplotReader):
             else:
                 tokens.next_stripped()  # skip unrecognised lines
 
-    def _parse_file_header(self, tokens: _LineBuffer) -> None:
+    def _parse_file_header(self, tokens: _FileBuffer) -> None:
         """Parse TITLE, FILETYPE, VARIABLES, and dataset-level aux data.
 
         Stops (without consuming) when a ZONE keyword is seen.
@@ -1587,7 +1902,7 @@ class TecplotDatReader(TecplotReader):
                 self._deferred_var_aux_lines.append(line)
 
     @staticmethod
-    def _infer_ordered_point_count(tokens: _LineBuffer, active_count: int) -> int:
+    def _infer_ordered_point_count(tokens: _FileBuffer, active_count: int) -> int:
         """Infer an ordered zone's point count when I/J/K are all omitted.
 
         Some legacy exporters write a bare ``ZONE F=POINT`` header with no dimensions at
@@ -1635,7 +1950,7 @@ class TecplotDatReader(TecplotReader):
             )
         return total // active_count
 
-    def _parse_zone(self, tokens: _LineBuffer) -> None:
+    def _parse_zone(self, tokens: _FileBuffer) -> None:
         """Parse one ZONE block (header + data blocks + connectivity).
 
         Raises:
@@ -1805,7 +2120,7 @@ class TecplotDatReader(TecplotReader):
 
         # -- Read connectivity (FE zones only) -----------------------------------------
 
-        node_map: npt.NDArray | None = None
+        node_map: _Loader | None = None
         face_map: dict[str, npt.NDArray[np.int64]] = {}
 
         if zone_type in _FE_POLY:
@@ -1829,16 +2144,20 @@ class TecplotDatReader(TecplotReader):
             if con_share_zone and self._zones:
                 source_zone = self._zones[con_share_zone - 1]
                 if isinstance(source_zone, TecplotFEZoneReader):
-                    node_map = source_zone.node_map
+                    # Read through the source zone, so both hold the same array
+                    node_map = partial(getattr, source_zone, "node_map")
                 # else: malformed file referencing a non-FE zone for shared
                 # connectivity; leave node_map as None rather than crashing on an
                 # otherwise-recoverable read.
             else:
                 nodes_per_cell = _NODES_PER_ELEM[zone_type]
-                flat = self._read_int_block(tokens, num_cells * nodes_per_cell)
+                block = self._block(tokens, num_cells * nodes_per_cell, np.int64)
                 # Node numbers are 1-based in ASCII; convert to 0-based indices
                 # that point directly into the corresponding coordinate array.
-                node_map = flat.reshape(num_cells, nodes_per_cell) - 1
+                if isinstance(block, _Range):
+                    node_map = self._node_map_loader(block, num_cells, nodes_per_cell)
+                else:
+                    node_map = block.reshape(num_cells, nodes_per_cell) - 1
 
         # -- Read face-neighbor connections (FE zones only, if declared) ---------------
         #
@@ -1846,7 +2165,7 @@ class TecplotDatReader(TecplotReader):
         # cell references, remote-zone references, and the face ordinal are all
         # converted to 0-based below.
 
-        face_connections: npt.NDArray[np.int64] | None = None
+        face_connections: _Loader | None = None
         one_to_one = (
             FaceNeighborMode.LOCAL_ONE_TO_ONE,
             FaceNeighborMode.GLOBAL_ONE_TO_ONE,
@@ -1855,11 +2174,23 @@ class TecplotDatReader(TecplotReader):
             values_per = (
                 3 if face_neighbor_mode is FaceNeighborMode.LOCAL_ONE_TO_ONE else 4
             )
-            face_connections = self._read_int_block(
-                tokens, declared_face_connections * values_per
+            block = self._block(
+                tokens, declared_face_connections * values_per, np.int64
             )
-            face_connections = convert_face_connections_to_zero_based(
-                face_connections, face_neighbor_mode
+            mode = face_neighbor_mode
+
+            def connections(
+                block: _Range | npt.NDArray = block,
+            ) -> npt.NDArray[np.int64]:
+                raw = (
+                    self._parse_range(block, np.int64, np.int64)
+                    if isinstance(block, _Range)
+                    else block
+                )
+                return convert_face_connections_to_zero_based(raw, mode)
+
+            face_connections = (
+                connections if isinstance(block, _Range) else connections()
             )
         elif face_neighbor_mode is not None:
             # "Many" modes: ragged, each record's own 4th value (nz) gives the
@@ -1873,39 +2204,37 @@ class TecplotDatReader(TecplotReader):
                 rest = self._read_int_block(tokens, rest_count)
                 pieces.append(header)
                 pieces.append(rest)
-            face_connections = (
-                np.concatenate(pieces) if pieces else np.empty(0, dtype=np.int64)
-            )
             face_connections = convert_face_connections_to_zero_based(
-                face_connections, face_neighbor_mode
+                np.concatenate(pieces) if pieces else np.empty(0, dtype=np.int64),
+                face_neighbor_mode,
             )
 
         # -- Build ReadVariable and ReadZone objects -----------------------------------
 
-        # For ordered zones, reshape each variable array from flat 1-D to (I, J, K) for
-        # nodal variables or (I-1, J-1, K-1) for cell-centered so that zone dimensions
-        # can be inferred from array shape downstream.
-        def _shaped(arr, loc):
-            if arr is None or zone_type != ZoneType.ORDERED:
-                return arr
+        # Ordered zones give each variable array as (I, J, K) for nodal variables or
+        # (I-1, J-1, K-1) for cell-centered so that zone dimensions can be inferred
+        # from array shape downstream.
+        def _shape(loc: ValueLocation) -> tuple[int, ...] | None:
+            if zone_type != ZoneType.ORDERED:
+                return None
             if loc == ValueLocation.CELL_CENTERED:
-                shape = (max(I - 1, 1), max(J - 1, 1), max(K - 1, 1))
-            else:
-                shape = (I, J, K)
-            if arr.size == shape[0] * shape[1] * shape[2]:
-                return arr.reshape(shape, order="F")
-            return arr
+                return (max(I - 1, 1), max(J - 1, 1), max(K - 1, 1))
+            return (I, J, K)
 
         # Resolve variable data shared from an earlier zone (VARSHARELIST). Sharing is
         # only valid against a zone that has already been parsed (DAT files reference
         # zones by position, forward-only); an out-of-range reference is left as
         # ``None`` rather than raising, since malformed input shouldn't crash a read
         # that's otherwise recoverable.
+        var_data: list[npt.NDArray[Any] | _Lazy | TecplotVariableReader | None] = list(
+            var_arrays
+        )
         for var_idx, src_zone_1based in share_map.items():
             if 1 <= src_zone_1based <= len(self._zones):
-                var_arrays[var_idx] = (
-                    self._zones[src_zone_1based - 1].variables[var_idx].values
-                )
+                source = self._zones[src_zone_1based - 1].variables[var_idx]
+                if isinstance(source, TecplotDatVariableReader):
+                    source._keep()
+                var_data[var_idx] = source
 
         # This zone's own 0-based index
         zone_index = len(self._zones)
@@ -1915,13 +2244,11 @@ class TecplotDatReader(TecplotReader):
                 zone_index=zone_index,
                 var_index=idx,
                 name=name,
-                data=_shaped(
-                    var_arrays[idx],
-                    var_locs.get(idx, ValueLocation.NODAL),
-                ),
+                data=var_data[idx],
                 value_location=var_locs.get(idx, ValueLocation.NODAL),
                 is_passive=(idx in passive_set),
                 shared_zone=(share_map[idx] - 1 if idx in share_map else None),
+                shape=_shape(var_locs.get(idx, ValueLocation.NODAL)),
             )
             for idx, name in enumerate(self._variable_names)
         ]
@@ -1984,12 +2311,12 @@ class TecplotDatReader(TecplotReader):
         strand_id: int,
         variables: list[TecplotVariableReader],
         auxdata: dict[str, str],
-        node_map: npt.NDArray[Any] | None,
+        node_map: _Loader | None,
         datapacking: DataPacking,
         shared_connectivity: int | None,
         face_neighbor_mode: FaceNeighborMode | None = None,
         num_face_connections: int | None = None,
-        face_connections: npt.NDArray[np.int64] | None = None,
+        face_connections: _Loader | None = None,
         face_neighbors_complete: bool | None = None,
     ) -> TecplotZoneReader:
         """Construct the right concrete zone reader for one parsed zone.
@@ -2029,9 +2356,9 @@ class TecplotDatReader(TecplotReader):
             face_neighbors_complete=face_neighbors_complete,
         )
 
-    @staticmethod
     def _read_poly_face_map(
-        tokens: _LineBuffer,
+        self,
+        tokens: _FileBuffer,
         zone_type: ZoneType,
         num_faces: int,
         total_face_nodes: int,
@@ -2053,7 +2380,7 @@ class TecplotDatReader(TecplotReader):
 
         def section(name: str, count: int, shift: int = 0) -> npt.NDArray[np.int64]:
             tokens.skip_blank()
-            arr = TecplotDatReader._read_int_block(tokens, count)
+            arr = self._read_int_block(tokens, count)
             if arr.size != count:
                 raise ValueError(
                     f"Poly zone section '{name}' has {arr.size} values, expected "
@@ -2090,96 +2417,63 @@ class TecplotDatReader(TecplotReader):
     # -- Block readers -----------------------------------------------------------------
 
     @staticmethod
-    def _read_float_block(tokens: _LineBuffer, n_values: int) -> npt.NDArray:
-        """Read *n_values* floats from *tokens* into an intermediate float64 array.
+    def _block(
+        tokens: _FileBuffer, n_values: int, parse: type[np.generic]
+    ) -> _Range | npt.NDArray:
+        """Locate the next *n_values* numbers, or parse them now if they are not plain.
 
-        This is a pure text-parsing primitive. Callers cast the result to each
-        variable's real dtype afterward, once individual per-variable arrays have been
-        split out.
-
-        Dispatches to :meth:`_read_float_block_fast`, a vectorized NumPy parser that
-        handles the overwhelming majority of (well-formed) input in a handful of C-level
-        calls regardless of block size, and falls back to :meth:`_read_float_block_slow`
-        -- a tolerant, token-by-token parser -- only if the fast path can't make sense
-        of what it read (a stray comment or non-numeric token inside the block, or a
-        boundary reached before *n_values* values were collected). The fallback re-reads
-        from *tokens* at the position the fast path started from, so the two never
-        disagree about what was consumed.
+        A block of plain numbers is only located, by :meth:`_FileBuffer.skip_values`,
+        and parsed when its values are read. Anything else (a comment or a keyword
+        inside the block, a block that ends early) goes to the tolerant line parser,
+        which reads what it can now.
 
         Returns:
-            NDArray: Float64 array of *n_values* values, or fewer if the data block ends
-                early.
+            _Range | NDArray: The byte range, or the values read, possibly fewer than
+                *n_values* if the block ends early.
+        """
+        start = tokens.position()
+        if tokens.skip_values(n_values) is not None:
+            return _Range(start, tokens.position(), n_values)
+        tokens.seek(start)
+        if parse is np.float64:
+            return TecplotDatReader._read_float_block_slow(tokens, n_values)
+        return TecplotDatReader._read_int_block_slow(tokens, n_values)
 
-        See Also:
-            :meth:`_read_block_var_data`/:meth:`_read_point_var_data`.
+    def _float_data(
+        self, tokens: _FileBuffer, n_values: int, dtype: np.dtype[Any]
+    ) -> npt.NDArray[Any] | _Lazy:
+        """Locate one variable block, parsed as *dtype* when read.
 
-        Examples:
-            >>> arr = TecplotDatReader._read_float_block(tokens, 100)
+        Returns:
+            NDArray | _Lazy: The values, or what reads them.
         """
         if n_values <= 0:
-            return np.empty(0, dtype=np.float64)
+            return np.empty(0, dtype=dtype)
+        block = self._block(tokens, n_values, np.float64)
+        if isinstance(block, _Range):
+            return _Lazy(partial(self._parse_range, block, dtype), n_values, dtype)
+        return block.astype(dtype)
 
-        marker = tokens.position()
-        try:
-            arr = TecplotDatReader._read_float_block_fast(tokens, n_values)
-        except ValueError:
-            arr = None
-        if arr is not None:
-            return arr
-
-        tokens.seek(marker)
-        return TecplotDatReader._read_float_block_slow(tokens, n_values)
-
-    @staticmethod
-    def _read_float_block_fast(
-        tokens: _LineBuffer, n_values: int
-    ) -> npt.NDArray | None:
-        """Vectorized fast path for :meth:`_read_float_block`.
-
-        Reads raw (unprocessed) lines in a handful of growing bulk grabs (sized from a
-        one-line width probe, so a multi-million-value block costs a small constant
-        number of Python-level calls). Passing ``sep`` here is the (fully supported)
-        text-parsing mode of that function, not its deprecated binary-decoding mode.
-
-        Returns ``None`` (never a short array) if a block boundary is hit before
-        *n_values* values are collected, so the caller can unambiguously fall back to
-        the slow, boundary-aware parser. A ``ValueError`` from ``numpy.fromstring`` is
-        allowed to propagate to the caller for the same reason.
+    def _read_int_block(self, tokens: _FileBuffer, n_values: int) -> npt.NDArray:
+        """Read exactly *n_values* integers from *tokens* into an int64 array now.
 
         Returns:
-            NDArray: Array of *n_values* values, or ``None`` if the fast path cannot
-                read them.
+            NDArray: Int64 array of *n_values* values, or fewer if the data block ends
+                early.
 
-        Example:
-            >>> arr = TecplotDatReader._read_float_block_fast(tokens, 100)
-
+        Examples:
+            >>> arr = self._read_int_block(tokens, 24)
         """
-        pieces: list[npt.NDArray] = []
-        have = 0
-        per_line: int | None = None
-        for _ in range(_MAX_FAST_BLOCK_ITERATIONS):
-            remaining = n_values - have
-            if remaining <= 0:
-                break
-            # First grab is a single-line probe to measure the block's (typically
-            # constant) values-per-line width
-            n_lines = 1 if per_line is None else -(-remaining // per_line)
-            batch = tokens.take_raw(n_lines)
-            if not batch:
-                return None  # ran out of input before reaching n_values
-            piece = np.fromstring("".join(batch), dtype=np.float64, sep=" ")
-            if per_line is None:
-                per_line = max(piece.size, 1)
-            pieces.append(piece)
-            have += piece.size
-        else:
-            return None  # didn't converge; let the slow path sort it out
-        arr = pieces[0] if len(pieces) == 1 else np.concatenate(pieces)
-        return arr[:n_values] if arr.size >= n_values else None
+        if n_values <= 0:
+            return np.empty(0, dtype=np.int64)
+        block = self._block(tokens, n_values, np.int64)
+        if isinstance(block, _Range):
+            return tokens.read_values(block, np.int64)
+        return block
 
     @staticmethod
-    def _read_float_block_slow(tokens: _LineBuffer, n_values: int) -> npt.NDArray:
-        """Tolerant, token-by-token fallback for :meth:`_read_float_block`.
+    def _read_float_block_slow(tokens: _FileBuffer, n_values: int) -> npt.NDArray:
+        """Tolerant, line-by-line parser for a float block that is not plain numbers.
 
         Reads one stripped line at a time, converting tokens one at a time and silently
         skipping any that aren't valid floats, stopping at a block boundary (see
@@ -2208,9 +2502,9 @@ class TecplotDatReader(TecplotReader):
                     pass
         return np.array(values[:n_values], dtype=np.float64)
 
-    @staticmethod
     def _read_block_var_data(
-        tokens: _LineBuffer,
+        self,
+        tokens: _FileBuffer,
         num_vars: int,
         num_nodes: int,
         num_cells: int,
@@ -2218,47 +2512,34 @@ class TecplotDatReader(TecplotReader):
         passive_set: set[int],
         share_map: dict[int, int],
         var_types: list[DataType],
-    ) -> list[npt.NDArray | None]:
-        """Read ``DATAPACKING=BLOCK`` variable data for one zone.
+    ) -> list[npt.NDArray | _Lazy | None]:
+        """Locate ``DATAPACKING=BLOCK`` variable data for one zone.
 
-        One contiguous block of values is read per active variable, in dataset variable
-        order. Each block is parsed as text into an intermediate ``float64`` array
-        (``_read_float_block`` doesn't know or care about per-variable types), then cast
-        to that variable's actual declared dtype (from ``DT=``, or the spec's documented
-        SINGLE default) right here, where each variable's array is finalized.
-
-        Reading one variable at a time (rather than all of them in a single combined
-        call) is deliberate: :meth:`_read_float_block`'s vectorized fast path already
-        costs only a handful of C-level calls per block regardless of size.
+        One contiguous block of values per active variable, in dataset variable order.
+        Each is parsed as text when read, then cast to the variable's declared dtype
+        (from ``DT=``, or the spec's documented SINGLE default).
 
         Returns:
-            list: One array per variable, ``None`` for passive and shared variables.
+            list: One entry per variable, ``None`` for passive and shared variables.
 
         Note:
             Passive and shared variables contribute a ``None`` placeholder to the
             returned list. The caller resolves shared variables against the zones parsed
-            so far afterward, since this function only reads bytes off disk and has no
-            zone list to resolve against.
-
-        Example:
-            >>> arrays = TecplotDatReader._read_block_var_data(
-            ...     tokens, 3, 100, 80, {}, set(), {}, [DataType.FLOAT] * 3
-            ... )
-
+            so far afterward.
         """
-        var_arrays: list[npt.NDArray | None] = [None] * num_vars
+        var_arrays: list[npt.NDArray | _Lazy | None] = [None] * num_vars
         for var_idx in range(num_vars):
             if var_idx in passive_set or var_idx in share_map:
                 continue  # no data block for passive/shared variables
             loc = var_locs.get(var_idx, ValueLocation.NODAL)
             n_vals = num_cells if loc == ValueLocation.CELL_CENTERED else num_nodes
-            raw = TecplotDatReader._read_float_block(tokens, n_vals)
-            var_arrays[var_idx] = raw.astype(_DT_TO_DTYPE[var_types[var_idx]])
+            dtype = np.dtype(_DT_TO_DTYPE[var_types[var_idx]])
+            var_arrays[var_idx] = self._float_data(tokens, n_vals, dtype)
         return var_arrays
 
-    @staticmethod
     def _read_point_var_data(
-        tokens: _LineBuffer,
+        self,
+        tokens: _FileBuffer,
         num_vars: int,
         num_nodes: int,
         num_cells: int,
@@ -2266,8 +2547,8 @@ class TecplotDatReader(TecplotReader):
         passive_set: set[int],
         share_map: dict[int, int],
         var_types: list[DataType],
-    ) -> list[npt.NDArray | None]:
-        """Read ``DATAPACKING=POINT`` variable data for one zone.
+    ) -> list[npt.NDArray | _Lazy | None]:
+        """Locate ``DATAPACKING=POINT`` variable data for one zone.
 
         The spec writes two interleaved sections:
 
@@ -2278,129 +2559,49 @@ class TecplotDatReader(TecplotReader):
 
         When all variables are nodal the cell-centered section is empty and is skipped
         automatically. Passive and shared variables are excluded from both sections and
-        contribute a ``None`` placeholder to the returned list. Each column is cast to
-        its variable's actual declared dtype (from ``DT=``, or the spec's documented
-        SINGLE default) right where it's extracted from the interleaved rows.
+        contribute a ``None`` placeholder to the returned list. A section is parsed
+        once when one of its variables is read and kept for the others, see
+        :meth:`_point_column`; each column is cast to its variable's declared dtype.
 
         Returns:
-            list: One array per variable, ``None`` for passive and shared variables.
+            list: One entry per variable, ``None`` for passive and shared variables.
 
         See Also:
             :meth:`_read_block_var_data`
-
-        Example:
-            >>> arrays = TecplotDatReader._read_point_var_data(
-            ...     tokens, 3, 100, 80, {}, set(), {}, [DataType.FLOAT] * 3
-            ... )
-
         """
-        # Active variable indices, preserving dataset order.
-        nodal_active: list[int] = [
-            i
-            for i in range(num_vars)
-            if i not in passive_set
-            and i not in share_map
-            and var_locs.get(i, ValueLocation.NODAL) == ValueLocation.NODAL
-        ]
-        cc_active: list[int] = [
-            i
-            for i in range(num_vars)
-            if i not in passive_set
-            and i not in share_map
-            and var_locs.get(i, ValueLocation.NODAL) == ValueLocation.CELL_CENTERED
-        ]
-
-        var_arrays: list[npt.NDArray | None] = [None] * num_vars
-
-        # Nodal section: num_nodes rows × len(nodal_active) columns.
-        n_nodal = len(nodal_active)
-        if n_nodal > 0 and num_nodes > 0:
-            flat = TecplotDatReader._read_float_block(tokens, num_nodes * n_nodal)
-            # Row-major: flat[node * n_nodal + col] = value for that variable.
-            matrix = flat.reshape(num_nodes, n_nodal)
-            for col, var_idx in enumerate(nodal_active):
-                var_arrays[var_idx] = np.ascontiguousarray(
-                    matrix[:, col], dtype=_DT_TO_DTYPE[var_types[var_idx]]
-                )
-
-        # Cell-centred section: num_cells rows × len(cc_active) columns.
-        n_cc = len(cc_active)
-        if n_cc > 0 and num_cells > 0:
-            flat = TecplotDatReader._read_float_block(tokens, num_cells * n_cc)
-            matrix = flat.reshape(num_cells, n_cc)
-            for col, var_idx in enumerate(cc_active):
-                var_arrays[var_idx] = np.ascontiguousarray(
-                    matrix[:, col], dtype=_DT_TO_DTYPE[var_types[var_idx]]
-                )
-
+        var_arrays: list[npt.NDArray | _Lazy | None] = [None] * num_vars
+        sections = (
+            (ValueLocation.NODAL, num_nodes),
+            (ValueLocation.CELL_CENTERED, num_cells),
+        )
+        for location, rows in sections:
+            # Active variable indices of this section, preserving dataset order.
+            active = [
+                i
+                for i in range(num_vars)
+                if i not in passive_set
+                and i not in share_map
+                and var_locs.get(i, ValueLocation.NODAL) == location
+            ]
+            if not active or rows <= 0:
+                continue
+            block = self._block(tokens, rows * len(active), np.float64)
+            for col, var_idx in enumerate(active):
+                dtype = np.dtype(_DT_TO_DTYPE[var_types[var_idx]])
+                if isinstance(block, _Range):
+                    load = partial(self._point_column, block, len(active), col, dtype)
+                    var_arrays[var_idx] = _Lazy(load, rows, dtype)
+                else:
+                    # Row-major: flat[row * n_active + col] = value for that variable.
+                    matrix = block.reshape(rows, len(active))
+                    var_arrays[var_idx] = np.ascontiguousarray(
+                        matrix[:, col], dtype=dtype
+                    )
         return var_arrays
 
     @staticmethod
-    def _read_int_block(tokens: _LineBuffer, n_values: int) -> npt.NDArray:
-        """Read exactly *n_values* integers from *tokens* into an int64 array.
-
-        Used for connectivity (node-map) data, which can run to tens of millions of
-        entries for large volume meshes. Follows the same vectorized-fast-path /
-        tolerant-slow-path split as :meth:`_read_float_block`; see that method's
-        docstring for the rationale.
-
-        Returns:
-            NDArray: Int64 array of *n_values* values, or fewer if the data block ends early.
-
-        Examples:
-            >>> arr = TecplotDatReader._read_int_block(tokens, 24)
-        """
-        if n_values <= 0:
-            return np.empty(0, dtype=np.int64)
-
-        marker = tokens.position()
-        try:
-            arr = TecplotDatReader._read_int_block_fast(tokens, n_values)
-        except ValueError:
-            arr = None
-        if arr is not None:
-            return arr
-
-        tokens.seek(marker)
-        return TecplotDatReader._read_int_block_slow(tokens, n_values)
-
-    @staticmethod
-    def _read_int_block_fast(tokens: _LineBuffer, n_values: int) -> npt.NDArray | None:
-        """Vectorized fast path for :meth:`_read_int_block`.
-
-        See :meth:`_read_float_block_fast`, which this mirrors exactly except for the
-        target dtype.
-
-        Returns:
-            NDArray: Array of *n_values* values, or ``None`` if the fast path cannot read them.
-
-        Example:
-            >>> arr = TecplotDatReader._read_int_block_fast(tokens, 24)
-        """
-        pieces: list[npt.NDArray] = []
-        have = 0
-        per_line: int | None = None
-        for _ in range(_MAX_FAST_BLOCK_ITERATIONS):
-            remaining = n_values - have
-            if remaining <= 0:
-                break
-            n_lines = 1 if per_line is None else -(-remaining // per_line)
-            batch = tokens.take_raw(n_lines)
-            if not batch:
-                return None
-            piece = np.fromstring("".join(batch), dtype=np.int64, sep=" ")
-            if per_line is None:
-                per_line = max(piece.size, 1)
-            pieces.append(piece)
-            have += piece.size
-        else:
-            return None
-        arr = pieces[0] if len(pieces) == 1 else np.concatenate(pieces)
-        return arr[:n_values] if arr.size >= n_values else None
-
-    @staticmethod
-    def _read_int_block_slow(tokens: _LineBuffer, n_values: int) -> npt.NDArray:
-        """Tolerant, token-by-token fallback for :meth:`_read_int_block`.
+    def _read_int_block_slow(tokens: _FileBuffer, n_values: int) -> npt.NDArray:
+        """Tolerant, line-by-line parser for an int block that is not plain numbers.
 
         Returns:
             NDArray: Int64 array of up to *n_values* values.

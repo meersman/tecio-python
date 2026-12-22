@@ -50,7 +50,7 @@ jobs:
       - run: ty check tecio/
 
   unit-test:
-    name: Run unit tests (Python ${{ matrix.python-version }})
+    name: Run unit tests (Python ${{ matrix.python-version }}, ${{ matrix.deps }} deps)
     needs: [lint, typecheck]
     if: |
       !contains(github.event.head_commit.message, '[skip ci]') &&
@@ -59,7 +59,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        deps: ["latest"]
+        include:
+          # One more job: the oldest supported Python with the oldest NumPy
+          - python-version: "3.10"
+            deps: "oldest"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
@@ -70,6 +75,9 @@ jobs:
           echo "TECIO_LIB=${{ github.workspace }}/lib/linux_x86_64/libtecio.so" >> "$GITHUB_ENV"
       - name: Install package
         run: pip install -e ".[dev,mat]"
+      - name: Pin the oldest supported NumPy
+        if: matrix.deps == 'oldest'
+        run: pip install "numpy==2.0.*"
       - name: Run tests with pytest
         run: pytest --cov=tecio --cov-report=xml --cov-report=term-missing --junitxml=junit.xml
       - name: Upload coverage to Codecov

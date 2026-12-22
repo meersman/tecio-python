@@ -1,0 +1,933 @@
+"""Tests for vectors and tensors: tecio.Vector, tecio.Tensor and the Dataset groups."""
+
+from __future__ import annotations
+
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import tecio
+from tecio import ComponentWarning, Dataset, Tensor, ValueLocation, Vector, Zone
+
+FORMATS = [".szplt", ".plt", ".dat"]
+RNG = np.random.default_rng(7)
+
+
+def _random_vector(n: int = 5, dim: int = 3) -> tuple[Vector, np.ndarray]:
+    stacked = RNG.normal(size=(n, dim))
+    return Vector([stacked[:, i] for i in range(dim)]), stacked
+
+
+def _random_tensor(n: int = 5, dim: int = 3) -> tuple[Tensor, np.ndarray]:
+    stacked = RNG.normal(size=(n, dim, dim))
+    return Tensor(stacked), stacked
+
+
+def _flow(n: int = 4) -> Dataset:
+    """One ordered zone with a grid, velocity and a symmetric stress."""
+    ds = Dataset()
+    data = {name: RNG.normal(size=n) for name in ("x", "y", "z", "u", "v", "w")}
+    for name in ("sxx", "syy", "szz", "sxy", "syz", "sxz"):
+        data[name] = RNG.normal(size=n)
+    data["p"] = RNG.normal(size=n)
+    ds.create_ordered_zone(title="a", data=data)
+    ds.set_grid(x="x", y="y", z="z")
+    ds.set_vector("Velocity", ["u", "v", "w"])
+    ds.set_tensor("Stress", ["sxx", "syy", "szz", "sxy", "syz", "sxz"])
+    return ds
+
+
+# --------------------------------------------------------------------------------------
+# Vector and Tensor values
+# --------------------------------------------------------------------------------------
+
+
+class TestVector:
+    def test_construction_forms(self) -> None:
+        a = np.arange(3.0)
+        by_seq = Vector([a, a + 1, a + 2])
+        by_map = Vector({"z": a + 2, "x": a, "y": a + 1})
+        by_stack = Vector(np.column_stack([a, a + 1, a + 2]))
+        for v in (by_map, by_stack):
+            np.testing.assert_array_equal(v.stack(), by_seq.stack())
+        assert by_seq.labels == ("X", "Y", "Z")
+        assert by_seq["y"] is by_seq.components[1]
+        assert Vector([a, a]).dimension == 2
+
+    @pytest.mark.parametrize("bad", [[np.ones(2)], [np.ones(2)] * 4, {"X": 1, "Z": 2}])
+    def test_bad_components(self, bad) -> None:
+        with pytest.raises(ValueError, match="component"):
+            Vector(bad)
+
+    def test_operations_match_numpy(self) -> None:
+        a, sa = _random_vector()
+        b, sb = _random_vector()
+        np.testing.assert_allclose(a.magnitude(), np.linalg.norm(sa, axis=1))
+        np.testing.assert_allclose(a.dot(b), np.einsum("ij,ij->i", sa, sb))
+        np.testing.assert_allclose(a.cross(b).stack(), np.cross(sa, sb))
+        np.testing.assert_allclose(
+            a.normalized().stack(), sa / np.linalg.norm(sa, axis=1)[:, None]
+        )
+        np.testing.assert_allclose(a.outer(b).stack(), np.einsum("ni,nj->nij", sa, sb))
+        np.testing.assert_allclose((a + b).stack(), sa + sb)
+        np.testing.assert_allclose((a - b).stack(), sa - sb)
+        np.testing.assert_allclose((-a).stack(), -sa)
+        np.testing.assert_allclose((2 * a / 4).stack(), sa / 2)
+        scale = np.arange(5.0)
+        np.testing.assert_allclose((a * scale).stack(), sa * scale[:, None])
+
+    def test_array_on_the_left(self) -> None:
+        a, sa = _random_vector()
+        scale = np.arange(5.0)
+        result = scale * a
+        assert isinstance(result, Vector)
+        np.testing.assert_allclose(result.stack(), sa * scale[:, None])
+        t, st = _random_tensor()
+        assert isinstance(scale * t, Tensor)
+
+    def test_constant_direction(self) -> None:
+        a, sa = _random_vector()
+        np.testing.assert_allclose(a.dot((0, 0, 1)), sa[:, 2])
+
+    def test_2d(self) -> None:
+        a, sa = _random_vector(dim=2)
+        b, sb = _random_vector(dim=2)
+        np.testing.assert_allclose(
+            a.cross(b), sa[:, 0] * sb[:, 1] - sa[:, 1] * sb[:, 0]
+        )
+        r = tecio.rotation_matrix(30)
+        np.testing.assert_allclose(a.rotate(r).stack(), sa @ r.T)
+        with pytest.raises(ValueError, match="2-D vector cannot"):
+            a.dot(_random_vector()[0])
+
+    def test_rotate(self) -> None:
+        a, sa = _random_vector()
+        r = tecio.rotation_matrix(37, (1, 2, 3))
+        np.testing.assert_allclose(a.rotate(r).stack(), sa @ r.T)
+        np.testing.assert_allclose(a.rotate(r).magnitude(), a.magnitude())
+        with pytest.raises(ValueError, match="3 x 3"):
+            a.rotate(np.eye(2))
+
+    def test_normalized_zero(self) -> None:
+        v = Vector([np.array([0.0, 3.0]), np.array([0.0, 4.0])])
+        np.testing.assert_allclose(v.normalized().stack(), [[0, 0], [0.6, 0.8]])
+
+
+class TestRotationMatrix:
+    @pytest.mark.parametrize(
+        ("axis", "expected"),
+        [("x", [1, -1, 1]), ("y", [1, 1, -1]), ("z", [-1, 1, 1])],
+    )
+    def test_axes(self, axis, expected) -> None:
+        r = tecio.rotation_matrix(90, axis)
+        np.testing.assert_array_equal(r @ [1, 1, 1], expected)
+
+    def test_radians_and_orthogonal(self) -> None:
+        r = tecio.rotation_matrix(np.pi / 3, (0, 1, 1), degrees=False)
+        np.testing.assert_allclose(r @ r.T, np.eye(3), atol=1e-15)
+        np.testing.assert_allclose(np.linalg.det(r), 1.0)
+
+    @pytest.mark.parametrize("axis", ["w", (0, 0, 0), (1, 2)])
+    def test_bad_axis(self, axis) -> None:
+        with pytest.raises(ValueError, match="axis"):
+            tecio.rotation_matrix(10, axis)
+
+
+class TestTensor:
+    def test_construction_forms(self) -> None:
+        t, st = _random_tensor()
+        assert not t.symmetric and t.dimension == 3
+        by_seq = Tensor([st[:, i, j] for i in range(3) for j in range(3)])
+        np.testing.assert_array_equal(by_seq.stack(), st)
+        sym = Tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+        assert sym.symmetric and sym["YX"] == sym["XY"] == 4.0
+        assert sym["ZX"] == 6.0 and sym[2, 1] == 5.0
+        two = Tensor({"xx": 1, "yy": 2, "xy": 3})
+        assert two.dimension == 2 and two.symmetric
+        with pytest.raises(ValueError, match="3, 4, 6, 9"):
+            Tensor([1, 2, 3, 4, 5])
+        with pytest.raises(ValueError, match="not a whole tensor"):
+            Tensor({"XX": 1, "YY": 2})
+
+    def test_operations_match_numpy(self) -> None:
+        t, st = _random_tensor()
+        s, ss = _random_tensor()
+        v, sv = _random_vector()
+        tr = np.trace(st, axis1=1, axis2=2)
+        np.testing.assert_allclose(t.trace(), tr)
+        np.testing.assert_allclose(t.T.stack(), st.transpose(0, 2, 1))
+        np.testing.assert_allclose(t.determinant(), np.linalg.det(st))
+        np.testing.assert_allclose(t.dot(v).stack(), np.einsum("nij,nj->ni", st, sv))
+        np.testing.assert_allclose(t.dot(s).stack(), st @ ss)
+        np.testing.assert_allclose(t.double_dot(s), np.einsum("nij,nij->n", st, ss))
+        np.testing.assert_allclose(t.norm(), np.linalg.norm(st, axis=(1, 2)))
+        sym = t.symmetric_part()
+        assert sym.symmetric
+        np.testing.assert_allclose(sym.stack(), (st + st.transpose(0, 2, 1)) / 2)
+        np.testing.assert_allclose(
+            t.antisymmetric_part().stack(), (st - st.transpose(0, 2, 1)) / 2
+        )
+        dev = t.deviatoric().stack()
+        np.testing.assert_allclose(dev, st - tr[:, None, None] / 3 * np.eye(3))
+        i1, i2, i3 = t.invariants()
+        square = np.trace(st @ st, axis1=1, axis2=2)
+        np.testing.assert_allclose(i2, (tr**2 - square) / 2)
+        np.testing.assert_allclose(i3, np.linalg.det(st))
+        np.testing.assert_allclose((t + s).stack(), st + ss)
+        np.testing.assert_allclose((t - s).stack(), st - ss)
+        np.testing.assert_allclose((t * 2).stack(), st * 2)
+
+    def test_rotate(self) -> None:
+        t, st = _random_tensor()
+        r = tecio.rotation_matrix(25, (1, -1, 2))
+        np.testing.assert_allclose(t.rotate(r).stack(), r @ st @ r.T)
+        sym = t.symmetric_part()
+        rotated = sym.rotate(r)
+        assert rotated.symmetric
+        np.testing.assert_allclose(rotated.stack(), r @ sym.stack() @ r.T)
+        np.testing.assert_allclose(rotated.eigenvalues(), sym.eigenvalues())
+
+    def test_von_mises(self) -> None:
+        # Uniaxial stress: von Mises equals the stress
+        t = Tensor([np.array([5.0]), 0.0, 0.0, 0.0, 0.0, 0.0])
+        np.testing.assert_allclose(t.von_mises(), 5.0)
+        # Pure shear: sqrt(3) tau
+        t = Tensor([0.0, 0.0, 0.0, np.array([2.0]), 0.0, 0.0])
+        np.testing.assert_allclose(t.von_mises(), 2 * np.sqrt(3))
+        with pytest.raises(ValueError, match="3-D"):
+            Tensor([1.0, 2.0, 3.0]).von_mises()
+
+    def test_eigenvalues_need_symmetry(self) -> None:
+        with pytest.raises(ValueError, match="symmetric"):
+            _random_tensor()[0].eigenvalues()
+
+    def test_2d(self) -> None:
+        t, st = _random_tensor(dim=2)
+        v, sv = _random_vector(dim=2)
+        np.testing.assert_allclose(t.determinant(), np.linalg.det(st))
+        np.testing.assert_allclose(t.dot(v).stack(), np.einsum("nij,nj->ni", st, sv))
+        assert len(t.invariants()) == 2
+        assert t.symmetric_part().labels == ("XX", "YY", "XY")
+
+
+# --------------------------------------------------------------------------------------
+# Dataset groups
+# --------------------------------------------------------------------------------------
+
+
+class TestDatasetGroups:
+    def test_set_and_unset(self) -> None:
+        ds = _flow()
+        assert ds.vectors == {"Velocity": ("u", "v", "w")}
+        assert ds.tensors["Stress"][3] == "sxy"
+        aux = ds.get_var_auxdata("v")
+        assert dict(aux) == {
+            "VectorName": "Velocity",
+            "VectorComponent": "Y",
+            "VectorSize": "3",
+        }
+        ds.set_vector("Velocity", None)
+        assert ds.vectors == {}
+        assert len(ds.get_var_auxdata("v")) == 0
+        assert "u" in ds.variable_names
+
+    def test_mapping_and_indices(self) -> None:
+        ds = _flow()
+        ds.set_vector("Velocity", None)
+        ds.set_vector("Velocity", {"y": 4, "x": "u", "z": "w"})
+        assert ds.vectors == {"Velocity": ("u", "v", "w")}
+
+    def test_redefine_replaces(self) -> None:
+        ds = _flow()
+        ds.set_vector("Velocity", ["u", "v"])
+        assert ds.vectors == {"Velocity": ("u", "v")}
+        assert "VectorName" not in ds.get_var_auxdata("w")
+
+    @pytest.mark.parametrize(
+        ("components", "error", "match"),
+        [
+            (["u", "v", "w", "p"], ValueError, "2, 3 components"),
+            (["u", "u"], ValueError, "more than once"),
+            (["p", "sxx"], ValueError, "component of tensor 'Stress'"),
+            (["u", "nope"], KeyError, "nope"),
+            ({"X": "p", "Z": "u"}, ValueError, "not a whole vector"),
+            ("p", TypeError, "sequence or a mapping"),
+        ],
+    )
+    def test_bad_definitions(self, components, error, match) -> None:
+        ds = _flow()
+        with pytest.raises(error, match=match):
+            ds.set_vector("Other", components)
+
+    def test_rename_and_reorder(self) -> None:
+        ds = _flow()
+        ds.rename_variable("v", "vel_y")
+        ds.reorder_variables(["w", "u"])
+        assert ds.vectors == {"Velocity": ("u", "vel_y", "w")}
+
+    def test_delete_breaks_group(self) -> None:
+        ds = _flow()
+        ds.delete_variables(["w"])
+        assert ds.vectors == {}
+        # The others keep their items, a group with a lost component is not 2-D
+        assert ds.get_var_auxdata("u")["VectorName"] == "Velocity"
+
+    @pytest.mark.parametrize("suffix", FORMATS)
+    def test_round_trip(self, tmp_path: Path, suffix: str) -> None:
+        ds = _flow()
+        path = tmp_path / f"flow{suffix}"
+        ds.write(path)
+        back = Dataset(path)
+        assert back.vectors == ds.vectors
+        assert back.tensors == ds.tensors
+
+    def test_load_subset(self, tmp_path: Path) -> None:
+        ds = _flow()
+        path = tmp_path / "flow.szplt"
+        ds.write(path)
+        assert Dataset(path, variables=["x", "y", "z", "u", "v"]).vectors == {}
+
+    def test_subset_write_strips_partial_group(self, tmp_path: Path) -> None:
+        ds = _flow()
+        path = tmp_path / "part.plt"
+        with pytest.warns(ComponentWarning, match="Velocity"):
+            ds.write(path, variables=["x", "y", "z", "u", "v", "p"])
+        with tecio.open(str(path)) as r:
+            assert len(r.get_var_auxdata(r.variable_names.index("u"))) == 0
+        # The dataset keeps its vector
+        assert ds.vectors == {"Velocity": ("u", "v", "w")}
+
+    def test_whole_write_does_not_warn(self, tmp_path: Path) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", ComponentWarning)
+            _flow().write(tmp_path / "all.szplt")
+
+    def test_file_without_size_items(self, tmp_path: Path) -> None:
+        """Groups written by other tools, without VectorSize, are read by labels."""
+        ds = _flow()
+        for name in ("u", "v", "w"):
+            del ds.get_var_auxdata(name)["VectorSize"]
+        assert ds.vectors == {"Velocity": ("u", "v", "w")}
+
+    def test_merge_keeps_groups(self, tmp_path: Path) -> None:
+        ds = _flow()
+        ds.write(tmp_path / "a.szplt")
+        both = Dataset([tmp_path / "a.szplt", tmp_path / "a.szplt"])
+        assert both.vectors == ds.vectors
+
+
+class TestZoneGroups:
+    def test_new_group_leaves_other_groups(self) -> None:
+        """A failed set_vector changes no data."""
+        ds = tecio.Dataset()
+        zone = ds.create_ordered_zone(
+            title="a", data={n: np.zeros(2) for n in ("V_X", "V_Y", "V_Z")}
+        )
+        _KEEP.append(ds)
+        ds.set_vector("A", ("V_X", "V_Y", "V_Z"))
+        with pytest.raises(ValueError, match="component of vector 'A'"):
+            zone.set_vector("V", tecio.Vector((np.ones(2), np.ones(2), np.ones(2))))
+        np.testing.assert_array_equal(zone.get_array("V_X"), [0, 0])
+        assert ds.vectors == {"A": ("V_X", "V_Y", "V_Z")}
+
+    def test_vector_views(self) -> None:
+        ds = _flow()
+        zone = ds.zones[0]
+        vel = zone.vector("Velocity")
+        assert vel["X"].base is zone.get_array("u") or np.shares_memory(
+            vel["X"], zone.get_array("u")
+        )
+        zone["speed"] = vel.magnitude()
+        np.testing.assert_allclose(
+            zone.get_array("speed"), np.linalg.norm(vel.stack(), axis=1)
+        )
+        with pytest.raises(KeyError, match="No vector 'Nope'"):
+            zone.vector("Nope")
+
+    def test_set_existing(self) -> None:
+        ds = _flow()
+        zone = ds.zones[0]
+        vel = zone.vector("Velocity")
+        doubled = (vel * 2).stack()
+        zone.set_vector("Velocity", vel * 2)
+        np.testing.assert_allclose(zone.vector("Velocity").stack(), doubled)
+        with pytest.raises(ValueError, match="has 3 components, got 2"):
+            zone.set_vector("Velocity", [np.ones(4), np.ones(4)])
+
+    def test_set_new(self) -> None:
+        ds = _flow()
+        zone = ds.zones[0]
+        stress = zone.tensor("Stress")
+        zone.set_vector("Traction", stress.dot((0, 0, 1)))
+        assert ds.vectors["Traction"] == ("Traction_X", "Traction_Y", "Traction_Z")
+        np.testing.assert_allclose(zone.get_array("Traction_Y"), stress["YZ"])
+        zone.set_tensor("Rate", stress.deviatoric())
+        assert ds.tensors["Rate"][0] == "Rate_XX"
+        np.testing.assert_allclose(zone.tensor("Rate").trace(), 0, atol=1e-12)
+
+    def test_passive_component(self) -> None:
+        ds = _flow()
+        ds.create_ordered_zone(title="b", data={"x": np.ones(4)})
+        with pytest.raises(ValueError, match="no data in zone 'b'"):
+            ds.zones[1].vector("Velocity")
+
+    def test_cell_centered(self) -> None:
+        ds = Dataset()
+        cell = {"u": np.ones(4), "v": np.zeros(4)}
+        ds.create_ordered_zone(
+            title="a",
+            dimensions=(3, 3),
+            data={"x": np.zeros((3, 3)), **cell},
+            locations={"u": "cell", "v": "cell"},
+        )
+        ds.set_vector("V", ["u", "v"])
+        zone = ds.zones[0]
+        zone.set_vector("W", zone.vector("V") * 2)
+        assert zone.variables["W_X"].value_location is ValueLocation.CELL_CENTERED
+
+
+class TestRotate:
+    def test_grid_vectors_tensors(self) -> None:
+        ds = _flow()
+        zone = ds.zones[0]
+        r = tecio.rotation_matrix(30, "z")
+        grid = np.column_stack([zone.get_array(a) for a in "xyz"])
+        vel = zone.vector("Velocity").stack()
+        stress = zone.tensor("Stress").stack()
+        p = zone.get_array("p").copy()
+        ds.rotate(r, origin=(1, 0, 0))
+        new_grid = np.column_stack([zone.get_array(a) for a in "xyz"])
+        np.testing.assert_allclose(new_grid, (grid - [1, 0, 0]) @ r.T + [1, 0, 0])
+        np.testing.assert_allclose(zone.vector("Velocity").stack(), vel @ r.T)
+        np.testing.assert_allclose(zone.tensor("Stress").stack(), r @ stress @ r.T)
+        np.testing.assert_array_equal(zone.get_array("p"), p)
+
+    def test_shared_rotated_once(self) -> None:
+        ds = _flow()
+        first = ds.zones[0]
+        ds.create_ordered_zone(
+            title="b",
+            data={name: first.variables[name] for name in ds.variable_names},
+        )
+        u = first.get_array("u").copy()
+        ds.rotate(tecio.rotation_matrix(90, "z"))
+        second = ds.zones[1]
+        assert second.get_array("u") is first.get_array("u")
+        np.testing.assert_allclose(first.get_array("v"), u)
+
+    def test_zones_subset_leaves_others(self) -> None:
+        ds = _flow()
+        ds.create_ordered_zone(
+            title="b", data={n: RNG.normal(size=4) for n in ds.variable_names}
+        )
+        before = ds.zones[1].get_array("u").copy()
+        ds.rotate(tecio.rotation_matrix(45, "x"), zones=[0])
+        np.testing.assert_array_equal(ds.zones[1].get_array("u"), before)
+
+    def test_single_precision_kept(self) -> None:
+        ds = Dataset()
+        ds.create_ordered_zone(
+            title="a",
+            data={n: np.ones(3, dtype=np.float32) for n in ("x", "y", "u", "v")},
+        )
+        ds.set_grid(x="x", y="y")
+        ds.set_vector("V", ["u", "v"])
+        ds.rotate(tecio.rotation_matrix(90))
+        assert ds.zones[0].get_array("u").dtype == np.float32
+        np.testing.assert_allclose(ds.zones[0].get_array("u"), -1)
+
+    def test_dimension_mismatch(self) -> None:
+        ds = _flow()
+        ds.set_vector("Velocity", ["u", "v"])
+        with pytest.raises(ValueError, match="2-D and the grid 3-D"):
+            ds.rotate(np.eye(3))
+
+    def test_mixed_passive(self) -> None:
+        ds = _flow()
+        ds.create_ordered_zone(
+            title="b",
+            data={n: np.ones(4) for n in ("x", "y", "z", "u", "v")},
+        )
+        u = ds.zones[0].get_array("u").copy()
+        with pytest.raises(ValueError, match="passive in part in zone 'b'"):
+            ds.rotate(tecio.rotation_matrix(10, "z"))
+        np.testing.assert_array_equal(ds.zones[0].get_array("u"), u)
+
+
+# --------------------------------------------------------------------------------------
+# Euler angles and rotation checks
+# --------------------------------------------------------------------------------------
+
+
+class TestEulerMatrix:
+    def test_extrinsic_and_intrinsic(self) -> None:
+        rx = tecio.rotation_matrix(10, "x")
+        ry = tecio.rotation_matrix(20, "y")
+        rz = tecio.rotation_matrix(30, "z")
+        np.testing.assert_allclose(
+            tecio.euler_matrix("zyx", [30, 20, 10]), rx @ ry @ rz
+        )
+        np.testing.assert_allclose(
+            tecio.euler_matrix("ZYX", [30, 20, 10]), rz @ ry @ rx
+        )
+        np.testing.assert_allclose(
+            tecio.euler_matrix("ZYX", [30, 20, 10]),
+            tecio.euler_matrix("xyz", [10, 20, 30]),
+        )
+        np.testing.assert_allclose(tecio.euler_matrix("y", 20), ry)
+        np.testing.assert_allclose(
+            tecio.euler_matrix("y", np.pi / 9, degrees=False), ry
+        )
+
+    @pytest.mark.parametrize(
+        ("sequence", "angles", "match"),
+        [
+            ("zX", [1, 2], "all lowercase"),
+            ("zw", [1, 2], "all lowercase"),
+            ("", [], "all lowercase"),
+            ("zy", [1], "needs 2 angles"),
+        ],
+    )
+    def test_errors(self, sequence, angles, match) -> None:
+        with pytest.raises(ValueError, match=match):
+            tecio.euler_matrix(sequence, angles)
+
+    def test_rotate_refuses_reflection(self) -> None:
+        ds = _flow()
+        with pytest.raises(ValueError, match="not a rotation"):
+            ds.rotate(np.diag([1.0, 1.0, -1.0]))
+        with pytest.raises(ValueError, match="not a rotation"):
+            ds.rotate(2 * np.eye(3))
+
+    def test_rotate_2d_grid_about_z(self) -> None:
+        ds = Dataset()
+        ds.create_ordered_zone(title="a", data={"x": np.array([1.0]), "y": np.zeros(1)})
+        ds.set_grid(x="x", y="y")
+        ds.rotate(tecio.rotation_matrix(90, "z"))
+        np.testing.assert_allclose(ds.zones[0].get_array("y"), [1.0])
+        with pytest.raises(ValueError, match="about z only"):
+            ds.rotate(tecio.rotation_matrix(90, "x"))
+
+
+# --------------------------------------------------------------------------------------
+# Gradients
+# --------------------------------------------------------------------------------------
+
+A = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 10.0]])
+
+
+def _curvilinear(dims=(5, 4, 3)) -> tuple[Dataset, np.ndarray]:
+    """An ordered zone on a curved grid with the linear field ``u = A @ p``."""
+    i, j, k = np.meshgrid(*(np.linspace(0, 1, n) for n in dims), indexing="ij")
+    p = np.stack([i + 0.3 * j**2, j + 0.2 * np.sin(i), k + 0.1 * i * j], -1)
+    u = p @ A.T
+    ds = Dataset()
+    data = {name: p[..., d] for d, name in enumerate("xyz")}
+    data |= {name: u[..., d] for d, name in enumerate("uvw")}
+    ds.create_ordered_zone(title="o", data=data)
+    ds.set_grid(x="x", y="y", z="z")
+    ds.set_vector("Velocity", ["u", "v", "w"])
+    return ds, p
+
+
+def _tets() -> Dataset:
+    """Six tetrahedra filling a distorted cube, the same linear field."""
+    corners = np.array(
+        [[i, j, k] for k in (0, 1) for j in (0, 1) for i in (0, 1)], dtype=float
+    )
+    corners += 0.1 * np.sin(np.arange(24.0)).reshape(8, 3)
+    tets = [
+        [0, 1, 3, 7],
+        [0, 3, 2, 7],
+        [0, 2, 6, 7],
+        [0, 6, 4, 7],
+        [0, 4, 5, 7],
+        [0, 5, 1, 7],
+    ]
+    u = corners @ A.T
+    ds = Dataset()
+    data = {name: corners[:, d] for d, name in enumerate("xyz")}
+    data |= {name: u[:, d] for d, name in enumerate("uvw")}
+    ds.create_fe_zone(title="t", zone_type="FETETRAHEDRON", node_map=tets, data=data)
+    ds.set_grid(x="x", y="y", z="z")
+    ds.set_vector("Velocity", ["u", "v", "w"])
+    return ds
+
+
+class TestGradient:
+    def test_ordered_nodal_exact(self) -> None:
+        ds, _ = _curvilinear()
+        grad = ds.zones[0]._gradient("Velocity")
+        assert isinstance(grad, Tensor) and not grad.symmetric
+        assert grad["XY"].location is ValueLocation.NODAL
+        assert grad["XY"].shape == ds.zones[0].shape
+        np.testing.assert_allclose(
+            grad.stack(), np.broadcast_to(A, (5, 4, 3, 3, 3)), atol=1e-10
+        )
+
+    def test_ordered_quadratic_exact(self) -> None:
+        """Second-order differences are exact for a quadratic on a uniform grid."""
+        x = np.linspace(0, 2, 7)
+        ds = Dataset()
+        ds.create_ordered_zone(title="q", data={"x": x, "f": x**2})
+        ds.set_grid(x="x")
+        grad = ds.zones[0]._gradient("f")
+        np.testing.assert_allclose(grad["X"], 2 * x, atol=1e-12)
+        np.testing.assert_allclose(grad["Y"], 0.0)
+
+    def test_ordered_cell_centered_exact(self) -> None:
+        ds, _ = _curvilinear()
+        zone = ds.zones[0]
+        grad = zone._gradient(zone["v"].as_cell_centered())
+        assert isinstance(grad, Vector)
+        assert grad["X"].location is ValueLocation.CELL_CENTERED
+        assert grad["X"].shape == zone.cell_shape
+        np.testing.assert_allclose(
+            grad.stack(), np.broadcast_to(A[1], (4, 3, 2, 3)), atol=1e-10
+        )
+
+    def test_fe_nodal_exact(self) -> None:
+        ds = _tets()
+        grad = ds.zones[0]._gradient("Velocity")
+        np.testing.assert_allclose(
+            grad.stack(), np.broadcast_to(A, (8, 3, 3)), atol=1e-10
+        )
+
+    def test_fe_cell_centered(self) -> None:
+        ds = _tets()
+        zone = ds.zones[0]
+        grad = zone._gradient(zone["u"].as_cell_centered())
+        assert grad["X"].location is ValueLocation.CELL_CENTERED
+        assert grad["X"].shape == (6,)
+
+    def test_degenerate_bricks(self) -> None:
+        """Tetrahedra given as bricks with repeated corners fit the same field."""
+        ds = _tets()
+        tets = ds.zones[0].node_map
+        bricks = tets[:, [0, 1, 2, 2, 3, 3, 3, 3]]
+        zone = ds.create_fe_zone(
+            title="b",
+            zone_type="FEBRICK",
+            node_map=bricks,
+            data={n: ds.zones[0].variables[n] for n in ds.variable_names},
+        )
+        np.testing.assert_allclose(
+            zone._gradient("Velocity").stack(),
+            np.broadcast_to(A, (8, 3, 3)),
+            atol=1e-10,
+        )
+
+    def test_polyhedron(self) -> None:
+        from create_test_data import create_polyhedron_cube
+
+        x, y, z, face_nodes, counts, left, right = create_polyhedron_cube()
+        p = np.column_stack([x, y, z]).astype(float)
+        ds = Dataset()
+        ds.create_poly_zone(
+            title="c",
+            zone_type="FEPOLYHEDRON",
+            face_nodes=face_nodes,
+            face_node_counts=counts,
+            face_left_elements=left,
+            face_right_elements=right,
+            data={"x": p[:, 0], "y": p[:, 1], "z": p[:, 2], "f": p @ A[2]},
+        )
+        ds.set_grid(x="x", y="y", z="z")
+        np.testing.assert_allclose(
+            ds.zones[0]._gradient("f").stack(), np.tile(A[2], (8, 1))
+        )
+
+    def test_surface_is_tangential(self) -> None:
+        """On a tilted plane the gradient is the part of A along the plane."""
+        normal = np.array([1.0, 2.0, 2.0]) / 3
+        e1 = np.array([2.0, -1.0, 0.0]) / np.sqrt(5)
+        e2 = np.cross(normal, e1)
+        s, t = np.meshgrid(np.linspace(0, 1, 4), np.linspace(0, 1, 3), indexing="ij")
+        p = s[..., None] * e1 + t[..., None] * e2
+        ds = Dataset()
+        ds.create_ordered_zone(
+            title="s",
+            data={"x": p[..., 0], "y": p[..., 1], "z": p[..., 2], "f": p @ A[0]},
+        )
+        ds.set_grid(x="x", y="y", z="z")
+        tangential = A[0] - (A[0] @ normal) * normal
+        grad = ds.zones[0]._gradient("f").stack()
+        np.testing.assert_allclose(
+            grad, np.broadcast_to(tangential, (4, 3, 3)), atol=1e-10
+        )
+
+    def test_3d_vector_on_2d_grid(self) -> None:
+        x, y = np.meshgrid(np.linspace(0, 1, 3), np.linspace(0, 1, 4), indexing="ij")
+        ds = Dataset()
+        ds.create_ordered_zone(
+            title="p",
+            data={"x": x, "y": y, "u": x + 2 * y, "v": 3 * x, "w": y},
+        )
+        ds.set_grid(x="x", y="y")
+        ds.set_vector("V", ["u", "v", "w"])
+        grad = ds.zones[0]._gradient("V")
+        assert grad.dimension == 3
+        np.testing.assert_allclose(grad["XY"], 2.0)
+        np.testing.assert_allclose(grad["ZY"], 1.0)
+        np.testing.assert_allclose(grad["XZ"], 0.0)
+
+    def test_array_and_vector_sources(self) -> None:
+        ds, p = _curvilinear()
+        zone = ds.zones[0]
+        by_array = zone._gradient(p @ A[0])
+        np.testing.assert_allclose(
+            by_array.stack(), np.broadcast_to(A[0], (5, 4, 3, 3)), atol=1e-10
+        )
+        by_vector = zone._gradient(zone.vector("Velocity") * 2)
+        np.testing.assert_allclose(by_vector["ZZ"], 20.0)
+        # Results assign back with their location
+        zone["div"] = by_vector.trace()
+        assert zone.variables["div"].value_location is ValueLocation.NODAL
+
+    @pytest.mark.parametrize(
+        ("source", "match"),
+        [(np.ones(7), "fit neither"), ("nope", "nope")],
+    )
+    def test_errors(self, source, match) -> None:
+        ds, _ = _curvilinear()
+        with pytest.raises((ValueError, KeyError), match=match):
+            ds.zones[0]._gradient(source)
+
+    def test_needs_grid(self) -> None:
+        ds = Dataset()
+        ds.create_ordered_zone(title="a", data={"f": np.ones(3)})
+        with pytest.raises(ValueError, match="guess_grid"):
+            ds.zones[0]._gradient("f")
+
+
+# --------------------------------------------------------------------------------------
+# Normals
+# --------------------------------------------------------------------------------------
+
+
+_KEEP: list[Dataset] = []
+
+
+def _surface(zone_type: str, node_map, points) -> Zone:
+    """A surface zone; its dataset is kept alive, a zone only refers to it weakly."""
+    ds = Dataset()
+    _KEEP.append(ds)
+    p = np.asarray(points, dtype=float)
+    zone = ds.create_fe_zone(
+        title="s",
+        zone_type=zone_type,
+        node_map=node_map,
+        data={"x": p[:, 0], "y": p[:, 1], "z": p[:, 2]},
+    )
+    ds.set_grid(x="x", y="y", z="z")
+    return zone
+
+
+SQUARE = [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]]
+
+
+class TestNormals:
+    def test_triangles(self) -> None:
+        zone = _surface("FETRIANGLE", [[0, 1, 2], [0, 2, 3]], SQUARE)
+        n = zone.normals()
+        assert n["Z"].location is ValueLocation.CELL_CENTERED
+        np.testing.assert_allclose(n.stack(), [[0, 0, 1], [0, 0, 1]])
+        np.testing.assert_allclose(zone.normals(area=True)["Z"], [0.5, 0.5])
+        flipped = _surface("FETRIANGLE", [[0, 2, 1], [0, 3, 2]], SQUARE)
+        np.testing.assert_allclose(flipped.normals().stack(), [[0, 0, -1]] * 2)
+
+    def test_quads_and_degenerate(self) -> None:
+        zone = _surface("FEQUADRILATERAL", [[0, 1, 2, 3], [0, 1, 2, 2]], SQUARE)
+        np.testing.assert_allclose(zone.normals(area=True)["Z"], [1.0, 0.5])
+
+    def test_nodal(self) -> None:
+        # A roof: two quads folded along y, normals tilted +-45 degrees about y
+        points = [[0, 0, 0], [1, 0, 1], [2, 0, 0], [0, 1, 0], [1, 1, 1], [2, 1, 0]]
+        zone = _surface("FEQUADRILATERAL", [[0, 1, 4, 3], [1, 2, 5, 4]], points)
+        nodal = zone.normals("nodal")
+        assert nodal["X"].location is ValueLocation.NODAL
+        np.testing.assert_allclose(nodal.stack()[1], [0, 0, 1], atol=1e-12)
+        h = np.sqrt(0.5)
+        np.testing.assert_allclose(nodal.stack()[0], [-h, 0, h])
+        area = zone.normals("nodal", area=True)
+        cell = zone.normals(area=True)
+        np.testing.assert_allclose(area.stack().sum(0), cell.stack().sum(0))
+
+    def test_ordered(self) -> None:
+        i, j = np.meshgrid(np.arange(3.0), np.arange(2.0), indexing="ij")
+        ds = Dataset()
+        ij = ds.create_ordered_zone(title="ij", data={"x": i, "y": j, "z": 0 * i})
+        ik = ds.create_ordered_zone(
+            title="ik",
+            dimensions=(3, 1, 2),
+            data={
+                "x": i.reshape(3, 1, 2),
+                "y": 0 * i.reshape(3, 1, 2),
+                "z": j.reshape(3, 1, 2),
+            },
+        )
+        ds.set_grid(x="x", y="y", z="z")
+        np.testing.assert_allclose(
+            ij.normals().stack(), np.tile([0, 0, 1.0], (2, 1, 1))
+        )
+        # I x K is x x z, which is -y
+        np.testing.assert_allclose(
+            ik.normals().stack().reshape(-1, 3), [[0, -1, 0]] * 2
+        )
+        assert ij.normals("nodal")["Z"].shape == (3, 2)
+        np.testing.assert_allclose(ij.normals(area=True)["Z"].sum(), 2.0)
+
+    def test_2d_grid_is_the_plane(self) -> None:
+        ds = Dataset()
+        p = np.array(SQUARE, dtype=float)
+        zone = ds.create_fe_zone(
+            title="s",
+            zone_type="FEQUADRILATERAL",
+            node_map=[[0, 1, 2, 3]],
+            data={"x": p[:, 0], "y": p[:, 1]},
+        )
+        ds.set_grid(x="x", y="y")
+        np.testing.assert_allclose(zone.normals().stack(), [[0, 0, 1]])
+
+    def test_femixed(self) -> None:
+        ds = Dataset()
+        p = np.array([*SQUARE, [2, 0, 0]], dtype=float)
+        zone = ds.create_femixed_zone(
+            title="m",
+            cell_shapes=["TRIANGLE", "QUADRILATERAL"],
+            node_maps=[[[1, 4, 2]], [[0, 1, 2, 3]]],
+            data={"x": p[:, 0], "y": p[:, 1], "z": p[:, 2]},
+        )
+        ds.set_grid(x="x", y="y", z="z")
+        np.testing.assert_allclose(zone.normals(area=True)["Z"], [0.5, 1.0])
+
+    def test_not_a_surface(self) -> None:
+        tets = _tets()
+        with pytest.raises(ValueError, match="FETETRAHEDRON"):
+            tets.zones[0].normals()
+        ds, _ = _curvilinear()
+        with pytest.raises(ValueError, match="two of them"):
+            ds.zones[0].normals()
+
+
+# --------------------------------------------------------------------------------------
+# Guessing groups by name
+# --------------------------------------------------------------------------------------
+
+
+def _named(names, locations=None) -> Dataset:
+    ds = Dataset()
+    ds.create_ordered_zone(
+        title="a",
+        dimensions=(3, 3),
+        data={
+            n: np.ones((2, 2) if (locations or {}).get(n) == "cell" else (3, 3))
+            for n in names
+        },
+        locations=locations or {},
+    )
+    return ds
+
+
+class TestGuessGrid:
+    @pytest.mark.parametrize(
+        "names",
+        [
+            ["X", "Y", "Z"],
+            ["x [m]", "y [m]", "z [m]"],
+            ["CoordinateX", "CoordinateY", "CoordinateZ"],
+            ["xgrid", "ygrid", "zgrid"],
+            ["x_coord", "y_coord", "z_coord"],
+        ],
+    )
+    def test_spellings(self, names) -> None:
+        ds = _named(["p", *names])
+        assert ds.guess_grid() == tuple(names)
+        assert ds.grid == tuple(names)
+
+    def test_most_axes_win(self) -> None:
+        ds = _named(["x", "y", "xgrid", "ygrid", "zgrid"])
+        assert ds.guess_grid() == ("xgrid", "ygrid", "zgrid")
+
+    def test_cell_centered_is_not_a_coordinate(self) -> None:
+        ds = _named(
+            ["x", "y", "z", "xc", "x_coord", "y_coord", "z_coord"], {"x": "cell"}
+        )
+        assert ds.guess_grid() == ("x_coord", "y_coord", "z_coord")
+
+    def test_nothing_found(self) -> None:
+        ds = _named(["p", "q"])
+        assert ds.guess_grid() == ()
+        assert ds.grid == ()
+
+    def test_mixed_spellings(self) -> None:
+        ds = tecio.Dataset()
+        ds.create_ordered_zone(
+            title="a", data={n: np.zeros(2) for n in ("X", "Y", "z_grid", "p")}
+        )
+        _KEEP.append(ds)
+        assert ds.guess_grid() == ("X", "Y", "z_grid")
+
+
+class TestGuessVectors:
+    def test_forms(self) -> None:
+        names = ["x", "y", "z", "Velocity_X", "Velocity_Y", "Velocity_Z"]
+        names += ["X Momentum", "Y Momentum", "Vx", "Vy", "xvel", "yvel", "zvel"]
+        names += ["tau_x [Pa]", "tau_y [Pa]", "p", "max"]
+        ds = _named(names)
+        ds.guess_grid()
+        found = ds.guess_vectors()
+        assert found == {
+            "Velocity": ("Velocity_X", "Velocity_Y", "Velocity_Z"),
+            "tau": ("tau_x [Pa]", "tau_y [Pa]"),
+            "Momentum": ("X Momentum", "Y Momentum"),
+            "V": ("Vx", "Vy"),
+            "vel": ("xvel", "yvel", "zvel"),
+        }
+        assert ds.vectors == found
+
+    def test_tensor_components_left_out(self) -> None:
+        ds = _named(["sxx", "syy", "szz", "sxy", "syz", "sxz"])
+        assert ds.guess_vectors() == {}
+        assert ds.guess_tensors() == {"s": ("sxx", "syy", "szz", "sxy", "syz", "sxz")}
+
+    def test_uvw(self) -> None:
+        ds = _named(["x", "y", "u", "v"])
+        ds.guess_grid()
+        assert ds.guess_vectors() == {"Velocity": ("u", "v")}
+
+    def test_reference_variables(self) -> None:
+        ds = _named(["a", "b", "c"])
+        ds.set_reference_variable(u="a", v="b", w="c")
+        assert ds.guess_vectors() == {"Momentum": ("a", "b", "c")}
+        ds.set_vector("Momentum", None)
+        ds.set_reference_property(vector_vars_are_velocity=True)
+        assert ds.guess_vectors() == {"Velocity": ("a", "b", "c")}
+
+    def test_location_mismatch_warns(self) -> None:
+        ds = _named(["ax", "ay"], {"ax": "cell"})
+        with pytest.warns(ComponentWarning, match="different value locations"):
+            assert ds.guess_vectors() == {}
+
+    def test_passive_in_part_warns(self) -> None:
+        ds = _named(["ax", "ay"])
+        ds.create_ordered_zone(title="b", data={"ax": np.ones(2)})
+        with pytest.warns(ComponentWarning, match="passive in zone 'b'"):
+            assert ds.guess_vectors() == {}
+
+    def test_existing_groups_kept(self) -> None:
+        ds = _named(["Vx", "Vy", "a", "b"])
+        ds.set_vector("V", ["a", "b"])
+        assert ds.guess_vectors() == {}
+        assert ds.vectors == {"V": ("a", "b")}
+
+    def test_guessed_groups_written(self, tmp_path: Path) -> None:
+        ds = _named(["x", "y", "Velocity_X", "Velocity_Y"])
+        ds.guess_grid()
+        ds.guess_vectors()
+        ds.write(tmp_path / "g.szplt")
+        back = Dataset(tmp_path / "g.szplt")
+        assert back.grid == ("x", "y")
+        assert back.vectors == {"Velocity": ("Velocity_X", "Velocity_Y")}

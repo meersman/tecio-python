@@ -21,10 +21,12 @@
       ~Dataset.num_vars
       ~Dataset.num_zones
       ~Dataset.reference
+      ~Dataset.tensors
       ~Dataset.title
       ~Dataset.units
       ~Dataset.var_auxdata
       ~Dataset.variable_names
+      ~Dataset.vectors
       ~Dataset.zones
    
    
@@ -51,6 +53,9 @@
       ~Dataset.from_dict
       ~Dataset.get_var_auxdata
       ~Dataset.get_zone_auxdata
+      ~Dataset.guess_grid
+      ~Dataset.guess_tensors
+      ~Dataset.guess_vectors
       ~Dataset.isel
       ~Dataset.merge
       ~Dataset.merge_connectivity
@@ -62,12 +67,15 @@
       ~Dataset.rename_variable
       ~Dataset.reorder_variables
       ~Dataset.resolve_face_connections
+      ~Dataset.rotate
       ~Dataset.select
       ~Dataset.set_grid
       ~Dataset.set_passive
       ~Dataset.set_reference_constant
       ~Dataset.set_reference_property
       ~Dataset.set_reference_variable
+      ~Dataset.set_tensor
+      ~Dataset.set_vector
       ~Dataset.share_connectivity
       ~Dataset.share_variables
       ~Dataset.validate

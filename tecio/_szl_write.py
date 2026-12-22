@@ -192,10 +192,44 @@ def _write_data(
         raise ValueError(f"Unsupported DataType: {data_type!r}")
 
 
+# Node map entries converted and written per TecIO call, so writing a node map never
+# copies all of it
+_NODE_MAP_PIECE = 1 << 22
+
+
+def _write_node_map(
+    handle: ctypes.c_void_p, zone_num: int, node_map: npt.NDArray, wide: bool
+) -> None:
+    """Write a 0-based node map in pieces, each converted to the integer width.
+
+    TecIO takes the entries of a zone over several calls, and 0-based indices with
+    ``is_one_based=False``, so at most one piece is copied at a time.
+
+    Args:
+        handle (ctypes.c_void_p): C library file handle.
+        zone_num (int): 1-based zone index.
+        node_map (npt.NDArray): 0-based node indices, any shape.
+        wide (bool): Write 64-bit entries, else 32-bit.
+    """
+    flat = np.ravel(node_map, order="C")
+    write = (
+        libtecio.tec_zone_node_map_write64
+        if wide
+        else libtecio.tec_zone_node_map_write32
+    )
+    for start in range(0, flat.size, _NODE_MAP_PIECE):
+        write(
+            handle,
+            zone_num,
+            flat[start : start + _NODE_MAP_PIECE],
+            is_one_based=False,
+        )
+
+
 def _write_connectivity(
     handle: ctypes.c_void_p,
     zone_num: int,
-    node_map: npt.ArrayLike,
+    node_map: npt.NDArray,
     face_neighbors: npt.ArrayLike | None = None,
 ) -> None:
     """Write FE zone connectivity: node map and optional face-neighbor connections.
@@ -206,25 +240,16 @@ def _write_connectivity(
     Args:
         handle (ctypes.c_void_p): C library file handle.
         zone_num (int): 1-based zone index.
-        node_map (npt.ArrayLike): Connectivity array, 1-based node indices.
+        node_map (npt.NDArray): Connectivity array, 0-based node indices.
         face_neighbors (npt.ArrayLike | None): Optional face-neighbor connection array.
-
-    Note:
-        Both arrays are written using the minimum integer width capable of representing
-        the maximum index value present in each array. No copy is made for C-contiguous
-        input arrays — ravel(order="C") returns a flat view of the node_map or
-        face_neighbors without making a copy
 
     Note:
         Node and face-neighbor integer widths are chosen independently based on the
         maximum value in each respective array.
     """
-    # Node map
-    node_map_flat = np.ascontiguousarray(node_map).ravel(order="C")
-    if node_map_flat.max() > np.iinfo(np.int32).max:
-        libtecio.tec_zone_node_map_write64(handle, zone_num, node_map_flat)
-    else:
-        libtecio.tec_zone_node_map_write32(handle, zone_num, node_map_flat)
+    if node_map.size:
+        wide = int(node_map.max()) + 1 > np.iinfo(np.int32).max
+        _write_node_map(handle, zone_num, node_map, wide)
 
     # Face neighbors (optional)
     if face_neighbors is not None:
@@ -248,8 +273,8 @@ def _write_femixed_connectivity(
     """Write the section node maps of a FEMIXED zone, in section order.
 
     All sections of a zone share one integer width, 64 bit only when *num_nodes* does
-    not fit 32 bits. Each section is converted to 1-based indices of that width in a
-    single pass, so at most one section is copied at a time.
+    not fit 32 bits. Each section is written 0-based in pieces, see
+    :func:`_write_node_map`.
 
     Args:
         handle (ctypes.c_void_p): C library file handle.
@@ -259,16 +284,9 @@ def _write_femixed_connectivity(
         num_nodes (int): Zone node count.
     """
     wide = num_nodes > np.iinfo(np.int32).max
-    dtype = np.int64 if wide else np.int32
-    write = (
-        libtecio.tec_zone_node_map_write64
-        if wide
-        else libtecio.tec_zone_node_map_write32
-    )
     for node_map in node_maps:
         if node_map.size:
-            one_based = np.add(node_map, 1, dtype=dtype, casting="unsafe")
-            write(handle, zone_num, one_based.ravel(order="C"))
+            _write_node_map(handle, zone_num, node_map, wide)
 
 
 def _write_zone_aux_data(
@@ -999,7 +1017,7 @@ class TecplotSzlWriter(TecplotWriter):
             _write_connectivity(
                 self._check_handle(),
                 zone_num,
-                np.asarray(node_map) + 1,
+                np.asarray(node_map),
                 face_neighbors_arr,
             )
 

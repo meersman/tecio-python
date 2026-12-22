@@ -23,6 +23,40 @@ and {doc}`writers`. Complete runnable examples are collected in
    Sharing
 ```
 
+## Vectors and tensors
+
+See {doc}`../user-guide/vectors`.
+
+```{eval-rst}
+.. currentmodule:: tecio
+
+.. autosummary::
+   :toctree: dataset
+
+   Vector
+   Tensor
+   rotation_matrix
+   euler_matrix
+   ComponentWarning
+```
+
+```{eval-rst}
+.. currentmodule:: tecio
+
+.. data:: VECTOR_LABELS
+
+   Component labels of a vector, by number of components:
+   ``{2: ("X", "Y"), 3: ("X", "Y", "Z")}``.
+
+.. data:: TENSOR_LABELS
+
+   Component labels of a tensor in the order a sequence of components gives
+   them, by number of components: 3 for a symmetric 2-D tensor
+   ``("XX", "YY", "XY")``, 4 for a 2-D one ``("XX", "XY", "YX", "YY")``, 6 for a
+   symmetric 3-D one in VTK's order ``("XX", "YY", "ZZ", "XY", "YZ", "XZ")``,
+   and 9 for a 3-D one, row by row.
+```
+
 ## Warnings and helper functions
 
 ```{eval-rst}
