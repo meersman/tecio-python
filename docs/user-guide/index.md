@@ -17,6 +17,7 @@ data-model
 comparison
 creating
 arrays
+vectors
 selection
 sharing
 metadata

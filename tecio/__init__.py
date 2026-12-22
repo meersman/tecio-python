@@ -11,7 +11,7 @@ from importlib import metadata
 try:
     __version__ = metadata.version("tecio")
 except metadata.PackageNotFoundError:
-    __version__ = "0.5.0"
+    __version__ = "0.5.1"
 
 from . import cli, libtecio
 from ._aliases import ALIAS_FILE_NAME, find_alias_file, read_alias_file

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+```{include} changelog/v0.5.1.md
+```
+
+---
+
 ```{include} changelog/v0.5.0.md
 ```
 
@@ -86,6 +91,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ```
 
 ---
+
+[Unreleased]: https://github.com/meersman/tecio-python/compare/v0.5.0...HEAD
 
 ```{toctree}
 :hidden:
