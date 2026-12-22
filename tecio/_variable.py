@@ -389,7 +389,10 @@ class Variable:
 
         Raises:
             TypeError: If *values* is ``None``, use :meth:`set_passive`.
-            ValueError: If *values* is passive and the variable has data.
+            ValueError: If *values* is passive and the variable has data, or the
+                variable is a component of a vector or tensor and the location would
+                differ from the other components', see :meth:`Zone.set_vector
+                <tecio.Zone.set_vector>`.
         """
         if values is None:
             raise TypeError(NONE_MESSAGE)

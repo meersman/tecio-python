@@ -195,6 +195,88 @@ def _array(value: npt.ArrayLike) -> Any:
     return value if isinstance(value, np.ndarray) else np.asarray(value)
 
 
+def _real(value: Any) -> Any:
+    """Return *value* as floating point if it holds integers or booleans.
+
+    Operations work in ``float64`` for such components, so ``30000 * 30000`` in
+    ``int16`` does not wrap around. A located array keeps its location.
+    """
+    return value.astype(np.float64) if value.dtype.kind in "biu" else value
+
+
+def _check_components(kind: str, labels: Iterable[str], parts: Iterable[Any]) -> None:
+    """Check that the components of a vector or tensor are values of the same points.
+
+    Constants go with arrays of any shape.
+
+    Raises:
+        ValueError: If arrays have different shapes, or are at different value
+            locations.
+    """
+    shapes: dict[str, tuple[int, ...]] = {}
+    locations: dict[str, Any] = {}
+    for label, part in zip(labels, parts, strict=True):
+        if part.ndim:
+            shapes[label] = part.shape
+        loc = getattr(part, "_loc", None)
+        if loc is not None:
+            locations[label] = loc
+    if len(set(shapes.values())) > 1:
+        found = ", ".join(f"{label} {shape}" for label, shape in shapes.items())
+        raise ValueError(f"The {kind} components have different shapes: {found}.")
+    if len(set(locations.values())) > 1:
+        found = ", ".join(
+            f"{label} {loc.name.lower()}" for label, loc in locations.items()
+        )
+        raise ValueError(
+            f"The {kind} components are at different value locations: {found}."
+        )
+
+
+def _field_shape(parts: Iterable[Any]) -> tuple[int, ...] | None:
+    """Return the shape of the arrays among *parts*, ``None`` if all are constants."""
+    for part in parts:
+        if np.ndim(part):
+            return np.shape(part)
+    return None
+
+
+def _check_fields(
+    shape: tuple[int, ...] | None, other: tuple[int, ...] | None, what: str
+) -> None:
+    """Check that two fields hold values of the same points, constants go with any.
+
+    Raises:
+        ValueError: If both are arrays of different shapes: NumPy would broadcast
+            them into values of other points, ``(3, 1)`` and ``(3,)`` into
+            ``(3, 3)``.
+    """
+    if shape is not None and other is not None and shape != other:
+        raise ValueError(
+            f"Cannot combine {what} of shapes {shape} and {other}, the values must be "
+            "of the same points."
+        )
+
+
+def _check_scale(shape: tuple[int, ...] | None, scale: Any) -> None:
+    """Check that *scale* is a number, or an array of one for each point of *shape*.
+
+    Raises:
+        ValueError: If it is an array of another shape.
+    """
+    _check_fields(
+        shape, np.shape(scale) if np.ndim(scale) else None, "a field and a scale"
+    )
+
+
+def _hypot(parts: Sequence[Any]) -> Any:
+    """Return ``sqrt(a² + b² + ...)`` of *parts* without squaring them."""
+    total = np.hypot(parts[0], parts[1])
+    for part in parts[2:]:
+        total = np.hypot(total, part)
+    return total
+
+
 def _sum(terms: Iterable[Any]) -> Any:
     """Return the sum of *terms*, adding in place into the first new array."""
     total = None
@@ -302,27 +384,102 @@ def euler_matrix(
     return matrix
 
 
-def check_rotation(matrix: npt.ArrayLike, dimension: int) -> npt.NDArray[np.float64]:
-    """Return *matrix* as a rotation of *dimension* axes.
+def space_rotation(
+    matrix: npt.ArrayLike, axes: Sequence[int]
+) -> npt.NDArray[np.float64]:
+    """Return *matrix* as a rotation of 3-D space, for a grid along *axes*.
 
-    A 3-D rotation about z is taken as the 2-D one for a 2-D *dimension*.
+    A ``2 x 2`` matrix turns the plane of a 2-D grid, about the axis normal to it.
+
+    Args:
+        matrix: A ``2 x 2`` or ``3 x 3`` rotation matrix.
+        axes: The axes of the grid, 0-based: ``(0, 1, 2)``, or two of them.
+
+    Returns:
+        The ``3 x 3`` rotation.
 
     Raises:
-        ValueError: If it is not a rotation (orthonormal, determinant 1) of that
-            dimension. A reflection would turn pseudovectors, such as vorticity,
-            the wrong way.
+        ValueError: If *matrix* is not a rotation (orthonormal, determinant 1), or is
+            ``2 x 2`` for a 3-D grid. A reflection would turn pseudovectors, such as
+            vorticity, the wrong way.
     """
     r = np.asarray(matrix, dtype=np.float64)
-    if r.shape == (3, 3) and dimension == 2:
-        if not (np.allclose(r[2, :2], 0) and np.allclose(r[:2, 2], 0)):
-            raise ValueError("A 2-D grid turns about z only, the matrix turns z.")
-        r = r[:2, :2]
-    r = square_matrix(r, dimension)
-    if not np.allclose(r @ r.T, np.eye(dimension), atol=1e-9) or np.linalg.det(r) < 0:
+    if r.shape not in ((2, 2), (3, 3)):
+        raise ValueError(f"A rotation is a 2 x 2 or 3 x 3 matrix, got shape {r.shape}.")
+    n = r.shape[0]
+    if not np.allclose(r @ r.T, np.eye(n), atol=1e-9) or np.linalg.det(r) < 0:
         raise ValueError(
             "The matrix is not a rotation: it must be orthonormal with determinant 1."
         )
-    return r
+    if n == 3:
+        return r
+    if len(axes) != 2:
+        raise ValueError(
+            "A 2 x 2 matrix turns a 2-D grid, the grid is 3-D: give a 3 x 3 matrix."
+        )
+    full = np.eye(3)
+    full[np.ix_(axes, axes)] = r
+    return full
+
+
+def plane_axes(dimension: int, grid_axes: Sequence[int]) -> tuple[int, ...]:
+    """Return the axes of a vector or tensor of *dimension* on a grid along *grid_axes*.
+
+    A 2-D vector or tensor lies in the plane of a 2-D grid, in the x-y plane of a
+    3-D one.
+    """
+    if dimension == 3:
+        return (0, 1, 2)
+    return tuple(grid_axes) if len(grid_axes) == 2 else (0, 1)
+
+
+#: Largest entry coupling the normal of a plane to it in a rotation that keeps the
+#: plane: about 2e-7 degrees out of the plane
+_PLANE_TOLERANCE = 1e-9
+
+
+def restrict_rotation(
+    rotation: npt.NDArray[np.float64],
+    axes: Sequence[int],
+    what: str,
+    hint: str = "",
+) -> npt.NDArray[np.float64]:
+    """Return the part of a 3-D *rotation* that turns the space of *axes*.
+
+    Args:
+        rotation: A ``3 x 3`` rotation, see :func:`space_rotation`.
+        axes: The axes of *what*, 0-based, all three or two.
+        what: What turns, for the message: ``"the grid"``, ``"vector 'V'"``.
+        hint: How to make it 3-D, for the message; ``{axis}`` is the missing axis.
+
+    Returns:
+        The rotation of those axes, ``3 x 3`` or ``2 x 2``.
+
+    Raises:
+        ValueError: If two axes are given and *rotation* does not turn about the
+            third: it would take what lies in their plane out of it.
+    """
+    if len(axes) == 3:
+        return rotation
+    (normal,) = {0, 1, 2} - set(axes)
+    plane = list(axes)
+    # The rotation keeps the plane if it does not mix the normal with the axes of
+    # the plane, and keeps the normal pointing the same way: mirrored, it would
+    # mirror the plane
+    coupling = np.concatenate([rotation[normal, plane], rotation[plane, normal]])
+    if not np.allclose(coupling, 0, rtol=0, atol=_PLANE_TOLERANCE) or (
+        rotation[normal, normal] < 0
+    ):
+        names = "".join(_AXES[a].lower() for a in axes)
+        axis = _AXES[normal].lower()
+        message = (
+            f"{what[0].upper()}{what[1:]} lies in the {names} plane and turns about "
+            f"{axis} only, this matrix moves the {axis} axis."
+        )
+        if hint:
+            message += " " + hint.format(axis=axis, AXIS=axis.upper())
+        raise ValueError(message)
+    return rotation[np.ix_(axes, axes)]
 
 
 def square_matrix(matrix: npt.ArrayLike, dimension: int) -> npt.NDArray[np.float64]:
@@ -348,7 +505,11 @@ class Vector:
     components, a mapping of ``"X"``, ``"Y"``, ``"Z"`` to them, or one array with the
     components along its last axis. Arithmetic with another vector, or with a number
     or an array of numbers for each point, gives a new vector. Assign one to a zone
-    with :meth:`Zone.set_vector <tecio.Zone.set_vector>`.
+    with :meth:`Zone.set_vector <tecio.Zone.set_vector>`. The components are arrays of
+    one shape and value location, or constants, which :meth:`stack` repeats.
+    Operations with another vector, a tensor or an array of scales need arrays of the
+    same shape: values of the same points. Operations on integer components work in
+    ``float64``.
 
     Example:
         >>> vel = zone.vector("Velocity")
@@ -378,8 +539,9 @@ class Vector:
             parts = [components[..., i] for i in range(components.shape[-1])]
         else:
             parts = list(components)
-        group_labels("vector", len(parts))
+        labels = group_labels("vector", len(parts))
         self._components: tuple[Any, ...] = tuple(_array(part) for part in parts)
+        _check_components("vector", labels, self._components)
 
     # -- Components --------------------------------------------------------------------
 
@@ -422,6 +584,10 @@ class Vector:
         shape = shapes.pop() if len(shapes) == 1 else "mixed"
         return f"Vector({self.dimension} components, shape {shape})"
 
+    def _reals(self) -> tuple[Any, ...]:
+        """Return the components for an operation, integers as ``float64``."""
+        return tuple(_real(c) for c in self._components)
+
     def stack(self) -> npt.NDArray[Any]:
         """Return the components as one array, components along the last axis.
 
@@ -430,7 +596,16 @@ class Vector:
         Returns:
             NDArray: The stacked components.
         """
-        return np.stack([np.asarray(c) for c in self._components], axis=-1)
+        parts = self._components
+        out = np.empty((*(self._shape or ()), len(parts)), dtype=np.result_type(*parts))
+        for i, part in enumerate(parts):
+            out[..., i] = np.asarray(part)
+        return out
+
+    @property
+    def _shape(self) -> tuple[int, ...] | None:
+        """Shape of the component arrays, ``None`` if all components are constants."""
+        return _field_shape(self._components)
 
     # -- Operations --------------------------------------------------------------------
 
@@ -438,7 +613,8 @@ class Vector:
         """Return *other* as a vector of this dimension.
 
         Raises:
-            ValueError: If it has another number of components.
+            ValueError: If it has another number of components, or its arrays another
+                shape.
         """
         vector = other if isinstance(other, Vector) else Vector(other)
         if vector.dimension != self.dimension:
@@ -446,15 +622,20 @@ class Vector:
                 f"A {self.dimension}-D vector cannot be combined with a "
                 f"{vector.dimension}-D one."
             )
+        _check_fields(self._shape, vector._shape, "vectors")
         return vector
 
     def magnitude(self) -> Any:
         """Return the length of the vector at each point.
 
+        Computed as :func:`numpy.hypot` does, without squaring the components, so
+        it neither overflows nor underflows where the length itself does not:
+        ``float32`` components of ``3e20`` give ``4.2e20``, not ``inf``.
+
         Returns:
             The magnitude, an array like the components.
         """
-        return np.sqrt(self.dot(self))
+        return _hypot(self._reals())
 
     def normalized(self) -> Vector:
         """Return the unit vector in the same direction, zero where the length is zero.
@@ -464,7 +645,7 @@ class Vector:
         """
         length = self.magnitude()
         safe = np.where(length == 0, 1, length)
-        return Vector([np.where(length == 0, 0, c / safe) for c in self._components])
+        return Vector([np.where(length == 0, 0, c / safe) for c in self._reals()])
 
     def dot(self, other: Vector | Components) -> Any:
         """Return the dot product with another vector, at each point.
@@ -476,9 +657,7 @@ class Vector:
             The dot product, an array like the components.
         """
         vector = self._other(other)
-        return _sum(
-            a * b for a, b in zip(self._components, vector._components, strict=True)
-        )
+        return _sum(a * b for a, b in zip(self._reals(), vector._reals(), strict=True))
 
     def cross(self, other: Vector | Components) -> Any:
         """Return the cross product with another vector.
@@ -491,7 +670,7 @@ class Vector:
             product, an array.
         """
         vector = self._other(other)
-        a, b = self._components, vector._components
+        a, b = self._reals(), vector._reals()
         if self.dimension == 2:
             return a[0] * b[1] - a[1] * b[0]
         return Vector([
@@ -508,10 +687,9 @@ class Vector:
         """
         vector = self._other(other)
         n = self.dimension
+        a, b = self._reals(), vector._reals()
         return Tensor({
-            _AXES[i] + _AXES[j]: self._components[i] * vector._components[j]
-            for i in range(n)
-            for j in range(n)
+            _AXES[i] + _AXES[j]: a[i] * b[j] for i in range(n) for j in range(n)
         })
 
     def rotate(self, matrix: npt.ArrayLike) -> Vector:
@@ -525,39 +703,42 @@ class Vector:
             Vector: The rotated vector.
         """
         r = square_matrix(matrix, self.dimension)
+        parts = self._reals()
         return Vector([
-            _sum(r[i, j] * c for j, c in enumerate(self._components) if r[i, j])
+            _sum(r[i, j] * c for j, c in enumerate(parts) if r[i, j])
             if r[i].any()
-            else self._components[i] * 0
+            else parts[i] * 0
             for i in range(self.dimension)
         ])
 
     def __add__(self, other: Vector) -> Vector:
         vector = self._other(other)
         return Vector([
-            a + b for a, b in zip(self._components, vector._components, strict=True)
+            a + b for a, b in zip(self._reals(), vector._reals(), strict=True)
         ])
 
     def __sub__(self, other: Vector) -> Vector:
         vector = self._other(other)
         return Vector([
-            a - b for a, b in zip(self._components, vector._components, strict=True)
+            a - b for a, b in zip(self._reals(), vector._reals(), strict=True)
         ])
 
     def __neg__(self) -> Vector:
-        return Vector([-c for c in self._components])
+        return Vector([-c for c in self._reals()])
 
     def __mul__(self, scale: Any) -> Vector:
         if isinstance(scale, (Vector, Tensor)):
             return NotImplemented
-        return Vector([c * scale for c in self._components])
+        _check_scale(self._shape, scale)
+        return Vector([c * scale for c in self._reals()])
 
     __rmul__ = __mul__
 
     def __truediv__(self, scale: Any) -> Vector:
         if isinstance(scale, (Vector, Tensor)):
             return NotImplemented
-        return Vector([c / scale for c in self._components])
+        _check_scale(self._shape, scale)
+        return Vector([c / scale for c in self._reals()])
 
 
 class Tensor:
@@ -567,7 +748,10 @@ class Tensor:
     (``"XX"``, ``"XY"``, ...) to components, a sequence in the order of
     :data:`TENSOR_LABELS` (3 or 6 components for a symmetric 2-D or 3-D tensor, 4 or
     9 for a full one), or one array with the matrix in its last two axes. A symmetric
-    tensor keeps only its upper components, ``tensor["YX"]`` is ``tensor["XY"]``.
+    tensor keeps only its upper components, ``tensor["YX"]`` is ``tensor["XY"]``. The
+    components are arrays of one shape and value location, or constants. Operations
+    with another tensor, a vector or an array of scales need arrays of the same shape.
+    Operations on integer components work in ``float64``.
 
     Example:
         >>> stress = zone.tensor("Stress")
@@ -610,6 +794,7 @@ class Tensor:
                 "tecio.TENSOR_LABELS."
             )
         self._parts: dict[str, Any] = {label: _array(parts[label]) for label in order}
+        _check_components("tensor", self._parts, self._parts.values())
 
     # -- Components --------------------------------------------------------------------
 
@@ -647,7 +832,7 @@ class Tensor:
         """
         if isinstance(key, tuple):
             i, j = key
-            return self._at(i, j)
+            return self._raw(i, j)
         label = key.upper()
         if label in self._parts:
             return self._parts[label]
@@ -655,9 +840,18 @@ class Tensor:
             return self._parts[label[::-1]]
         raise KeyError(key)
 
-    def _at(self, i: int, j: int) -> Any:
+    def _raw(self, i: int, j: int) -> Any:
+        """Return component ``T[i, j]`` as it is held."""
         label = _AXES[i] + _AXES[j]
         return self._parts[label] if label in self._parts else self._parts[label[::-1]]
+
+    def _at(self, i: int, j: int) -> Any:
+        """Return component ``T[i, j]`` for an operation, integers as ``float64``."""
+        return _real(self._raw(i, j))
+
+    def _reals(self) -> dict[str, Any]:
+        """Return the components by label for an operation, integers as ``float64``."""
+        return {label: _real(value) for label, value in self._parts.items()}
 
     def __repr__(self) -> str:
         kind = "symmetric " if self.symmetric else ""
@@ -670,17 +864,24 @@ class Tensor:
             NDArray: Array of shape ``(..., d, d)``.
         """
         n = self.dimension
-        rows = [
-            np.stack([np.asarray(self._at(i, j)) for j in range(n)], axis=-1)
-            for i in range(n)
-        ]
-        return np.stack(rows, axis=-2)
+        out = np.empty(
+            (*(self._shape or ()), n, n), dtype=np.result_type(*self._parts.values())
+        )
+        for i in range(n):
+            for j in range(n):
+                out[..., i, j] = np.asarray(self._raw(i, j))
+        return out
+
+    @property
+    def _shape(self) -> tuple[int, ...] | None:
+        """Shape of the component arrays, ``None`` if all components are constants."""
+        return _field_shape(self._parts.values())
 
     def _same(self, other: Any) -> Tensor:
         """Return *other* as a tensor of this dimension.
 
         Raises:
-            ValueError: If its dimension differs.
+            ValueError: If its dimension differs, or its arrays have another shape.
         """
         tensor = other if isinstance(other, Tensor) else Tensor(other)
         if tensor.dimension != self.dimension:
@@ -688,6 +889,7 @@ class Tensor:
                 f"A {self.dimension}-D tensor cannot be combined with a "
                 f"{tensor.dimension}-D one."
             )
+        _check_fields(self._shape, tensor._shape, "tensors")
         return tensor
 
     def _full(self, value: Any) -> Tensor:
@@ -715,7 +917,7 @@ class Tensor:
         """
         if self.symmetric:
             return Tensor(self)
-        return self._full(lambda i, j: self._at(j, i))
+        return self._full(lambda i, j: self._raw(j, i))
 
     @property
     def T(self) -> Tensor:  # noqa: N802 - the matrix notation
@@ -731,11 +933,12 @@ class Tensor:
         if self.symmetric:
             return Tensor(self)
         labels = TENSOR_LABELS[3 if self.dimension == 2 else 6]
+        parts = self._reals()
         return Tensor({
             label: (
-                self._parts[label]
+                parts[label]
                 if label[0] == label[1]
-                else (self._parts[label] + self._parts[label[::-1]]) / 2
+                else (parts[label] + parts[label[::-1]]) / 2
             )
             for label in labels
         })
@@ -757,7 +960,7 @@ class Tensor:
         mean = self.trace() / self.dimension
         parts = {
             label: value - mean if label[0] == label[1] else value
-            for label, value in self._parts.items()
+            for label, value in self._reals().items()
         }
         return Tensor(parts)
 
@@ -817,9 +1020,10 @@ class Tensor:
             raise ValueError(
                 f"A {n}-D tensor cannot act on a {vector.dimension}-D vector."
             )
+        _check_fields(self._shape, vector._shape, "a tensor and a vector")
+        parts = vector._reals()
         return Vector([
-            _sum(self._at(i, j) * vector._components[j] for j in range(n))
-            for i in range(n)
+            _sum(self._at(i, j) * parts[j] for j in range(n)) for i in range(n)
         ])
 
     def double_dot(self, other: Tensor | Any) -> Any:
@@ -837,10 +1041,13 @@ class Tensor:
     def norm(self) -> Any:
         """Return the Frobenius norm, ``sqrt(T : T)``.
 
+        Computed as :func:`numpy.hypot` does, see :meth:`Vector.magnitude`.
+
         Returns:
             The norm, an array like the components.
         """
-        return np.sqrt(self.double_dot(self))
+        n = self.dimension
+        return _hypot([self._at(i, j) for i in range(n) for j in range(n)])
 
     def von_mises(self) -> Any:
         """Return the von Mises equivalent of a 3-D stress, ``sqrt(3/2 s : s)``.
@@ -858,8 +1065,7 @@ class Tensor:
                 "von_mises() needs a 3-D tensor; for plane stress or plane strain add "
                 "the ZZ component the condition gives."
             )
-        s = self.symmetric_part().deviatoric()
-        return np.sqrt(1.5 * s.double_dot(s))
+        return math.sqrt(1.5) * self.symmetric_part().deviatoric().norm()
 
     def eigenvalues(self) -> npt.NDArray[Any]:
         """Return the principal values of a symmetric tensor, in ascending order.
@@ -908,26 +1114,29 @@ class Tensor:
     def __add__(self, other: Tensor) -> Tensor:
         tensor = self._same(other)
         if self.symmetric and tensor.symmetric:
-            return Tensor({k: v + tensor._parts[k] for k, v in self._parts.items()})
+            other_parts = tensor._reals()
+            return Tensor({k: v + other_parts[k] for k, v in self._reals().items()})
         return self._full(lambda i, j: self._at(i, j) + tensor._at(i, j))
 
     def __sub__(self, other: Tensor) -> Tensor:
         return self + (-self._same(other))
 
     def __neg__(self) -> Tensor:
-        return Tensor({k: -v for k, v in self._parts.items()})
+        return Tensor({k: -v for k, v in self._reals().items()})
 
     def __mul__(self, scale: Any) -> Tensor:
         if isinstance(scale, (Vector, Tensor)):
             return NotImplemented
-        return Tensor({k: v * scale for k, v in self._parts.items()})
+        _check_scale(self._shape, scale)
+        return Tensor({k: v * scale for k, v in self._reals().items()})
 
     __rmul__ = __mul__
 
     def __truediv__(self, scale: Any) -> Tensor:
         if isinstance(scale, (Vector, Tensor)):
             return NotImplemented
-        return Tensor({k: v / scale for k, v in self._parts.items()})
+        _check_scale(self._shape, scale)
+        return Tensor({k: v / scale for k, v in self._reals().items()})
 
 
 # --------------------------------------------------------------------------------------

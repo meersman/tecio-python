@@ -1692,6 +1692,72 @@ class TestTecscaleRotate:
             tecio.Dataset(dst).zones[0].get_array("Y"), [1, 0], atol=1e-12
         )
 
+    @pytest.mark.parametrize("ext", [".plt", ".szplt"])
+    def test_components_shared_from_different_zones(
+        self, tmp_path: Path, ext: str
+    ) -> None:
+        """Zone C shares u from A and v from B: its vector is turned on its own."""
+        ds = tecio.Dataset()
+
+        def grid() -> dict[str, np.ndarray]:
+            return {"x": np.zeros(1), "y": np.zeros(1)}
+
+        a = ds.create_ordered_zone(
+            title="A", data={**grid(), "u": np.array([1.0]), "v": np.array([2.0])}
+        )
+        b = ds.create_ordered_zone(
+            title="B", data={**grid(), "u": np.array([3.0]), "v": np.array([4.0])}
+        )
+        ds.create_ordered_zone(
+            title="C", data={**grid(), "u": a.variables["u"], "v": b.variables["v"]}
+        )
+        ds.set_grid(x="x", y="y")
+        ds.set_vector("V", ["u", "v"])
+        src, dst = tmp_path / f"in{ext}", tmp_path / f"out{ext}"
+        ds.write(src)
+        assert tecscale(["--rotate", "-z", "90", "-o", str(dst), str(src)]) == 0
+        out = tecio.Dataset(dst)
+        got = [(z.get_array("u")[0], z.get_array("v")[0]) for z in out.zones]
+        np.testing.assert_allclose(got, [(-2, 1), (-4, 3), (-4, 1)], atol=1e-12)
+
+        # Scaled and rotated: zone C takes u scaled in A, v scaled in B
+        assert (
+            tecscale([
+                "-v",
+                "u",
+                "-s",
+                "2",
+                "-v",
+                "v",
+                "--offset",
+                "1",
+                "--rotate",
+                "-z",
+                "90",
+                "-o",
+                str(dst),
+                "-f",
+                str(src),
+            ])
+            == 0
+        )
+        out = tecio.Dataset(dst)
+        got = [(z.get_array("u")[0], z.get_array("v")[0]) for z in out.zones]
+        np.testing.assert_allclose(got, [(-3, 2), (-5, 6), (-5, 2)], atol=1e-12)
+
+    def test_2d_grid_out_of_plane(self, tmp_path: Path, capsys) -> None:
+        src = tmp_path / "plane.szplt"
+        ds = tecio.Dataset()
+        ds.create_ordered_zone(title="a", data={"x": np.ones(2), "y": np.zeros(2)})
+        ds.set_grid(x="x", y="y")
+        ds.write(src)
+        dst = tmp_path / "out.szplt"
+        assert tecscale(["--rotate", "-y", "90", "-o", str(dst), str(src)]) == 1
+        err = capsys.readouterr().err
+        assert "turns about z only" in err
+        assert "The file has no z coordinate" in err
+        assert not dst.exists()
+
     def test_one_zone_shared_from(self, tmp_path: Path) -> None:
         """Rotating the zone others share the grid from leaves theirs as it was."""
         src = tmp_path / "flow.plt"

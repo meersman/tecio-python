@@ -54,7 +54,7 @@ import math
 import warnings
 import weakref
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast, overload
 
@@ -101,7 +101,7 @@ from ._variable import (
     as_values,
     check_name,
 )
-from ._vectors import KINDS, Tensor, Vector
+from ._vectors import Tensor, Vector
 from ._writer import _as_cell_shape, _check_section_node_map, count_face_connections
 
 if TYPE_CHECKING:
@@ -1737,13 +1737,16 @@ class Zone:
         variable has in this zone, the one the shape of an array fits, and the
         nodes for a constant. Use :meth:`add_variable` to state it. Setting a
         variable equal to something gives this zone its own data, with a
-        :class:`~tecio.SharingWarning` if the data was shared.
+        :class:`~tecio.SharingWarning` if the data was shared. A component of a
+        vector or tensor stays at the location of the others, move them together
+        with :meth:`set_vector` or :meth:`set_tensor`.
 
         Raises:
             TypeError: If *values* is ``None``, use :meth:`set_passive`, or *key* is
                 not a name or an index.
-            ValueError: If the values do not fit the zone, or are passive for a
-                variable that has data.
+            ValueError: If the values do not fit the zone, are passive for a
+                variable that has data, or would put a component of a vector or
+                tensor at another location than the others.
         """
         if values is None:
             raise TypeError(NONE_MESSAGE)
@@ -1925,9 +1928,14 @@ class Zone:
                 components along its last axis.
             location: ``"nodal"`` or ``"cell"``, to state it.
 
+        All components get one value location. A constant, such as ``0`` for a
+        missing Z component, takes the location of the arrays. Nothing changes if a
+        component does not fit the zone.
+
         Raises:
-            ValueError: If the zone is not in a dataset, or the vector exists with
-                another number of components.
+            ValueError: If the zone is not in a dataset, the vector exists with
+                another number of components, or the components do not fit the zone
+                or are at different value locations.
 
         Example:
             >>> vel = zone.vector("Velocity")
@@ -2154,6 +2162,7 @@ class Zone:
             raise ValueError(
                 f"A {kind} belongs to a dataset, add zone {self._title!r} to one first."
             )
+        dataset._check_group_name(kind, name)
         names = self._group_names(kind, name)
         if names is not None and len(names) != len(labels):
             raise ValueError(
@@ -2161,27 +2170,106 @@ class Zone:
             )
         new = names is None
         if new:
-            names = tuple(f"{name}_{label}" for label in labels)
-            # Refuse before writing anything: a variable of another group is not
-            # overwritten
-            for var_name in names:
-                aux = dataset._var_aux.get(var_name, {})
-                for other, (other_key, _, _) in KINDS.items():
-                    held = aux.get(other_key)
-                    if held is not None:
-                        raise ValueError(
-                            f"Variable {var_name!r} is a component of {other} "
-                            f"{held!r}, unset it first with set_{other}({held!r}, "
-                            "None)."
-                        )
+            names = tuple(check_name(f"{name}_{label}") for label in labels)
         kind_location = None if location is None else as_value_location(location)
-        for var_name, component in zip(names, components, strict=True):
-            if var_name in self.variables:
-                self._set_values(self.variables[var_name], component, kind_location)
-            else:
-                self.add_variable(var_name, component, location=kind_location)
+        plan = self._plan_group(kind, name, names, components, kind_location)
+        by_label = dict(zip(labels, names, strict=True))
         if new:
-            dataset._set_group(kind, name, dict(zip(labels, names, strict=True)))
+            # The dataset as it will be: the components of another group are not
+            # taken, and the other zones hold them at one location. An existing
+            # group changes in this zone only, which the plan checked
+            dataset._check_group(
+                kind, name, by_label, planned=(self, plan.values[names[0]][1])
+            )
+        # Everything is checked, nothing has changed so far
+        replaced = []
+        for var_name in names:
+            if var_name not in self.variables:
+                dataset._append_variable(var_name)
+                continue
+            var = self.variables[var_name]
+            old = var._values
+            if old is not None and plan.values[var_name][0] is not old:
+                replaced.append((
+                    var,
+                    [z for z in var._sharing_zones() if z is not self],
+                ))
+        self._commit(plan)
+        for var, others in replaced:
+            self._warn_unshared(var, others)
+        if new:
+            dataset._commit_group(kind, name, by_label)
+
+    def _plan_group(
+        self,
+        kind: str,
+        name: str,
+        names: Sequence[str],
+        components: Sequence[Any],
+        location: ValueLocation | None,
+    ) -> _Plan:
+        """Check the *components* of a group against this zone, changing nothing.
+
+        All components get one value location: the one asked for, else the one of
+        located arrays, else the one the variables have in this zone, else the one the
+        shapes fit. A constant takes the location of the arrays.
+
+        Returns:
+            The plan to store the components with :meth:`_commit`.
+
+        Raises:
+            ValueError: If a component does not fit the zone, or the components are
+                at different value locations.
+        """
+        items = {
+            var_name: self._prepare(var_name, component, location)
+            for var_name, component in zip(names, components, strict=True)
+        }
+
+        def mixed(found: Mapping[str, ValueLocation]) -> str:
+            where = ", ".join(f"{n} {loc.name.lower()}" for n, loc in found.items())
+            return (
+                f"The components of the {kind} {name!r} must be at one value location "
+                f"in zone {self._title!r}, got {where}."
+            )
+
+        def located(found: Mapping[str, ValueLocation]) -> dict[str, _Item]:
+            loc = next(iter(found.values()))
+            return {
+                n: item if item.location is not None else replace(item, location=loc)
+                for n, item in items.items()
+            }
+
+        stated = {n: item.location for n, item in items.items() if item.location}
+        if len(set(stated.values())) > 1:
+            raise ValueError(mixed(stated))
+        if not stated:
+            held = {
+                n: var._location
+                for n in names
+                if n in self.variables
+                and (var := self.variables[n])._values is not None
+            }
+            if len(set(held.values())) == 1:
+                stated = held
+        if stated:
+            items = located(stated)
+        plan = self._plan_values(items)
+        found = {n: plan.values[n][1] for n in names}
+        if len(set(found.values())) > 1:
+            arrays = {n: loc for n, loc in found.items() if np.ndim(items[n].array)}
+            if len(set(arrays.values())) != 1:
+                raise ValueError(mixed(found))
+            # Constants fill the location of the arrays
+            items = located(arrays)
+            plan = self._plan_values(items)
+        loc = plan.values[names[0]][1]
+        dataset = self.dataset
+        if loc is ValueLocation.CELL_CENTERED and dataset is not None:
+            grid = [n for n in names if n in dataset.grid]
+            if grid:
+                raise ValueError(f"Grid variable {grid[0]!r} must stay nodal.")
+        return plan
 
     def set_passive(self, variables: Iterable[int | str] | int | str) -> None:
         """Make variables passive in this zone, the only way to drop their data.
@@ -2277,16 +2365,22 @@ class Zone:
         values: npt.ArrayLike | Variable | PassiveVariable,
         location: ValueLocation | None,
         dtype: npt.DTypeLike | None = None,
+        *,
+        check_group: bool = True,
     ) -> None:
         """Assign *values* to *var* after checking them against this zone.
 
         The location is the one asked for, else the one a located array carries,
         else the one *var* has here, else the one the shape fits.
 
+        A component of a vector or tensor keeps the location of the other
+        components, unless *check_group* is false: files are read as they are.
+
         Raises:
             TypeError: If *values* is ``None``.
-            ValueError: If the values do not fit, or are passive for a variable that
-                has data.
+            ValueError: If the values do not fit, are passive for a variable that has
+                data, or would put a component of a vector or tensor at another
+                location than the rest.
         """
         if values is None:
             raise TypeError(NONE_MESSAGE)
@@ -2320,20 +2414,31 @@ class Zone:
             and var._name in dataset.grid
         ):
             raise ValueError(f"Grid variable {var._name!r} must stay nodal.")
+        if check_group and dataset is not None:
+            mismatch = dataset._component_mismatch(self, var._name, kind)
+            if mismatch:
+                raise ValueError(mismatch)
         others = []
         if old is not None and array is not old:
             others = [z for z in var._sharing_zones() if z is not self]
         self._commit(plan)
-        if others:
-            titles = ", ".join(repr(z._title) for z in others[:_TITLES])
-            if len(others) > _TITLES:
-                titles += f" and {len(others) - _TITLES} more"
-            warnings.warn(
-                f"Variable {var._name!r} of zone {self._title!r} no longer shares "
-                f"its data with zone(s) {titles}.",
-                SharingWarning,
-                stacklevel=3,
-            )
+        self._warn_unshared(var, others)
+
+    def _warn_unshared(
+        self, var: Variable, others: Sequence[Zone], stacklevel: int = 4
+    ) -> None:
+        """Warn that *var* of this zone no longer shares its data with *others*."""
+        if not others:
+            return
+        titles = ", ".join(repr(z._title) for z in others[:_TITLES])
+        if len(others) > _TITLES:
+            titles += f" and {len(others) - _TITLES} more"
+        warnings.warn(
+            f"Variable {var._name!r} of zone {self._title!r} no longer shares "
+            f"its data with zone(s) {titles}.",
+            SharingWarning,
+            stacklevel=stacklevel,
+        )
 
     def _targets(
         self, dims: tuple[int, int, int] | None

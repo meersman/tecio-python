@@ -138,7 +138,31 @@ tecio.euler_matrix("ZYX", [30, 10, 5])  # yaw, pitch, roll: about turned axes
 ```
 
 `rotate` refuses a matrix that is not a rotation: a reflection would turn
-pseudovectors, such as vorticity, the wrong way. The `tecscale --rotate`
+pseudovectors, such as vorticity, the wrong way.
+
+The grid and the vectors need not have the same dimension. A 2-D grid of `x`
+and `y` with a 3-D velocity `u`, `v`, `w` is common in CFD: the grid turns in
+its plane, about z, and the velocity turns with the 3-D rotation, so `w` stays
+as it is. A rotation that would take the grid out of its plane, about x for
+example, is refused: add the coordinate first, and the grid is 3-D.
+
+```python
+for zone in ds.zones:
+    zone["z"] = 0.0
+ds.set_grid(x="x", y="y", z="z")
+ds.rotate(tecio.rotation_matrix(90, "y"))  # the x-y plane becomes the y-z plane
+```
+
+A 2-D vector needs its Z component in the same way, the error says how. A 2-D vector or tensor lies in the plane of a 2-D grid
+(the x-z plane for a grid of `x` and `z`), and in the x-y plane of a 3-D grid.
+
+```python
+ds.set_grid(x="x", y="y")
+ds.set_vector("Velocity", ["u", "v", "w"])
+ds.rotate(tecio.rotation_matrix(30, "z"))  # or the 2 x 2 tecio.rotation_matrix(30)
+```
+
+The `tecscale --rotate`
 console script rotates a file in the same way, zone by zone, with the steps as
 flags: `tecscale --rotate -Z 30 -Y 10 -X 5 flow.szplt` is the second rotation
 above.

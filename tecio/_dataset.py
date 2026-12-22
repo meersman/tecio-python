@@ -122,12 +122,14 @@ from ._vectors import (
     ComponentWarning,
     Tensor,
     Vector,
-    check_rotation,
     component_order,
     find_groups,
     group_labels,
     name_candidates,
     partial_groups,
+    plane_axes,
+    restrict_rotation,
+    space_rotation,
     strip_unit,
 )
 from ._writer import EmptyZoneWarning, TecplotWriter, poly_face_kwargs
@@ -538,7 +540,9 @@ class _DatasetZones(ZoneList[Zone]):
 
     def __setitem__(self, index: int, zone: Zone) -> None:
         """Replace the zone at *index*, the replaced zone leaves the dataset."""
-        self._dataset._replace_zone(_as_index(index, len(self._items), "zone"), zone)
+        position = _as_index(index, len(self._items), "zone")
+        self._dataset._check_new_zone(zone, replacing=position)
+        self._dataset._replace_zone(position, zone)
 
     def __delitem__(self, key: int | str | slice) -> None:
         """Remove the zone at an index, the zones of a slice, or of a title."""
@@ -1250,7 +1254,7 @@ class Dataset:
                         f"Variable {var._name!r} is in the GRID file and in the "
                         "SOLUTION file."
                     )
-                target._set_values(mine, var._values, var._location)
+                target._set_values(mine, var._values, var._location, check_group=False)
                 if states and states.get(var._name) is not None:
                     set_state(mine._values, states[var._name])
 
@@ -1829,6 +1833,10 @@ class Dataset:
         Returns:
             The zone of this dataset, *zone* itself unless it was copied or belonged
             to a dataset.
+
+        Raises:
+            ValueError: If the zone holds the components of a vector or tensor of the
+                dataset at different value locations.
         """
         if copy and isinstance(zone, Zone):
             zone = zone.copy(deep=True)
@@ -1836,6 +1844,7 @@ class Dataset:
             # Inserting at the end is allowed, as for a list
             count = len(self._zones)
             index = count if index == count else _as_index(index, count, "zone")
+        self._check_new_zone(zone)
         return self._attach(zone, index)
 
     def _create_zone(
@@ -1852,7 +1861,9 @@ class Dataset:
         """
         if title is None:
             title = f"Zone {len(self._zones) + 1}"
-        return self._attach(Zone(title, zone_type, data, **options))
+        zone = Zone(title, zone_type, data, **options)
+        self._check_new_zone(zone)
+        return self._attach(zone)
 
     @staticmethod
     def _creation_type(
@@ -2276,7 +2287,9 @@ class Dataset:
 
         Raises:
             ValueError: If the variable has data in a zone chosen, if both *values*
-                and *func* are given, or if a result does not fit its zone.
+                and *func* are given, if a result does not fit its zone, or would put
+                a component of a vector or tensor at another location than the
+                others.
             TypeError: If *func* returns ``None``.
 
         Example:
@@ -2346,6 +2359,10 @@ class Dataset:
             array, kind = plan.values[name]
             if kind is ValueLocation.CELL_CENTERED and name in grid:
                 raise ValueError(f"Grid variable {name!r} must stay nodal.")
+            if exists:
+                mismatch = self._component_mismatch(zone, name, kind)
+                if mismatch:
+                    raise ValueError(mismatch)
             # One array given to several zones is shared, so they need one shape
             dims = plan.dims or zone._dims
             if dims is not None and array.ndim:
@@ -2523,6 +2540,10 @@ class Dataset:
         """
         self._set_reference_variables({"x": x, "y": y, "z": z})
 
+    def _grid_axes(self) -> tuple[int, ...]:
+        """Return the axes of the grid variables, 0-based: ``(0, 2)`` for x and z."""
+        return tuple(i for i, k in enumerate(GRID_VARIABLES) if k in self._ref_vars)
+
     @property
     def grid(self) -> tuple[str, ...]:
         """Names of the grid variables set with :meth:`set_grid`, in X, Y, Z order."""
@@ -2609,7 +2630,8 @@ class Dataset:
 
         Raises:
             ValueError: If the number of components is not 2 or 3, a variable is
-                listed twice, or is a component of another vector or tensor.
+                listed twice, or is a component of another vector or tensor, or the
+                variables are at different value locations in a zone.
             KeyError: If a variable is not in the dataset.
 
         Example:
@@ -2814,12 +2836,36 @@ class Dataset:
             TypeError: If *name* is not a string or *components* a single variable.
             ValueError: As :meth:`set_vector`.
         """
-        if not isinstance(name, str) or not name.strip():
-            raise TypeError(f"A {kind} name is a non-empty string, got {name!r}.")
-        name_key, label_key, size_key = KINDS[kind]
+        self._check_group_name(kind, name)
         if components is None:
             self._drop_group(kind, name)
             return
+        names = self._resolve_group(kind, components)
+        self._check_group(kind, name, names)
+        self._commit_group(kind, name, names)
+
+    @staticmethod
+    def _check_group_name(kind: str, name: object) -> None:
+        """Check the name of a vector or tensor.
+
+        Raises:
+            TypeError: If it is not a non-empty string.
+        """
+        if not isinstance(name, str) or not name.strip():
+            raise TypeError(f"A {kind} name is a non-empty string, got {name!r}.")
+
+    def _resolve_group(
+        self,
+        kind: str,
+        components: Sequence[int | str] | Mapping[str, int | str],
+    ) -> dict[str, str]:
+        """Return the variables *components* of a *kind* group by label.
+
+        Raises:
+            TypeError: If *components* is a single variable.
+            ValueError: If the labels do not make a whole group.
+            KeyError: If a variable is not in the dataset.
+        """
         if isinstance(components, Mapping):
             pairs = {str(k).strip().upper(): v for k, v in components.items()}
             if component_order(kind, pairs) is None:
@@ -2835,9 +2881,32 @@ class Dataset:
         else:
             items = list(components)
             pairs = dict(zip(group_labels(kind, len(items)), items, strict=True))
-        names = {
+        return {
             label: self._var_names[self._var_index(var)] for label, var in pairs.items()
         }
+
+    def _check_group(
+        self,
+        kind: str,
+        name: str,
+        names: Mapping[str, str],
+        planned: tuple[Zone, ValueLocation] | None = None,
+    ) -> None:
+        """Check that variables *names*, by label, can be the *kind* group *name*.
+
+        Changes nothing. Variables that do not exist yet are passive in every zone.
+
+        Args:
+            kind: ``"vector"`` or ``"tensor"``.
+            name: Name of the group.
+            names: The component variables by label.
+            planned: A zone about to get all components at one location, checked as
+                it will be.
+
+        Raises:
+            ValueError: If a variable is listed twice, belongs to another group, or
+                the components are at different value locations in a zone.
+        """
         if len(set(names.values())) != len(names):
             raise ValueError(
                 f"A variable is listed more than once for {kind} {name!r}."
@@ -2851,12 +2920,138 @@ class Dataset:
                         f"Variable {var!r} is a component of {other} {held!r}, unset "
                         f"it first with set_{other}({held!r}, None)."
                     )
+        positions = [
+            self._var_pos[var] for var in names.values() if var in self._var_pos
+        ]
+        for zone in self._zones:
+            if planned is not None and zone is planned[0]:
+                continue
+            problem = _mixed_locations(kind, name, zone, positions)
+            if problem:
+                raise ValueError(problem)
+
+    def _commit_group(self, kind: str, name: str, names: Mapping[str, str]) -> None:
+        """Make variables *names*, by label, the *kind* group *name*."""
+        name_key, label_key, size_key = KINDS[kind]
         self._drop_group(kind, name)
         for label, var in names.items():
             aux = self._var_auxdata(var)
             aux[name_key] = name
             aux[label_key] = label
             aux[size_key] = str(len(names))
+
+    def _groups_of(self, name: str) -> list[tuple[str, str, tuple[str, ...]]]:
+        """Return the whole vectors and tensors that variable *name* is a component of.
+
+        A group the dataset holds in part is not one: its variables are scalars.
+
+        Returns:
+            ``(kind, group, component names)`` of each.
+        """
+        aux = self._var_aux.get(name)
+        if not aux or not any(keys[0] in aux for keys in KINDS.values()):
+            return []
+        return [
+            (kind, group, names)
+            for kind, found in (("vector", self.vectors), ("tensor", self.tensors))
+            for group, names in found.items()
+            if name in names
+        ]
+
+    def _component_mismatch(
+        self, zone: Zone, name: str, location: ValueLocation
+    ) -> str | None:
+        """Return why variable *name* cannot take *location* in *zone*, if it cannot.
+
+        A component of a vector or tensor stays at the location of the other
+        components that have data in the zone.
+        """
+        for kind, group, names in self._groups_of(name):
+            for other in names:
+                if other == name:
+                    continue
+                var = zone._vars[self._var_pos[other]]
+                if var._values is not None and var._location is not location:
+                    return (
+                        f"Variable {name!r} is a component of {kind} {group!r}, whose "
+                        f"component {other!r} is {var._location.name.lower()} in zone "
+                        f"{zone.title!r}. Assign the whole {kind} with "
+                        f"zone.set_{kind}({group!r}, ...) to change its value location."
+                    )
+        return None
+
+    def _check_new_zone(self, zone: Zone, replacing: int | None = None) -> None:
+        """Check that adding *zone* leaves each vector and tensor at one location.
+
+        The check is against the dataset as it will be: the variables the zone adds,
+        and the vectors and tensors its variable auxiliary data adds, as
+        :meth:`_attach` merges them. A vector or tensor the dataset has already is
+        checked in *zone* only; a new one in the other zones too, but the zone at
+        index *replacing*, which leaves. Reading a file does not check: a file
+        written elsewhere can be loaded and repaired.
+
+        Raises:
+            ValueError: If the components of a vector or tensor would be at different
+                value locations in a zone.
+        """
+        if not isinstance(zone, Zone):
+            return
+        held = {var._name: var for var in zone._vars if var._values is not None}
+        source = zone.dataset
+        incoming = zone._var_aux if source is None else source._var_aux
+        brought = {
+            var._name: items
+            for var in zone._vars
+            # Any group item: a component label or a size can complete a group too
+            if (items := incoming.get(var._name))
+            and any(key in items for keys in KINDS.values() for key in keys)
+        }
+        names = list(self._var_names)
+        prospective: dict[str, dict[str, tuple[str, ...]]] = {}
+        if brought:
+            # The zone may add vectors and tensors: find them as _attach merges
+            names += [name for name in held if name not in self._var_pos]
+            aux: dict[str, Mapping[str, str]] = {}
+            for name in names:
+                merged = dict(self._var_aux.get(name, {}))
+                for key, value in brought.get(name, {}).items():
+                    merged.setdefault(key, value)
+                aux[name] = merged
+            for kind in KINDS:
+                prospective[kind] = find_groups(kind, names, aux)[0]
+
+        def check(title: str, located: Mapping[str, ValueLocation]) -> None:
+            if len(set(located.values())) > 1:
+                where = ", ".join(
+                    f"{n} {loc.name.lower()}" for n, loc in located.items()
+                )
+                raise ValueError(
+                    f"The components of {kind} {group!r} must be at one value "
+                    f"location in each zone, zone {title!r} has {where}."
+                )
+
+        for kind, current in (("vector", self.vectors), ("tensor", self.tensors)):
+            for group, components in prospective.get(kind, current).items():
+                check(
+                    zone.title, {n: held[n]._location for n in components if n in held}
+                )
+                if current.get(group) == components:
+                    continue
+                # A new or changed group: the other zones hold it too
+                positions = [
+                    (n, self._var_pos[n]) for n in components if n in self._var_pos
+                ]
+                for index, other in enumerate(self._zones):
+                    if index == replacing:
+                        continue
+                    check(
+                        other.title,
+                        {
+                            n: other._vars[i]._location
+                            for n, i in positions
+                            if other._vars[i]._values is not None
+                        },
+                    )
 
     def _drop_group(self, kind: str, name: str) -> None:
         """Remove the auxiliary data that makes variables components of *name*."""
@@ -2895,17 +3090,24 @@ class Dataset:
         place. Rotated arrays keep the floating-point type of the data, and the
         nondimensional state.
 
+        The number of components of a vector or tensor need not be the number of
+        grid variables: a 3-D velocity on a 2-D grid turns with the 3-D rotation
+        about the normal of the grid. A 2-D vector or tensor lies in the plane of a
+        2-D grid, and in the x-y plane of a 3-D one.
+
         Args:
-            matrix: A rotation matrix of the dimension of the grid, see
-                :func:`tecio.rotation_matrix` and :func:`tecio.euler_matrix`. A
-                3-D rotation about z turns a 2-D grid.
+            matrix: A ``3 x 3`` rotation matrix, see :func:`tecio.rotation_matrix`
+                and :func:`tecio.euler_matrix`, or a ``2 x 2`` one for a 2-D grid.
+                A 2-D grid, and a 2-D vector or tensor, turn in their plane only:
+                about z for a grid of x and y.
             origin: Point the grid turns about, the origin by default.
             zones: Zones to rotate, 0-based indices or titles. Defaults to all.
 
         Raises:
             ValueError: If *matrix* is not a rotation (a reflection, say), the
-                dataset has no grid, a vector or tensor has another
-                dimension than the grid or shares a variable with it in part, or the
+                dataset has no grid, the matrix turns a 2-D grid, vector or tensor
+                out of its plane, a vector or tensor shares a variable with the grid
+                or another one in part, or the
                 components of one are not all passive or all with data in a zone, at
                 one value location, and in one nondimensional state. Nothing is
                 changed then.
@@ -2917,23 +3119,55 @@ class Dataset:
         n = len(grid)
         if n not in (2, 3):
             raise ValueError("rotate() needs a 2-D or 3-D grid, see set_grid().")
-        r = check_rotation(matrix, n)
+        axes = self._grid_axes()
+        space = space_rotation(matrix, axes)
         center = None
         if origin is not None:
             center = np.asarray(origin, dtype=np.float64)
             if center.shape != (n,):
                 raise ValueError(f"origin needs {n} coordinates, got {origin!r}.")
-        groups: list[tuple[str, tuple[str, ...]]] = [("grid", grid)]
+        coords = ", ".join(
+            f"{k}={self._ref_vars[k]!r}" for k in GRID_VARIABLES if k in self._ref_vars
+        )
+        groups: list[tuple[str, tuple[str, ...], npt.NDArray[np.float64]]] = [
+            (
+                "grid",
+                grid,
+                restrict_rotation(
+                    space,
+                    axes,
+                    "the grid",
+                    "To turn it out of its plane, add the coordinate first: "
+                    "zone['{axis}'] = 0.0 in every zone, then "
+                    f"ds.set_grid({coords}, {{axis}}='{{axis}}').",
+                ),
+            )
+        ]
         taken = set(grid)
         for kind, found in (("vector", self.vectors), ("tensor", self.tensors)):
             for group, names in found.items():
                 dim = len(names) if kind == "vector" else (2 if len(names) < 6 else 3)
                 if names == grid:
                     continue  # a position vector turns with the grid
-                if dim != n:
-                    raise ValueError(
-                        f"The {kind} {group!r} is {dim}-D and the grid {n}-D."
+                plane = plane_axes(dim, axes)
+                if kind == "vector":
+                    # The components of the 3-D vector, a new one for the missing axis
+                    (missing,) = {0, 1, 2} - set(plane) if dim == 2 else {0}
+                    parts = [repr(n) for n in names]
+                    parts.insert(missing, f"'{group}_{{AXIS}}'")
+                    hint = (
+                        "To turn it out of its plane, make it 3-D first: "
+                        f"zone['{group}_{{AXIS}}'] = 0.0 in every zone, then "
+                        f"ds.set_vector({group!r}, [{', '.join(parts)}])."
                     )
+                else:
+                    hint = (
+                        "To turn it out of its plane, make it 3-D first with the "
+                        "components for {axis} and set_tensor()."
+                    )
+                r = restrict_rotation(
+                    space, plane, f"the {dim}-D {kind} {group!r}", hint
+                )
                 if taken & set(names):
                     raise ValueError(
                         f"The {kind} {group!r} shares variables "
@@ -2941,11 +3175,13 @@ class Dataset:
                         f"vector or tensor."
                     )
                 taken |= set(names)
-                groups.append((kind, names))
+                groups.append((kind, names, r))
 
-        plans: list[tuple[str, list[Variable], list[npt.NDArray[Any]]]] = []
+        plans: list[
+            tuple[str, npt.NDArray[np.float64], list[Variable], list[npt.NDArray[Any]]]
+        ] = []
         for zone in (self._zones[i] for i in self._zone_indices(zones)):
-            for kind, names in groups:
+            for kind, names, r in groups:
                 variables = [zone._vars[self._var_pos[name]] for name in names]
                 values = [var._values for var in variables]
                 if all(v is None for v in values):
@@ -2965,11 +3201,18 @@ class Dataset:
                         f"The components of the {label} are not in one "
                         f"nondimensional state in zone {zone.title!r}."
                     )
-                plans.append((kind, variables, cast("list[npt.NDArray[Any]]", values)))
+                plans.append((
+                    kind,
+                    r,
+                    variables,
+                    cast("list[npt.NDArray[Any]]", values),
+                ))
 
-        done: dict[tuple[int, ...], list[npt.NDArray[Any]]] = {}
-        for kind, variables, values in plans:
-            key = tuple(id(v) for v in values)
+        # Arrays shared between zones turn once. The grid turns about the origin and
+        # the rest does not, so the same arrays as a grid and as a vector differ
+        done: dict[tuple[Any, ...], list[npt.NDArray[Any]]] = {}
+        for kind, r, variables, values in plans:
+            key = (kind, *(id(v) for v in values))
             rotated = done.get(key)
             if rotated is None:
                 about = center if kind == "grid" else None
@@ -4269,8 +4512,10 @@ class Dataset:
 
         Every zone is checked with :meth:`Zone.validate`. The dataset itself checks
         what no single zone can see: zones that share an array must have the same
-        dimensions and value location, grid variables must be nodal, and a variable
-        must be in one nondimensional state in the zones checked. The arrays are not
+        dimensions and value location, grid variables must be nodal, the components
+        of a vector or tensor checked whole must be at one value location in each
+        zone, and a variable must be in one nondimensional state in the zones
+        checked. The arrays are not
         scanned, apart from the integers of a *format* check. A zone needs nodal
         variables to be plotted on its own, unless :attr:`file_type` is
         :attr:`~tecio.FileType.SOLUTION`.
@@ -4447,6 +4692,22 @@ class Dataset:
             problems.extend(
                 zone._problems([zone._vars[i] for i in indices], fmt, precision)
             )
+        # A vector or tensor written whole has its components at one location; one
+        # written in part is written as scalars
+        chosen = set(indices)
+        for kind, found in (("vector", self.vectors), ("tensor", self.tensors)):
+            for group, names in found.items():
+                positions = [self._var_pos[name] for name in names]
+                if not chosen.issuperset(positions):
+                    continue
+                for zone in zones:
+                    problem = _mixed_locations(kind, group, zone, positions)
+                    if problem:
+                        problems.append(
+                            f"{problem} Assign it with zone.set_{kind}(), or unset "
+                            f"it with ds.set_{kind}({group!r}, None) to write its "
+                            "components as scalars."
+                        )
         grid = {self._var_pos[name] for name in self.grid if name in self._var_pos}
         for i in indices:
             holders: dict[int, Zone] = {}
@@ -4846,6 +5107,24 @@ class Dataset:
                 **faces,
                 **common,
             )
+
+
+def _mixed_locations(
+    kind: str, name: str, zone: Zone, positions: Sequence[int]
+) -> str | None:
+    """Return why the components *positions* of a group mix locations in *zone*."""
+    located = {
+        var._name: var._location
+        for var in (zone._vars[i] for i in positions)
+        if var._values is not None
+    }
+    if len(set(located.values())) < 2:
+        return None
+    where = ", ".join(f"{var} {loc.name.lower()}" for var, loc in located.items())
+    return (
+        f"The components of {kind} {name!r} must be at one value location in each "
+        f"zone, zone {zone.title!r} has {where}."
+    )
 
 
 def _rotated(
