@@ -409,7 +409,10 @@ class TecplotSzlFEZoneReader(TecplotFEZoneReader):
         shared = self.shared_connectivity
         return shared if shared is not None else self.zone_index
 
-    def _load_node_map(self) -> npt.NDArray[np.int64]:
+    def _load_node_map(self) -> npt.NDArray[np.int64] | None:
+        if libtecio.tec_file_get_type(self._handle) is FileType.SOLUTION:
+            # The GRID file holds the connectivity, asking for it here crashes TecIO
+            return None
         connectivity_zone_num = self._connectivity_zone() + 1
         if libtecio.is_64bit(self._handle, self.zone_index + 1):
             raw = libtecio.tec_zone_node_map_get_64(
@@ -418,16 +421,18 @@ class TecplotSzlFEZoneReader(TecplotFEZoneReader):
                 self.num_elements,
                 self.nodes_per_cell,
             )
-        else:
-            raw = libtecio.tec_zone_node_map_get(
-                self._handle,
-                connectivity_zone_num,
-                self.num_elements,
-                self.nodes_per_cell,
-            ).astype(np.int64)
-        # Node numbers from the C library are 1-based; convert to 0-based indices
-        # that point directly into the corresponding coordinate array.
-        return raw - 1
+            # Node numbers from the C library are 1-based; convert to 0-based indices
+            # that point directly into the corresponding coordinate array, in place.
+            raw -= 1
+            return raw
+        raw32 = libtecio.tec_zone_node_map_get(
+            self._handle,
+            connectivity_zone_num,
+            self.num_elements,
+            self.nodes_per_cell,
+        )
+        # One int64 copy, 0-based
+        return np.subtract(raw32, 1, dtype=np.int64)
 
     def _load_face_neighbor_meta(
         self,

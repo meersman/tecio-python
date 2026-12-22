@@ -114,7 +114,7 @@ from ._reference import (
 )
 from ._szl_write import TecplotSzlWriter
 from ._utils import public_dir
-from ._validate import check_format, check_precision, finish
+from ._validate import check_format, check_precision, file_precision, finish
 from ._variable import Variable, as_value_location, check_name
 from ._varmeta import LABEL_KEY, UNITS_KEY, VariableMeta
 from ._writer import EmptyZoneWarning, TecplotWriter, poly_face_kwargs
@@ -127,6 +127,7 @@ from ._zone import (
     NodeMap,
     SectionMaps,
     Zone,
+    _as_sizes,
     _cell_dims,
     _Plan,
     as_zone_type,
@@ -369,14 +370,17 @@ def _read_zones(
     zone_indices: Sequence[int],
     var_indices: Sequence[int],
     names: Sequence[str],
+    connectivity: bool = True,
 ) -> list[Zone]:
     """Return the selected zones of a file, read into memory.
 
     Shared variables and connectivity are read once and referenced by every zone
-    sharing them, also when the zone they are shared from is not selected.
+    sharing them, also when the zone they are shared from is not selected. Without
+    *connectivity*, as for a SOLUTION file, whose GRID file holds it, the zones only
+    get their sizes.
     """
     arrays: dict[tuple[int, int], npt.NDArray[Any]] = {}
-    connectivity: dict[int, Connectivity] = {}
+    read: dict[int, Connectivity] = {}
     uids: list[object | None] = [None] * len(zones)
     loaded: list[Zone] = []
     for index in zone_indices:
@@ -391,11 +395,22 @@ def _read_zones(
         )
         if isinstance(source, TecplotOrderedZoneReader):
             zone._dims = source.dimensions
+        elif not connectivity:
+            sized = cast(
+                "TecplotFEZoneReader | TecplotFEMixedZoneReader | TecplotPolyZoneReader",
+                source,
+            )
+            zone._sizes = _as_sizes(
+                sized.zone_type,
+                sized.num_nodes,
+                sized.num_elements,
+                getattr(sized, "num_faces", None),
+            )
         else:
             owner = _connectivity_owner(zones, index)
-            conn = connectivity.get(owner)
+            conn = read.get(owner)
             if conn is None:
-                conn = connectivity[owner] = _read_connectivity(zones[owner])
+                conn = read[owner] = _read_connectivity(zones[owner])
             zone._conn = conn
 
         ref = weakref.ref(zone)
@@ -419,7 +434,7 @@ def _read_zones(
 
     # Zones named by cross-zone connectivity are positions in this file
     frame = tuple(uids)
-    for conn in connectivity.values():
+    for conn in read.values():
         if (isinstance(conn, NodeMap) and conn.face_neighbor_mode in GLOBAL_MODES) or (
             isinstance(conn, FaceMap) and conn.boundary_connection_zones is not None
         ):
@@ -1436,7 +1451,15 @@ class Dataset:
             len(file_names),
             options.reference,
         )
-        read = list(_read_zones(file_zones, zone_indices, var_indices, names))
+        read = list(
+            _read_zones(
+                file_zones,
+                zone_indices,
+                var_indices,
+                names,
+                connectivity=reader.file_type is not FileType.SOLUTION,
+            )
+        )
         self._attach_all(read, options, states if options.reference else None)
 
     def _load_dataset(
@@ -3458,7 +3481,7 @@ class Dataset:
         zones: Sequence[Zone],
         var_indices: Sequence[int],
         fmt: str | None,
-        precision: DataType,
+        precision: DataType | None,
         face_connections: bool | None,
         skip_empty_zones: bool,
     ) -> tuple[list[str], list[Zone], int]:
@@ -3576,7 +3599,7 @@ class Dataset:
             )
         selected = [self._zones[i] for i in self._zone_indices(zones)]
         fmt = check_format(_validated_ext(Path(path)))
-        precision = check_precision(options.get("precision", DataType.DOUBLE))
+        precision = check_precision(options.get("precision"))
         problems, written, repeated = self._split_check(
             selected, var_indices, fmt, precision, face_connections, skip_empty_zones
         )
@@ -3770,7 +3793,7 @@ class Dataset:
         zones: ZoneKeys = None,
         variables: VariableKeys = None,
         format: str | None = None,  # noqa: A002
-        precision: DataType | str = DataType.DOUBLE,
+        precision: DataType | str | None = None,
         writable: bool = False,
         grid: str | os.PathLike | bool = True,
         face_connections: bool | None = None,
@@ -3802,7 +3825,9 @@ class Dataset:
                 and the zone types its writer refuses (poly zones in SZPLT, FEMIXED
                 zones in PLT and DAT). Whether data can be written depends on the
                 format, so without it only what holds for every format is checked.
-            precision: Storage precision of PLT files, ``"single"`` or ``"double"``.
+            precision: Storage precision of PLT and DAT files, ``"single"`` or
+                ``"double"``. By default the narrowest that holds the variables
+                checked exactly, as :meth:`Dataset.write` chooses it.
             writable: Also check what :meth:`write` checks: there are variables and
                 data to write, every zone written has data of its own, a variable is
                 in one nondimensional state in the zones written, and the writer
@@ -3870,7 +3895,7 @@ class Dataset:
         zones: Sequence[Zone],
         var_indices: Sequence[int],
         fmt: str | None,
-        precision: DataType,
+        precision: DataType | None,
         face_connections: bool | None,
         skip_empty_zones: bool,
         branch: bool = False,
@@ -3916,6 +3941,27 @@ class Dataset:
         return problems, plans, skipped
 
     @staticmethod
+    def _precision(
+        zones: Sequence[Zone],
+        indices: Sequence[int],
+        fmt: str | None,
+        precision: DataType | None,
+    ) -> DataType:
+        """Return *precision*, or the narrowest that holds *indices* of *zones* exactly.
+
+        See :func:`~tecio._validate.file_precision`.
+        """
+        if precision is not None:
+            return precision
+        dtypes = (
+            values.dtype
+            for zone in zones
+            for i in indices
+            if (values := zone._vars[i]._values) is not None
+        )
+        return file_precision(dtypes, fmt)
+
+    @staticmethod
     def _format_problems(zones: Sequence[Zone], fmt: str | None) -> list[str]:
         """Return the zones of which the writers of format *fmt* cannot write the type."""
         found = (zone._format_problem(fmt) for zone in zones)
@@ -3926,9 +3972,10 @@ class Dataset:
         zones: Sequence[Zone],
         indices: Sequence[int],
         fmt: str | None,
-        precision: DataType,
+        precision: DataType | None,
     ) -> list[str]:
         """Return what is inconsistent in the variables *indices* of *zones*."""
+        precision = self._precision(zones, indices, fmt, precision)
         problems: list[str] = []
         for zone in zones:
             problems.extend(
@@ -4021,7 +4068,12 @@ class Dataset:
                 warning class is raised, for example :class:`~tecio.SharingWarning`.
                 Warnings are filtered for the whole process while writing, so do not
                 write from several threads at once with it.
-            **options: Further arguments of the writer, such as ``precision``.
+            **options: Further arguments of the writer. ``precision``, ``"single"``
+                or ``"double"``, sets the one precision of a PLT file, and of the
+                floating-point variables of a DAT file. By default it is the
+                narrowest that holds every variable written exactly: single when
+                the arrays are float32, or for PLT integers of 16 bits or fewer,
+                double otherwise. SZPLT files store each variable at its own type.
 
         Raises:
             ValueError: If there is nothing to write: no variables, or no zone with
@@ -4119,7 +4171,12 @@ class Dataset:
         # Nothing is created until every zone is known to be writable
         target = Path(path)
         fmt = check_format(_validated_ext(target))
-        precision = check_precision(options.get("precision", DataType.DOUBLE))
+        precision = self._precision(
+            selected, var_indices, fmt, check_precision(options.get("precision"))
+        )
+        if fmt in ("plt", "dat"):
+            # One precision for the file, the narrowest unless one was given
+            options = {**options, "precision": precision}
         out_type = self._file_type if file_type is None else file_type
         limits = self._format_problems(selected, fmt)
         if limits:

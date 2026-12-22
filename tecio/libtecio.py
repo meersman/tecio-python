@@ -1733,17 +1733,14 @@ def tec_zone_node_map_get_64(
     """
     assert lib is not None  # narrowed: @requires_symbol already checked
     size_of_array = num_elements * nodes_per_cell
-    nodemap = (ctypes.c_int64 * size_of_array)()
+    nodemap = np.empty(size_of_array, dtype=np.int64)
 
     ret = lib.tecZoneNodeMapGet64(
         handle,
         ctypes.c_int32(zone_index),
         ctypes.c_int64(1),
         ctypes.c_int64(num_elements),
-        ctypes.cast(
-            nodemap,
-            ctypes.POINTER(ctypes.c_int64),
-        ),
+        nodemap.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
     )
     if ret != 0:
         raise TecioError(
@@ -1752,7 +1749,7 @@ def tec_zone_node_map_get_64(
             f"nodes_per_cell={nodes_per_cell}, return_code={ret}"
         )
 
-    return np.ctypeslib.as_array(nodemap).reshape(num_elements, nodes_per_cell)
+    return nodemap.reshape(num_elements, nodes_per_cell)
 
 
 @requires_symbol("tecZoneNodeMapGet")
@@ -1778,17 +1775,14 @@ def tec_zone_node_map_get(
     """
     assert lib is not None  # narrowed: @requires_symbol already checked
     size_of_array = num_elements * nodes_per_cell
-    nodemap = (ctypes.c_int32 * size_of_array)()
+    nodemap = np.empty(size_of_array, dtype=np.int32)
 
     ret = lib.tecZoneNodeMapGet(
         handle,
         ctypes.c_int32(zone_index),
         ctypes.c_int64(1),
         ctypes.c_int64(num_elements),
-        ctypes.cast(
-            nodemap,
-            ctypes.POINTER(ctypes.c_int32),
-        ),
+        nodemap.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
     )
     if ret != 0:
         raise TecioError(
@@ -1797,7 +1791,7 @@ def tec_zone_node_map_get(
             f"nodes_per_cell={nodes_per_cell}, return_code={ret}"
         )
 
-    return np.ctypeslib.as_array(nodemap).reshape(num_elements, nodes_per_cell)
+    return nodemap.reshape(num_elements, nodes_per_cell)
 
 
 @requires_symbol("tecZoneNodeMapGet")
@@ -2023,12 +2017,12 @@ def tec_zone_face_nbr_get_connections(
         TecioError: On C library error.
     """
     assert lib is not None  # narrowed: @requires_symbol already checked
-    connections = (ctypes.c_int32 * num_values)()
+    connections = np.empty(num_values, dtype=np.int32)
 
     ret = lib.tecZoneFaceNbrGetConnections(
         handle,
         ctypes.c_int32(zone_index),
-        ctypes.cast(connections, ctypes.POINTER(ctypes.c_int32)),
+        connections.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
     )
     if ret != 0:
         raise TecioError(
@@ -2037,7 +2031,7 @@ def tec_zone_face_nbr_get_connections(
             f"return_code={ret}"
         )
 
-    return np.ctypeslib.as_array(connections)
+    return connections
 
 
 @requires_symbol("tecZoneFaceNbrGetConnections64")
@@ -2061,12 +2055,12 @@ def tec_zone_face_nbr_get_connections_64(
         TecioError: On C library error.
     """
     assert lib is not None  # narrowed: @requires_symbol already checked
-    connections = (ctypes.c_int64 * num_values)()
+    connections = np.empty(num_values, dtype=np.int64)
 
     ret = lib.tecZoneFaceNbrGetConnections64(
         handle,
         ctypes.c_int32(zone_index),
-        ctypes.cast(connections, ctypes.POINTER(ctypes.c_int64)),
+        connections.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
     )
     if ret != 0:
         raise TecioError(
@@ -2075,7 +2069,7 @@ def tec_zone_face_nbr_get_connections_64(
             f"return_code={ret}"
         )
 
-    return np.ctypeslib.as_array(connections)
+    return connections
 
 
 # -- Reading SZL variable data ---------------------------------------------------------
@@ -2369,7 +2363,7 @@ def tec_zone_var_get_float_values(
         TecioError: On C library error.
     """
     assert lib is not None  # narrowed: @requires_symbol already checked
-    values = (ctypes.c_float * num_values)()
+    values = np.empty(num_values, dtype=np.float32)
 
     ret = lib.tecZoneVarGetFloatValues(
         handle,
@@ -2377,10 +2371,7 @@ def tec_zone_var_get_float_values(
         ctypes.c_int32(var_index),
         ctypes.c_int64(start_index),
         ctypes.c_int64(num_values),
-        ctypes.cast(
-            values,
-            ctypes.POINTER(ctypes.c_float),
-        ),
+        values.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
     )
     if ret != 0:
         raise TecioError(
@@ -2389,7 +2380,7 @@ def tec_zone_var_get_float_values(
             f"start_index={start_index}, num_values={num_values}, return_code={ret}"
         )
 
-    return np.ctypeslib.as_array(values)
+    return values
 
 
 @requires_symbol("tecZoneVarGetDoubleValues")
@@ -2416,7 +2407,7 @@ def tec_zone_var_get_double_values(
         TecioError: On C library error.
     """
     assert lib is not None  # narrowed: @requires_symbol already checked
-    values = (ctypes.c_double * num_values)()
+    values = np.empty(num_values, dtype=np.float64)
 
     ret = lib.tecZoneVarGetDoubleValues(
         handle,
@@ -2424,10 +2415,7 @@ def tec_zone_var_get_double_values(
         ctypes.c_int32(var_index),
         ctypes.c_int64(start_index),
         ctypes.c_int64(num_values),
-        ctypes.cast(
-            values,
-            ctypes.POINTER(ctypes.c_double),
-        ),
+        values.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
     )
     if ret != 0:
         raise TecioError(
@@ -2436,7 +2424,7 @@ def tec_zone_var_get_double_values(
             f"start_index={start_index}, num_values={num_values}, return_code={ret}"
         )
 
-    return np.ctypeslib.as_array(values)
+    return values
 
 
 @requires_symbol("tecZoneVarGetInt32Values")
@@ -2463,7 +2451,7 @@ def tec_zone_var_get_int32_values(
         TecioError: On C library error.
     """
     assert lib is not None  # narrowed: @requires_symbol already checked
-    values = (ctypes.c_int32 * num_values)()
+    values = np.empty(num_values, dtype=np.int32)
 
     ret = lib.tecZoneVarGetInt32Values(
         handle,
@@ -2471,10 +2459,7 @@ def tec_zone_var_get_int32_values(
         ctypes.c_int32(var_index),
         ctypes.c_int64(start_index),
         ctypes.c_int64(num_values),
-        ctypes.cast(
-            values,
-            ctypes.POINTER(ctypes.c_int32),
-        ),
+        values.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
     )
     if ret != 0:
         raise TecioError(
@@ -2483,7 +2468,7 @@ def tec_zone_var_get_int32_values(
             f"start_index={start_index}, num_values={num_values}, return_code={ret}"
         )
 
-    return np.ctypeslib.as_array(values)
+    return values
 
 
 @requires_symbol("tecZoneVarGetInt16Values")
@@ -2510,7 +2495,7 @@ def tec_zone_var_get_int16_values(
         TecioError: On C library error.
     """
     assert lib is not None  # narrowed: @requires_symbol already checked
-    values = (ctypes.c_int16 * num_values)()
+    values = np.empty(num_values, dtype=np.int16)
 
     ret = lib.tecZoneVarGetInt16Values(
         handle,
@@ -2518,10 +2503,7 @@ def tec_zone_var_get_int16_values(
         ctypes.c_int32(var_index),
         ctypes.c_int64(start_index),
         ctypes.c_int64(num_values),
-        ctypes.cast(
-            values,
-            ctypes.POINTER(ctypes.c_int16),
-        ),
+        values.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)),
     )
     if ret != 0:
         raise TecioError(
@@ -2530,7 +2512,7 @@ def tec_zone_var_get_int16_values(
             f"start_index={start_index}, num_values={num_values}, return_code={ret}"
         )
 
-    return np.ctypeslib.as_array(values)
+    return values
 
 
 @requires_symbol("tecZoneVarGetUInt8Values")
@@ -2557,7 +2539,7 @@ def tec_zone_var_get_uint8_values(
         TecioError: On C library error.
     """
     assert lib is not None  # narrowed: @requires_symbol already checked
-    values = (ctypes.c_uint8 * num_values)()
+    values = np.empty(num_values, dtype=np.uint8)
 
     ret = lib.tecZoneVarGetUInt8Values(
         handle,
@@ -2565,10 +2547,7 @@ def tec_zone_var_get_uint8_values(
         ctypes.c_int32(var_index),
         ctypes.c_int64(start_index),
         ctypes.c_int64(num_values),
-        ctypes.cast(
-            values,
-            ctypes.POINTER(ctypes.c_uint8),
-        ),
+        values.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
     )
     if ret != 0:
         raise TecioError(
@@ -2577,7 +2556,7 @@ def tec_zone_var_get_uint8_values(
             f"start_index={start_index}, num_values={num_values}, return_code={ret}"
         )
 
-    return np.ctypeslib.as_array(values)
+    return values
 
 
 # -- Reading SZL aux data --------------------------------------------------------------

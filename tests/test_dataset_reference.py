@@ -894,6 +894,42 @@ class TestWriteOptions:
         assert list(back.zones[0].variables["x"].sharing.zones) == list(back.zones)
         np.testing.assert_array_equal(back.zones[1]["p"], np.arange(4.0) + 2)
 
+    def test_finite_element_grid_and_solution_files(
+        self, ext: str, output_path: Callable
+    ) -> None:
+        """The cells of finite-element zones are kept in the GRID file only.
+
+        Demonstrates:
+        - A SOLUTION file holds no connectivity, its zones have none when read
+        - Loading the GRID file and then the SOLUTION file gives the cells back
+        - A SOLUTION file loaded on its own has zones of the right size, no cells
+        """
+        ds = Dataset()
+        nodes = np.array([[0, 1, 2], [1, 3, 2]])
+        ds.create_fe_zone(
+            zone_type="FETRIANGLE",
+            node_map=nodes,
+            data={"x": np.arange(4.0), "y": np.arange(4.0) ** 2, "p": np.ones(4)},
+        )
+        ds.set_grid("x", "y")
+        solution, grid = (
+            output_path(f"fe_solution.{ext}"),
+            output_path(f"fe_grid.{ext}"),
+        )
+        ds.write(solution, grid=grid)
+        if ext != "dat":
+            with tecio.open(str(solution)) as r:
+                assert r.zones[0].node_map is None
+
+        back = Dataset([grid, solution])
+        np.testing.assert_array_equal(back.zones[0].node_map, nodes)
+        np.testing.assert_array_equal(back.zones[0]["p"], np.ones(4))
+        np.testing.assert_array_equal(back.zones[0]["y"], np.arange(4.0) ** 2)
+
+        alone = Dataset(solution)
+        zone = alone.zones[0]
+        assert (zone.num_nodes, zone.num_elements, zone.node_map) == (4, 2, None)
+
     def test_cell_centered_solution_file(self, ext: str, output_path: Callable) -> None:
         """A SOLUTION file needs no nodal variable, its grid is in the GRID file.
 

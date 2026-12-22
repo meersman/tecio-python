@@ -773,8 +773,9 @@ class TecplotPltWriter(TecplotWriter):
             self.current_var = var_idx
             _write_data(arr, dtype)
 
-        # Write connectivity (if not shared). Must come after all data arrays.
-        if con_sharing is None:
+        # Write connectivity (if not shared). Must come after all data arrays. A
+        # SOLUTION file has none, TecIO takes it from the GRID file.
+        if con_sharing is None and self.file_type is not FileType.SOLUTION:
             assert node_map is not None
             face_flat = None
             if face_neighbors_arr is not None:

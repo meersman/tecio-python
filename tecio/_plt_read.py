@@ -874,8 +874,9 @@ class _PltParser:
             return
 
         # Simple FE zones
-        if meta.connectivity_shared_zone >= 0:
-            # Connectivity is shared from another zone (nothing on disk)
+        if meta.connectivity_shared_zone >= 0 or self.file_type is FileType.SOLUTION:
+            # Connectivity is shared from another zone, or held by the GRID file of
+            # this SOLUTION file (nothing on disk)
             return
 
         nodes_per_cell = _NODES_PER_ELEMENT.get(zt)

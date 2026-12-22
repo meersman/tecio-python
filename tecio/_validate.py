@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
+import numpy as np
+import numpy.typing as npt
+
 from ._constants import DataType
 from ._writer import normalize_precision
 
@@ -32,11 +37,54 @@ def check_format(format: str | None) -> str | None:  # noqa: A002
         ) from None
 
 
-def check_precision(precision: DataType | str) -> DataType:
-    """Return the PLT storage precision, FLOAT or DOUBLE."""
-    result = normalize_precision(precision, allow_none=False)
-    assert result is not None  # narrowed: None is not allowed
-    return result
+def check_precision(precision: DataType | str | None) -> DataType | None:
+    """Return the storage precision FLOAT or DOUBLE, ``None`` to choose it from data."""
+    return normalize_precision(precision, allow_none=True)
+
+
+#: Variable types that single precision holds exactly
+_SINGLE_TYPES: frozenset[DataType] = frozenset({
+    DataType.FLOAT,
+    DataType.INT16,
+    DataType.BYTE,
+})
+
+
+def _needs_double(kind: DataType | npt.DTypeLike, fmt: str | None) -> bool:
+    """Return whether a variable of type *kind* needs a double-precision file."""
+    if isinstance(kind, DataType):
+        if fmt == "dat":
+            return kind is DataType.DOUBLE
+        return kind not in _SINGLE_TYPES
+    dtype = np.dtype(kind)
+    if dtype.kind == "f":
+        return dtype.itemsize > 4
+    if dtype.kind in "biu":
+        # DAT keeps integer variables at their own type
+        return fmt != "dat" and dtype.itemsize > 2
+    return True
+
+
+def file_precision(
+    kinds: Iterable[DataType | npt.DTypeLike], fmt: str | None
+) -> DataType:
+    """Return the narrowest file precision that holds every variable exactly.
+
+    A PLT file stores every variable at one precision: single holds float, 16-bit
+    and 8-bit integer values exactly, other types need double. A DAT file declares
+    its floating-point variables at one precision and keeps integer variables at
+    their own type, so only double floating-point variables need double.
+
+    Args:
+        kinds: The data type or NumPy dtype of each variable with values.
+        fmt: ``"plt"`` or ``"dat"``.
+
+    Returns:
+        DataType: :attr:`DataType.FLOAT` or :attr:`DataType.DOUBLE`.
+    """
+    if any(_needs_double(kind, fmt) for kind in kinds):
+        return DataType.DOUBLE
+    return DataType.FLOAT
 
 
 def finish(problems: list[str], raise_errors: bool) -> list[str]:

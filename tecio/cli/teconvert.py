@@ -28,11 +28,14 @@ direction between all three formats without requiring a Tecplot installation.
 
     ``-plt``
         Convert to Tecplot PLT binary format (``.plt``). Exactly one format flag is
-        required.
+        required. PLT stores every variable at one precision: the narrowest that holds
+        every input variable exactly. That is single when all variables with values
+        are single, 16-bit integer or byte, else double.
 
     ``-dat``
         Convert to Tecplot ASCII DAT format (``.dat``). Exactly one format flag is
-        required.
+        required. Floating-point variables are written at one precision, double if
+        any input variable is double, else single; integer variables keep their type.
 
     ``-o PATH``, ``--output PATH``
         Explicit output file path. Defaults to the input file stem with the new
@@ -81,22 +84,11 @@ import argparse
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
 
-import numpy as np
-
-from .. import (
-    TecplotFEMixedZoneReader,
-    TecplotFEZoneReader,
-    TecplotOrderedZoneReader,
-    TecplotPolyZoneReader,
-    TecplotReader,
-    TecplotSzlWriter,
-    TecplotWriter,
-    ZoneType,
-)
+from .. import DataType, TecplotReader, TecplotWriter
 from .. import open as tecio_open
-from .._writer import poly_face_kwargs
+from .._copy import copy_zone
+from .._validate import file_precision
 
 # --------------------------------------------------------------------------------------
 # Constants
@@ -109,14 +101,23 @@ _FLAG_TO_EXT: dict[str, str] = {
     "dat": ".dat",
 }
 
-#: FE zone types supported by the Write API.
-_FE_SIMPLE: frozenset[ZoneType] = frozenset({
-    ZoneType.FELINESEG,
-    ZoneType.FETRIANGLE,
-    ZoneType.FEQUADRILATERAL,
-    ZoneType.FETETRAHEDRON,
-    ZoneType.FEBRICK,
-})
+
+def _file_precision(reader: TecplotReader, fmt: str) -> DataType:
+    """Return the narrowest precision of a *fmt* file that holds every variable exactly.
+
+    See :func:`~tecio._validate.file_precision`. Passive variables hold no values and
+    do not count, and a shared variable counts as the variable it shares.
+
+    Returns:
+        DataType: :attr:`DataType.FLOAT` or :attr:`DataType.DOUBLE`.
+    """
+    kinds = (
+        var.data_type
+        for zone in reader.zones
+        for var in zone.variables
+        if not var.is_passive() and var.shared_zone is None
+    )
+    return file_precision(kinds, fmt)
 
 
 # --------------------------------------------------------------------------------------
@@ -220,82 +221,7 @@ def _copy_zones(reader: TecplotReader, writer: TecplotWriter) -> None:
 
     """
     for zone in reader.zones:
-        zt = zone.zone_type
-
-        # Collect per-variable arrays and metadata. Only active variables are
-        # appended; passive_vars/var_sharing name the rest sparsely.
-        data: list[np.ndarray] = []
-        value_locations: list[Any] = []
-        passive_vars: set[str] = set()
-        var_sharing: dict[str, int] = {}
-
-        for var in zone.variables:
-            sv = var.shared_zone
-            if var.is_passive():
-                passive_vars.add(var.name)
-            elif sv is not None:
-                var_sharing[var.name] = sv
-            else:
-                data.append(var.values)  # ty: ignore[invalid-argument-type]
-                value_locations.append(var.value_location)
-
-        # Collect existing zone-level aux data.
-        zone_aux: dict[str, str] | None = None
-        if len(zone.auxdata) > 0:
-            zone_aux = dict(zone.auxdata.items())
-
-        common_kw: dict[str, Any] = {
-            "title": zone.title,
-            "value_locations": value_locations,
-            "passive_vars": passive_vars,
-            "var_sharing": var_sharing,
-            "solution_time": zone.solution_time,
-            "strand_id": zone.strand_id,
-            "aux": zone_aux,
-        }
-
-        if isinstance(zone, TecplotOrderedZoneReader):
-            writer.write_ordered_zone(data=data, **common_kw)
-        elif isinstance(zone, TecplotFEZoneReader):
-            con_sharing = zone.shared_connectivity
-            fe_kw = common_kw.copy()
-
-            # Face-neighbor connections
-            if zone.face_neighbor_mode is not None and not isinstance(
-                writer, TecplotSzlWriter
-            ):
-                fe_kw["face_neighbors"] = zone.get_face_connections()
-                fe_kw["face_neighbor_mode"] = zone.face_neighbor_mode
-            writer.write_fe_zone(
-                zone_type=zt,
-                data=data,
-                node_map=zone.node_map if con_sharing is None else None,
-                con_sharing=con_sharing,
-                **fe_kw,
-            )
-        elif isinstance(zone, TecplotPolyZoneReader):
-            con_sharing = zone.shared_connectivity
-            writer.write_poly_zone(
-                zone_type=zt,
-                data=data,
-                con_sharing=con_sharing,
-                **({} if con_sharing is not None else poly_face_kwargs(zone)),
-                **common_kw,
-            )
-        elif isinstance(zone, TecplotFEMixedZoneReader):
-            con_sharing = zone.shared_connectivity
-            writer.write_femixed_zone(
-                data=data,
-                cell_shapes=None if con_sharing is not None else zone.section_shapes,
-                node_maps=None if con_sharing is not None else zone.node_maps,
-                con_sharing=con_sharing,
-                **common_kw,
-            )
-        else:
-            raise NotImplementedError(
-                f"Zone '{zone.title}' is not an ordered, FE, FEMIXED or poly zone; "
-                "conversion is not supported for it."
-            )
+        copy_zone(zone, writer)
 
 
 # --------------------------------------------------------------------------------------
@@ -346,6 +272,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             title: str = reader.title
             variables: list[str] = reader.variable_names
             file_type = reader.file_type
+            fmt = {".plt": "plt", ".dat": "dat"}.get(dst.suffix.lower())
+            options = (
+                {"precision": _file_precision(reader, fmt)} if fmt is not None else {}
+            )
 
             with tecio_open(
                 str(dst),
@@ -353,6 +283,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 title=title,
                 variables=variables,
                 file_type=file_type,
+                **options,
             ) as writer:
                 # Forward dataset-level aux data.
                 if len(reader.auxdata) > 0:
