@@ -66,8 +66,11 @@ def _hidden(zone: Zone, blank: Blank) -> npt.NDArray[np.bool_] | None:
     if blank is None:
         return None
     if isinstance(blank, Criterion):
-        return blank.mask(zone, ValueLocation.CELL_CENTERED, cells="any")
-    return _keep(zone, blank, "any").full(ValueLocation.CELL_CENTERED)
+        hidden = blank.mask(zone, ValueLocation.CELL_CENTERED, cells="any")
+    else:
+        hidden = _keep(zone, blank, "any").full(ValueLocation.CELL_CENTERED)
+    # Ordered zones give the natural shape, cells are numbered in Fortran order
+    return np.asarray(hidden).ravel(order="F")
 
 
 def _points(zone: Zone, grid: Sequence[str]) -> npt.NDArray[np.floating] | None:

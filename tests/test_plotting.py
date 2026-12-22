@@ -587,6 +587,9 @@ class TestFields:
         )
         assert faces(ds.plot()) == 1
         assert faces(ds.plot(zones=["block"])) == outside
+        # Blanking an ordered volume numbers its cells as the faces do
+        blanked = ds.plot.contour("q", zones=["block"], blank=var("x") >= 2)
+        assert 0 < faces(blanked) < outside
 
         # Two tets listing their shared face in different orders: 6 outer faces
         tets = Dataset()
