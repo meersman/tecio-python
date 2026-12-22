@@ -186,6 +186,7 @@ from .. import (
 )
 from .. import open as tecio_open
 from .._copy import copy_zone
+from . import refuse_overwriting_input
 
 
 class _ArgError(Exception):
@@ -595,6 +596,8 @@ def _run_strip_or_export(args: argparse.Namespace, src: Path) -> int:
             file=sys.stderr,
         )
         return 1
+    if args.strip and refuse_overwriting_input(strip_dst, src):
+        return 1
     if args.strip and strip_dst.exists() and not args.force:
         print(
             (
@@ -670,6 +673,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         else src.with_stem(src.stem + "_aux")
     )
 
+    if refuse_overwriting_input(dst, src):
+        return 1
     if dst.exists() and not args.force:
         print(
             f"Error: output file already exists: {dst}\nUse --force to overwrite.",

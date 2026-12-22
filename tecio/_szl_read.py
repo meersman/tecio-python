@@ -532,6 +532,9 @@ class TecplotSzlFEMixedZoneReader(TecplotFEMixedZoneReader):
         return _load_szl_variables(self._handle, self.zone_index, self._num_vars)
 
     def _load_node_maps(self) -> tuple[npt.NDArray[np.int64], ...]:
+        if libtecio.tec_file_get_type(self._handle) is FileType.SOLUTION:
+            # The GRID file holds the connectivity, asking for it here crashes TecIO
+            return ()
         shared = self.shared_connectivity
         zone_num = (shared if shared is not None else self.zone_index) + 1
         widths = [CELL_SHAPE_NUM_NODES[shape] for shape in self.section_shapes]

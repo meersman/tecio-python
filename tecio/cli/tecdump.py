@@ -91,6 +91,7 @@ See Also:
 import argparse
 import sys
 import textwrap
+import warnings
 from collections.abc import Sequence
 from typing import Any
 
@@ -105,6 +106,7 @@ from .. import (
 )
 from .. import open as tecio_open
 from .._vectors import KINDS, find_groups, group_labels
+from . import distinct_names
 
 # The aux items that make variables a vector or tensor, shown in the Variables section
 _GROUP_KEYS = frozenset(key for keys in KINDS.values() for key in keys)
@@ -197,15 +199,18 @@ def _shape(kind: str, count: int) -> str:
     return f"{count}D" if kind == "vector" else _TENSOR_SHAPES[count]
 
 
-def _file_groups(tec: Any) -> tuple[tuple[str, ...], list[_Group], list[str]]:
+def _file_groups(tec: Any) -> tuple[list[int], list[_Group], list[str]]:
     """Return the grid, the vectors and tensors, and the incomplete groups of *tec*.
 
     Returns:
-        The grid variable names, the groups, and one line per incomplete group.
+        The grid variable indices, the groups, and one line per incomplete group.
     """
-    names = list(tec.variable_names)
+    # Repeated names are numbered, as the Dataset numbers them
+    names = distinct_names(list(tec.variable_names))
     var_aux = {n: dict(tec.get_var_auxdata(i)) for i, n in enumerate(names)}
-    grid = Dataset(tec, zones=[]).grid or ()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # repeated names, said once in the header
+        grid = [names.index(n) for n in Dataset(tec, zones=[]).grid or ()]
     groups: list[_Group] = []
     broken: list[str] = []
     for kind in KINDS:
@@ -222,7 +227,7 @@ def _file_groups(tec: Any) -> tuple[tuple[str, ...], list[_Group], list[str]]:
 
 def _print_variables(
     names: list[str],
-    grid: tuple[str, ...],
+    grid: list[int],
     groups: list[_Group],
     broken: list[str],
 ) -> None:
@@ -246,9 +251,8 @@ def _print_variables(
 
     grouped: set[int] = set()
     if grid:
-        indices = [names.index(n) for n in grid]
-        grouped.update(indices)
-        show("Grid", ", ".join(numbered(i) for i in indices))
+        grouped.update(grid)
+        show("Grid", ", ".join(numbered(i) for i in grid))
     for kind, name, indices, labels in groups:
         grouped.update(indices)
         parts = ", ".join(

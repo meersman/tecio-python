@@ -734,7 +734,10 @@ class TecplotPltWriter(TecplotWriter):
         # the dtype cast (not forced by the shared preparation step, which
         # leaves it to each format) happens here, right before dispatch.
         face_neighbors_arr: npt.NDArray | None = None
-        if prepared.face_neighbors_arr is not None:
+        if self.file_type is FileType.SOLUTION:
+            # Face neighbors are connectivity, which the GRID file holds
+            face_neighbor_mode, num_face_cons = None, 0
+        elif prepared.face_neighbors_arr is not None:
             face_neighbors_arr = prepared.face_neighbors_arr.astype(np.int32)
 
         # Write zone header.

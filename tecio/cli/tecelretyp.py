@@ -144,6 +144,7 @@ from .. import (
 from .. import open as tecio_open
 from .._copy import copy_zone
 from .._elements import CELL_SHAPE_DIMENSION, CELL_SHAPE_NUM_NODES
+from . import refuse_overwriting_input
 from .tecextract import _parse_index_list
 
 # Zone types that can collapse to a smaller type, with the zone type that all-small
@@ -956,6 +957,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return error
     dry = args.dry_run or args.check
+    if not dry and refuse_overwriting_input(dst, src):
+        return error
     if not dry and dst.exists() and not args.force:
         print(
             f"Error: output file already exists: {dst}\nUse --force to overwrite.",

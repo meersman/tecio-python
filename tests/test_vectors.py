@@ -319,6 +319,19 @@ class TestDatasetGroups:
 
 
 class TestZoneGroups:
+    def test_new_group_leaves_other_groups(self) -> None:
+        """A failed set_vector changes no data."""
+        ds = tecio.Dataset()
+        zone = ds.create_ordered_zone(
+            title="a", data={n: np.zeros(2) for n in ("V_X", "V_Y", "V_Z")}
+        )
+        _KEEP.append(ds)
+        ds.set_vector("A", ("V_X", "V_Y", "V_Z"))
+        with pytest.raises(ValueError, match="component of vector 'A'"):
+            zone.set_vector("V", tecio.Vector((np.ones(2), np.ones(2), np.ones(2))))
+        np.testing.assert_array_equal(zone.get_array("V_X"), [0, 0])
+        assert ds.vectors == {"A": ("V_X", "V_Y", "V_Z")}
+
     def test_vector_views(self) -> None:
         ds = _flow()
         zone = ds.zones[0]
@@ -848,6 +861,14 @@ class TestGuessGrid:
         ds = _named(["p", "q"])
         assert ds.guess_grid() == ()
         assert ds.grid == ()
+
+    def test_mixed_spellings(self) -> None:
+        ds = tecio.Dataset()
+        ds.create_ordered_zone(
+            title="a", data={n: np.zeros(2) for n in ("X", "Y", "z_grid", "p")}
+        )
+        _KEEP.append(ds)
+        assert ds.guess_grid() == ("X", "Y", "z_grid")
 
 
 class TestGuessVectors:

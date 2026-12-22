@@ -107,6 +107,7 @@ from typing import Any
 from .. import open as tecio_open
 from .._copy import copy_zone
 from .._vectors import KINDS, find_groups, partial_groups
+from . import distinct_names, refuse_overwriting_input
 
 # --------------------------------------------------------------------------------------
 # Helpers
@@ -164,7 +165,7 @@ def _resolve_variable_tokens(
     tokens: list[int | str],
     num_vars: int,
     var_names: list[str],
-    groups: dict[str, tuple[str, ...]] | None = None,
+    groups: dict[str, tuple[int, ...]] | None = None,
 ) -> list[int]:
     """Resolve an index-only or name-only token list into 0-based indices.
 
@@ -172,7 +173,7 @@ def _resolve_variable_tokens(
         tokens: Output of :func:`_parse_index_or_name_list`.
         num_vars: Total variable count in the dataset, for range checks.
         var_names: Dataset variable names in order, for exact-match lookup.
-        groups: Vectors and tensors of the file, ``{name: component variables}``,
+        groups: Vectors and tensors of the file, ``{name: component indices}``,
             a name of which stands for its components.
 
     Returns:
@@ -207,7 +208,7 @@ def _resolve_variable_tokens(
             if token in var_names:
                 resolved.append(var_names.index(token))
             elif groups and token in groups:
-                resolved.extend(var_names.index(n) for n in groups[token])
+                resolved.extend(groups[token])
             else:
                 known = ", ".join(var_names)
                 if groups:
@@ -220,16 +221,22 @@ def _resolve_variable_tokens(
 
 def _file_groups(
     reader: Any,
-) -> tuple[dict[str, dict[str, str]], dict[str, tuple[str, ...]]]:
-    """Return the variable aux data of *reader* by name, and its vectors and tensors."""
-    names = reader.variable_names
+) -> tuple[list[str], dict[str, dict[str, str]], dict[str, tuple[int, ...]]]:
+    """Return a key per variable of *reader*, its aux data by key, and its groups.
+
+    Returns:
+        The variable names with repeated ones numbered, the variable aux data by
+        them, and the vectors and tensors as ``{name: component indices}``.
+    """
+    keys = distinct_names(list(reader.variable_names))
     var_aux = {
-        name: dict(reader.get_var_auxdata(i).items()) for i, name in enumerate(names)
+        key: dict(reader.get_var_auxdata(i).items()) for i, key in enumerate(keys)
     }
-    groups: dict[str, tuple[str, ...]] = {}
+    groups: dict[str, tuple[int, ...]] = {}
     for kind in KINDS:
-        groups.update(find_groups(kind, names, var_aux)[0])
-    return var_aux, groups
+        for name, members in find_groups(kind, keys, var_aux)[0].items():
+            groups[name] = tuple(keys.index(m) for m in members)
+    return keys, var_aux, groups
 
 
 # --------------------------------------------------------------------------------------
@@ -339,6 +346,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         else src.with_stem(src.stem + "_extract")
     )
 
+    if refuse_overwriting_input(dst, src):
+        return 1
     if dst.exists() and not args.force:
         print(
             f"Error: output file already exists: {dst}\nUse --force to overwrite.",
@@ -365,7 +374,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 zone_set = set(range(reader.num_zones))
 
-            var_aux, groups = _file_groups(reader)
+            keys, var_aux, groups = _file_groups(reader)
 
             # Resolve and validate variable filter (index or name tokens).
             if args.variables is not None:
@@ -403,15 +412,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
                 # Forward variable-level aux data for kept variables, but not that
                 # of a vector or tensor the output holds in part.
-                drop, messages = partial_groups(out_var_names, var_aux)
+                out_keys = [keys[v] for v in out_var_indices]
+                drop, messages = partial_groups(out_keys, var_aux)
                 for message in messages:
                     print(f"Warning: {message}", file=sys.stderr)
                 auxvar: dict[int, dict[str, str]] = {}
-                for new_idx, name in enumerate(out_var_names):
+                for new_idx, key in enumerate(out_keys):
                     items = {
                         k: v
-                        for k, v in var_aux[name].items()
-                        if k not in drop.get(name, ())
+                        for k, v in var_aux[key].items()
+                        if k not in drop.get(key, ())
                     }
                     if items:
                         auxvar[new_idx] = items

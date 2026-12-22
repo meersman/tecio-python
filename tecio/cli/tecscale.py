@@ -160,6 +160,7 @@ from .._vectors import (
     group_labels,
     rotation_matrix,
 )
+from . import refuse_overwriting_input
 
 # --------------------------------------------------------------------------------------
 # Argument parsing
@@ -608,6 +609,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         else src.with_stem(src.stem + "_scaled")
     )
 
+    if refuse_overwriting_input(dst, src):
+        return 1
     if dst.exists() and not args.force:
         print(
             f"Error: output file already exists: {dst}\nUse --force to overwrite.",
@@ -677,21 +680,35 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if auxvar:
                     writer.add_auxvar_dict(auxvar)
 
+                every_zone = args.zone is None
+                # Variables the one zone of -z changes: a zone sharing them from it
+                # gets the values of the file instead.
+                changed: set[int] = set()
                 for zone_num, zone in enumerate(reader.zones):
-                    # Only the zone's own data is transformed: a variable shared from
-                    # another zone keeps the sharing, a passive one stays passive.
+                    # Every zone transformed: a variable shared from another zone keeps
+                    # the sharing, its source zone transforms it. One zone: its shared
+                    # variables are transformed and written as its own data.
                     scaled: dict[int, np.ndarray] = {}
-                    if args.zone is None or zone_num == args.zone:
+                    if every_zone or zone_num == args.zone:
                         for j, (scale, offset) in transforms.items():
                             var = zone.variables[j]
-                            if var.is_passive() or var.shared_zone is not None:
+                            if var.is_passive():
+                                continue
+                            if every_zone and var.shared_zone is not None:
                                 continue
                             arr = var.values
                             if arr is None or arr.size == 0:
                                 continue
                             # Promote to float64 to keep precision in the operation
                             scaled[j] = arr.astype(np.float64) * scale + offset
-                        _rotate_zone(zone, groups, scaled, args.zone is None)
+                        _rotate_zone(zone, groups, scaled, every_zone)
+                        if not every_zone:
+                            changed = set(scaled)
+                    else:
+                        for j in changed:
+                            var = zone.variables[j]
+                            if var.shared_zone == args.zone:
+                                scaled[j] = np.asarray(var.values)
                     copy_zone(zone, writer, values=scaled)
 
     except Exception as exc:  # noqa: BLE001

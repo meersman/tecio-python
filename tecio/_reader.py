@@ -1068,7 +1068,8 @@ class TecplotFEMixedZoneReader(TecplotZoneReader):
 
         The arrays are views of one allocation, loaded on first access. Node indices are
         0-based. Passing :attr:`section_shapes` and :attr:`node_maps` to
-        :meth:`~tecio.TecplotSzlWriter.write_femixed_zone` writes the zone back.
+        :meth:`~tecio.TecplotSzlWriter.write_femixed_zone` writes the zone back. Empty
+        in a SOLUTION file, whose GRID file holds the connectivity.
         """
         node_maps = self._node_maps_cache
         if node_maps is None:

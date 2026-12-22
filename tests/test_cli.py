@@ -1692,6 +1692,39 @@ class TestTecscaleRotate:
             tecio.Dataset(dst).zones[0].get_array("Y"), [1, 0], atol=1e-12
         )
 
+    def test_one_zone_shared_from(self, tmp_path: Path) -> None:
+        """Rotating the zone others share the grid from leaves theirs as it was."""
+        src = tmp_path / "flow.plt"
+        ds = _flow_file(src)
+        dst = tmp_path / "out.plt"
+        assert (
+            tecscale(["-z", "0", "--rotate", "-x", "90", "-o", str(dst), str(src)]) == 0
+        )
+        out = tecio.Dataset(dst)
+        for name in ("x", "y", "z"):
+            np.testing.assert_array_equal(
+                out.zones[1].get_array(name), ds.zones[1].get_array(name)
+            )
+        np.testing.assert_allclose(
+            out.zones[0].get_array("z"), ds.zones[0].get_array("y"), atol=1e-12
+        )
+
+    def test_one_zone_sharing(self, tmp_path: Path) -> None:
+        """Scaling a zone that shares a variable scales its copy only."""
+        src = tmp_path / "flow.plt"
+        ds = _flow_file(src)
+        dst = tmp_path / "out.plt"
+        assert (
+            tecscale(["-z", "1", "-v", "x", "-s", "2", "-o", str(dst), str(src)]) == 0
+        )
+        out = tecio.Dataset(dst)
+        np.testing.assert_allclose(
+            out.zones[1].get_array("x"), 2 * ds.zones[1].get_array("x")
+        )
+        np.testing.assert_array_equal(
+            out.zones[0].get_array("x"), ds.zones[0].get_array("x")
+        )
+
     def test_zone_after_steps(self, tmp_path: Path) -> None:
         """-z before --rotate, or as --zone after it, picks a zone."""
         src = tmp_path / "flow.plt"
@@ -1781,6 +1814,60 @@ class TestTecextractGroups:
             tecextract(["-v", "x,Nope", "-o", str(tmp_path / "o.plt"), str(src)]) == 1
         )
         assert "vectors and tensors: Velocity, Stress" in capsys.readouterr().err
+
+
+def _repeated_names_file(path: Path) -> None:
+    """Variables x, y, x, p, p: the second x is the grid X, the p differ in units."""
+    names = ["x", "y", "x", "p", "p"]
+    with tecio.open(str(path), "w", variables=names) as writer:
+        writer.add_auxdataset_dict({"Common.XVar": "3", "Common.YVar": "2"})
+        writer.add_auxvar_dict({3: {"Units": "kPa"}, 4: {"Units": "Pa"}})
+        writer.write_ordered_zone(
+            [np.arange(3.0) + i for i in range(5)], title="a", dimensions=(3, 1, 1)
+        )
+
+
+class TestRepeatedVariableNames:
+    """Variables of the same name keep their own aux data."""
+
+    def test_tecextract_aux_by_variable(self, tmp_path: Path) -> None:
+        src = tmp_path / "rep.plt"
+        _repeated_names_file(src)
+        dst = tmp_path / "out.plt"
+        assert tecextract(["-v", "1,3,4", "-o", str(dst), str(src)]) == 0
+        with tecio.open(str(dst)) as r:
+            assert dict(r.get_var_auxdata(1)) == {"Units": "kPa"}
+            assert dict(r.get_var_auxdata(2)) == {"Units": "Pa"}
+
+    def test_tecdump_grid(self, tmp_path: Path, capsys) -> None:
+        src = tmp_path / "rep.plt"
+        _repeated_names_file(src)
+        assert tecdump(["--ignore-zones", str(src)]) == 0
+        assert "Grid                 : x(2), y(1)" in capsys.readouterr().out
+
+
+class TestRefuseOverwritingInput:
+    """A tool reading its input while it writes does not write over it."""
+
+    @pytest.mark.parametrize(
+        ("tool", "argv"),
+        [
+            (tecscale, ["-v", "u", "-s", "2"]),
+            (tecextract, ["-v", "x,y,z"]),
+            (teconvert, ["-szplt"]),
+            (tecfix, []),
+            (tecslice, ["-i", "0:2"]),
+            (tecaux, ["-d", "a=1"]),
+            (tecmerge, []),
+        ],
+    )
+    def test_same_path(self, tmp_path: Path, capsys, tool, argv) -> None:
+        src = tmp_path / "flow.plt"
+        _flow_file(src)
+        before = src.read_bytes()
+        assert tool([*argv, "-o", str(src), "-f", str(src)]) == 1
+        assert "would overwrite the input" in capsys.readouterr().err
+        assert src.read_bytes() == before
 
 
 class TestTecdumpGroups:

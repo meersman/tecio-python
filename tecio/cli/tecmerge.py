@@ -192,6 +192,7 @@ from .. import (
 )
 from .. import open as tecio_open
 from .._copy import copy_zone
+from . import refuse_overwriting_input
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -865,6 +866,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     dst = Path(args.output)
+    if refuse_overwriting_input(dst, *map(Path, input_paths)):
+        return 1
     if dst.exists() and not args.force:
         print(
             f"Error: output file already exists: {dst}\nUse --force to overwrite.",

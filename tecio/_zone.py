@@ -101,7 +101,7 @@ from ._variable import (
     as_values,
     check_name,
 )
-from ._vectors import Tensor, Vector
+from ._vectors import KINDS, Tensor, Vector
 from ._writer import _as_cell_shape, _check_section_node_map, count_face_connections
 
 if TYPE_CHECKING:
@@ -2162,6 +2162,18 @@ class Zone:
         new = names is None
         if new:
             names = tuple(f"{name}_{label}" for label in labels)
+            # Refuse before writing anything: a variable of another group is not
+            # overwritten
+            for var_name in names:
+                aux = dataset._var_aux.get(var_name, {})
+                for other, (other_key, _, _) in KINDS.items():
+                    held = aux.get(other_key)
+                    if held is not None:
+                        raise ValueError(
+                            f"Variable {var_name!r} is a component of {other} "
+                            f"{held!r}, unset it first with set_{other}({held!r}, "
+                            "None)."
+                        )
         kind_location = None if location is None else as_value_location(location)
         for var_name, component in zip(names, components, strict=True):
             if var_name in self.variables:

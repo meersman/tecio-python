@@ -288,10 +288,24 @@ def _grid_candidates(names: Sequence[str]) -> list[dict[str, str]]:
     return sorted(found, key=lambda axes: -len(axes))
 
 
+def _guess_axes(names: Sequence[str]) -> dict[str, str]:
+    """Return the variables of *names* that look like coordinates, ``{axis: name}``.
+
+    The spelling that names the most axes is taken, and an axis it does not name is
+    taken from the next spelling that does, so ``X, Y, z_grid`` is a 3-D grid.
+    """
+    found = _grid_candidates(names)
+    grid: dict[str, str] = {}
+    for axis in "xyz":
+        name = next((axes[axis] for axes in found if axis in axes), None)
+        if name is not None and name not in grid.values():
+            grid[axis] = name
+    return grid
+
+
 def _guess_grid(names: Sequence[str]) -> list[str]:
     """Return the variables of *names* that look like X, Y, and Z coordinates."""
-    found = _grid_candidates(names)
-    return list(found[0].values()) if found else []
+    return list(_guess_axes(names).values())
 
 
 def _merge_aux(target: AuxData, source: Mapping[str, str]) -> None:
@@ -2649,7 +2663,10 @@ class Dataset:
             >>> ds.guess_grid()
             ('X [m]', 'Y [m]')
         """
-        for axes in _grid_candidates(self._var_names):
+        candidates = _grid_candidates(self._var_names)
+        # The axes of mixed spellings, X, Y, z_grid, first
+        mixed = _guess_axes(self._var_names)
+        for axes in [mixed, *candidates] if mixed not in candidates else candidates:
             if all(
                 self._component_problem([n], nodal=True) is None for n in axes.values()
             ):

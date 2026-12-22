@@ -89,6 +89,7 @@ from .. import DataType, TecplotReader, TecplotWriter
 from .. import open as tecio_open
 from .._copy import copy_zone
 from .._validate import file_precision
+from . import refuse_overwriting_input
 
 # --------------------------------------------------------------------------------------
 # Constants
@@ -257,6 +258,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Determine output path.
     dst = Path(args.output) if args.output is not None else src.with_suffix(dst_ext)
 
+    if refuse_overwriting_input(dst, src):
+        return 1
     if dst.exists() and not args.force:
         print(
             f"Error: output file already exists: {dst}\nUse --force to overwrite.",
