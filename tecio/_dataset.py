@@ -4565,6 +4565,125 @@ class Dataset:
                 out._replace_zone(index, ordered_to_fe(zone, memo))
         return out
 
+    def _transient(self, zones: ZoneKeys) -> list[Zone]:
+        """Return the zones named, or the transient zones, for a time series.
+
+        Raises:
+            ValueError: If no zone is selected.
+        """
+        if zones is None:
+            picked = [z for z in self._zones if z.strand_id != 0]
+            if not picked:
+                raise ValueError(
+                    "The dataset has no transient zones, name the zones of the time "
+                    "series with zones=."
+                )
+            return picked
+        picked = list(self.select(zones)._zones)
+        if not picked:
+            raise ValueError("No zones are selected.")
+        return picked
+
+    def time_series(
+        self, variable: str | int, zones: ZoneKeys = None
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[Any]]:
+        """Return the values of *variable* in a time series of zones, time first.
+
+        The zones are sorted by solution time and must have the same shape. They
+        must be one series: one strand, or, when every strand holds one zone, as in
+        files that write each sample as its own strand, zones of one mesh.
+
+        Args:
+            variable: Name or 0-based index of the variable.
+            zones: The zones of the series, 0-based indices or titles. Defaults to
+                the transient zones.
+
+        Returns:
+            The times ``(T,)``, and the values ``(T, *shape)`` with the shape of the
+            variable in one zone.
+
+        Raises:
+            ValueError: If the zones are not one series, the variable is passive in
+                a zone, or its shape changes.
+
+        Example:
+            >>> t, p = ds.time_series("p")
+            >>> spectrum = np.fft.rfft(p - p.mean(axis=0), axis=0)
+        """
+        from ._timeseries import time_series, values_over_time
+
+        name = self._resolve_names([variable])[0]
+        series = time_series(self._transient(zones))
+        if len(series) > 1:
+            strands = sorted({s[0].strand_id for s in series})
+            raise ValueError(
+                f"The zones are {len(series)} time series, strands {strands}. Pick "
+                "one with zones=."
+            )
+        steps = series[0]
+        times = np.array([z.solution_time for z in steps], dtype=np.float64)
+        return times, values_over_time(steps, self._var_pos[name], name)
+
+    def stack_time(
+        self, zones: ZoneKeys = None, *, name: str = "t", axis: str | None = None
+    ) -> Dataset:
+        """Return a dataset of one zone per time series, with time as a dimension.
+
+        A time series is a list of zones with the same cells at different times.
+        Each strand is a series. When every strand holds one zone, as in files that
+        write each sample as its own strand, the zones of the same mesh, type and
+        sizes, are a series instead. Each series becomes one static zone of the
+        next cell dimension:
+
+        - An ordered zone takes time on its first index of one node, or *axis*: an
+          I line becomes an I x T surface, an I x J surface an I x J x T volume, an
+          I x K surface an I x T x K volume.
+        - A FELINESEG zone becomes FEQUADRILATERAL. FETRIANGLE and
+          FEQUADRILATERAL zones, and FEMIXED zones of triangles and
+          quadrilaterals, become FEBRICK, a triangle a prism with repeated nodes.
+
+        A new nodal variable *name* holds the solution time of each node. A cell
+        between two times holds the cell-centered values of the earlier one. The
+        zone takes the auxiliary data of the first zone, and a title from the first
+        and last. Volume zones have no dimension left: cut them first, with
+        :meth:`isel`.
+
+        Args:
+            zones: The zones to stack, 0-based indices or titles. Defaults to the
+                transient zones.
+            name: Name of the new time variable.
+            axis: The index of ordered zones that takes time, ``"i"``, ``"j"`` or
+                ``"k"``, one of a single node.
+
+        Returns:
+            A new dataset with the stacked zones, the variables, grid and metadata
+            of this one, and the time variable.
+
+        Raises:
+            ValueError: If *name* is a variable already, a series has one zone, its
+                zones differ in type, dimensions or cells, a variable is passive in
+                some of them only, or a zone is a volume.
+            NotImplementedError: For polygonal zones.
+
+        Example:
+            >>> xt = ds.stack_time()  # 534 x 1 x 130 walls -> 534 x T x 130
+            >>> xt.set_grid(x="x", y="t")
+            >>> xt.plot.contour("p", zones=[0])
+        """
+        from ._timeseries import stack_zones, time_series
+
+        if name in self._var_pos:
+            raise ValueError(f"Variable {name!r} exists, pick another name= for time.")
+        names = list(self.variable_names)
+        stacked = [
+            stack_zones(series, names, name, axis)
+            for series in time_series(self._transient(zones))
+        ]
+        out = self.select(zones=[])
+        for zone in stacked:
+            out.add_zone(zone)
+        return out
+
     def _reference_aux(self, names: Sequence[str]) -> dict[str, str]:
         """Return the reference state as the dataset auxiliary data of a file.
 

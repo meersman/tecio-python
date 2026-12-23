@@ -152,6 +152,54 @@ data is copied and values changed in place show in both. Pass `copy=True` to
 {meth}`~tecio.Dataset.merge` or {meth}`~tecio.Dataset.add_zone` for independent
 arrays.
 
+## Time series
+
+Zones of the same cells at several solution times are a time series.
+{meth}`~tecio.Dataset.time_series` returns the values of one variable over the
+series, time first, for spectra and averages:
+
+```python
+t, p = ds.time_series("pres")      # (T,) and (T, 534, 130)
+spectrum = np.fft.rfft(p - p.mean(axis=0), axis=0)
+```
+
+{meth}`~tecio.Dataset.stack_time` makes a series one zone with time as a
+dimension, to plot, slice and write like any other zone:
+
+```python
+xt = ds.stack_time()               # 534 x 1 x 130 walls -> 534 x T x 130
+xt.set_grid(x="x", y="t")
+xt.plot.contour("pres")
+xt.write("wall_time.szplt")
+```
+
+| Zones of the series | Stacked zone |
+| --- | --- |
+| Ordered, an index of one node | Time on that index: I becomes I x T, I x J becomes I x J x T, I x K becomes I x T x K |
+| FELINESEG | FEQUADRILATERAL |
+| FETRIANGLE, FEQUADRILATERAL, FEMIXED triangles and quadrilaterals | FEBRICK, a triangle making a prism with repeated nodes |
+| Ordered volumes, FE volumes | None: cut them first |
+
+- Each strand is a series and makes one zone. When every strand holds one
+  zone, as in files that write each sample as its own strand, the zones of the
+  same mesh are a series instead, so a file of walls and planes stacks to one
+  wall zone and one plane zone. By default the transient zones are stacked,
+  `zones=` picks others.
+- The ordered zone keeps its indices: time takes the first index of one node,
+  or the one `axis=` names.
+- A new nodal variable, `t` or `name=`, holds the time of each node. The zone
+  is static, with the auxiliary data of the first zone of the series.
+- A cell between two times holds the cell-centered value of the earlier one.
+- Every zone must have the same cells, and a variable passive in one zone must
+  be passive in all.
+
+A node of every zone stacked is a time history, a point probe by index:
+
+```python
+history = ds.isel(i=400, k=0).stack_time()   # one I-ordered line, I = time
+history.plot.line("t", "pres")
+```
+
 ## Scope of selection
 
 `isel` is an index-space operation on ordered zones, and `where` fills or

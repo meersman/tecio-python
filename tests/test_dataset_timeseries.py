@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""pytest tests for time series of zones: ``time_series``, ``stack_time`` and
+``Dataset.isel``.
+
+Each test builds a few zones at several solution times and checks the result, so
+it doubles as a reference:
+
+* Which zones form a series: one per strand, or one when every zone has its own
+  time, as in files that write each sample as its own strand.
+* Ordered zones take time on their first index of one node, FE lines become
+  quadrilaterals and FE surfaces bricks.
+* Cell-centered values, passive variables, metadata and the nondimensional state.
+* Probing a node of every zone with ``isel`` and stacking it to a time history.
+* Writing the stacked zones to every format.
+
+Run directly:
+
+    $ python tests/test_dataset_timeseries.py -v
+"""
+
+from __future__ import annotations
+
+import sys
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+import numpy as np
+import pytest
+from create_test_data import create_femixed_surface, create_poly_bconn_fine
+
+import tecio
+from tecio import Dataset, ValueLocation, ZoneType
+from tecio._constants import FeCellShape
+from tecio._elements import classify_cells
+
+TIMES = (0.0, 0.5, 2.0)
+FORMATS: list[str] = ["szplt", "plt", "dat"]
+
+
+@pytest.fixture(autouse=True)
+def _in_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run in an empty directory, away from an alias file of the machine."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+
+def _surfaces(
+    dims: Sequence[int] = (4, 1, 3),
+    times: Sequence[float] = TIMES,
+    strands: Sequence[int] | None = None,
+) -> Dataset:
+    """Return ordered zones of *dims*, one per time, with nodal ``p`` and cell ``c``.
+
+    ``p`` is ``100 i + 10 j + k + t`` and ``c`` the time, so a value says where
+    and when it came from. Each zone is its own strand unless *strands* is given.
+
+    Returns:
+        The dataset, grid ``x``, ``z``.
+    """
+    ds = Dataset()
+    i, j, k = np.meshgrid(*(np.arange(float(n)) for n in dims), indexing="ij")
+    cells = tuple(max(n - 1, 1) for n in dims)
+    for n, t in enumerate(times):
+        ds.create_ordered_zone(
+            title=f"step {n}",
+            dimensions=dims,
+            data={
+                "x": i,
+                "z": k,
+                "p": 100 * i + 10 * j + k + t,
+                "c": np.full(cells, t),
+            },
+            locations={"x": "nodal", "z": "nodal", "p": "nodal", "c": "cell"},
+            solution_time=t,
+            strand_id=n + 1 if strands is None else strands[n],
+            aux={"Run": "fresh_start3"},
+        )
+    ds.set_grid(x="x", y="z")
+    return ds
+
+
+def _fe(zone_type: str, node_map: list[list[int]], times=TIMES) -> Dataset:
+    """Return FE zones of one cell type at *times*, nodal ``q`` the time.
+
+    Returns:
+        The dataset, grid ``x``, ``y``.
+    """
+    ds = Dataset()
+    nodes = max(max(cell) for cell in node_map) + 1
+    for t in times:
+        ds.create_fe_zone(
+            zone_type=zone_type,
+            node_map=node_map,
+            data={
+                "x": np.arange(float(nodes)),
+                "y": np.arange(float(nodes)) ** 2,
+                "q": np.full(nodes, t),
+                "e": np.full(len(node_map), t),
+            },
+            locations={"e": "cell_centered"},
+            solution_time=t,
+            strand_id=1,
+        )
+    ds.set_grid(x="x", y="y")
+    return ds
+
+
+class TestSeries:
+    """Which zones form a time series, and ``time_series`` arrays."""
+
+    def test_own_strand_per_zone(self) -> None:
+        """Zones that each have a time of their own are one series.
+
+        Demonstrates:
+        - ``time_series`` returns the times and the values, time first, sorted
+        """
+        ds = _surfaces(times=(2.0, 0.0, 0.5))
+        times, values = ds.time_series("p")
+        np.testing.assert_array_equal(times, [0.0, 0.5, 2.0])
+        assert values.shape == (3, 4, 3)
+        np.testing.assert_array_equal(
+            values[:, 1, 2], [102.0, 102.5, 104.0]
+        )  # i 1, k 2
+
+    def test_strands(self) -> None:
+        """Zones that share times form one series per strand.
+
+        Demonstrates:
+        - ``stack_time`` makes one zone per strand
+        - ``time_series`` needs one series, ``zones=`` picks it
+        """
+        ds = _surfaces(times=(0.0, 1.0, 0.0, 1.0), strands=(1, 1, 2, 2))
+        out = ds.stack_time()
+        assert [z.dimensions for z in out.zones] == [(4, 2, 3), (4, 2, 3)]
+        with pytest.raises(ValueError, match="2 time series"):
+            ds.time_series("p")
+        times, _ = ds.time_series("p", zones=[2, 3])
+        np.testing.assert_array_equal(times, [0.0, 1.0])
+
+    def test_staggered_strands(self) -> None:
+        """Two strands stay two series, even when no time repeats."""
+        ds = _surfaces(
+            (4, 1, 1), times=(0.0, 1.0, 2.0, 0.5, 1.5), strands=(1, 1, 1, 2, 2)
+        )
+        out = ds.stack_time()
+        assert [z.dimensions for z in out.zones] == [(4, 3, 1), (4, 2, 1)]
+        np.testing.assert_array_equal(out.zones[1]["t"][0], [0.5, 1.5])
+
+    def test_one_strand_per_sample(self) -> None:
+        """Zones of one strand each make a series per mesh, a wall and a plane.
+
+        Demonstrates:
+        - A file of walls and planes, each sample its own strand, stacks to two zones
+        """
+        ds = _surfaces((4, 1, 3), times=(0.0, 1.0), strands=(1, 2))
+        plane = _surfaces((4, 2, 1), times=(0.0, 1.0), strands=(3, 4))
+        ds.merge(plane)
+        out = ds.stack_time()
+        assert [z.dimensions for z in out.zones] == [(4, 2, 3), (4, 2, 2)]
+
+    def test_static_zones_and_bad_series(self) -> None:
+        """Static zones are left out, a strand with a repeated time is no series.
+
+        Demonstrates:
+        - A series of one zone, a passive variable or a taken name raise
+        """
+        ds = _surfaces()
+        ds.create_ordered_zone(title="grid", data={"x": np.arange(3.0)})
+        assert ds.stack_time().zones[0].title == "step 0 to step 2"
+        with pytest.raises(ValueError, match="no transient zones"):
+            Dataset().stack_time()
+        with pytest.raises(ValueError, match="two times or more"):
+            ds.stack_time(zones=[0])
+        with pytest.raises(ValueError, match="exists"):
+            ds.stack_time(name="p")
+        with pytest.raises(ValueError, match="repeated solution times"):
+            _surfaces(times=(0.0, 0.0, 1.0), strands=(1, 1, 1)).stack_time()
+        with pytest.raises(ValueError, match="passive"):
+            ds.time_series("p", zones=[3])
+
+
+class TestOrdered:
+    """Ordered zones take time on their first index of one node."""
+
+    @pytest.mark.parametrize(
+        ("dims", "stacked"),
+        [
+            ((4, 1, 1), (4, 3, 1)),
+            ((4, 3, 1), (4, 3, 3)),
+            ((4, 1, 3), (4, 3, 3)),
+            ((1, 4, 3), (3, 4, 3)),
+            ((1, 1, 1), (3, 1, 1)),
+        ],
+    )
+    def test_free_index(self, dims: tuple[int, ...], stacked: tuple[int, ...]) -> None:
+        """Lines become surfaces and surfaces volumes, the indices keep their meaning.
+
+        Demonstrates:
+        - The new variable ``t`` holds the time of each node
+        - The nodal values of each time are one layer
+        """
+        ds = _surfaces(dims)
+        out = ds.stack_time()
+        zone = out.zones[0]
+        assert zone.dimensions == stacked and zone.strand_id == 0
+        assert out.variable_names == ["x", "z", "p", "c", "t"]
+        at = [a for a, n in enumerate(dims) if n == 1][0]
+        p = np.asarray(zone["p"]).reshape(stacked)
+        t = np.asarray(zone["t"]).reshape(stacked)
+        for n, time in enumerate(TIMES):
+            layer = [slice(None)] * 3
+            layer[at] = slice(n, n + 1)
+            np.testing.assert_array_equal(t[tuple(layer)], time)
+            source = np.asarray(ds.zones[n]["p"]).reshape(dims)
+            np.testing.assert_array_equal(p[tuple(layer)], source)
+
+    def test_axis(self) -> None:
+        """``axis=`` picks another free index, a volume has none.
+
+        Demonstrates:
+        - A line along I can take time on K
+        """
+        out = _surfaces((4, 1, 1)).stack_time(axis="k")
+        assert out.zones[0].dimensions == (4, 1, 3)
+        with pytest.raises(ValueError, match="one node"):
+            _surfaces((4, 1, 3)).stack_time(axis="k")
+        with pytest.raises(ValueError, match="Unknown axis"):
+            _surfaces().stack_time(axis="t")
+        with pytest.raises(ValueError, match="Slice it first"):
+            _surfaces((2, 2, 2)).stack_time()
+
+    def test_cell_values(self) -> None:
+        """A cell between two times holds the cell value of the earlier one.
+
+        Demonstrates:
+        - Two layers of cells for three times
+        """
+        zone = _surfaces((4, 1, 3)).stack_time().zones[0]
+        c = zone["c"]
+        assert c.location is ValueLocation.CELL_CENTERED and c.shape == (3, 2, 2)
+        np.testing.assert_array_equal(np.asarray(c)[0, :, 0], [0.0, 0.5])
+
+    def test_metadata(self) -> None:
+        """The stacked zone keeps the aux data, grid, labels and passive variables.
+
+        Demonstrates:
+        - A variable passive in every zone stays passive
+        - A variable passive in some zones only raises
+        - The nondimensional state comes along
+        """
+        ds = _surfaces()
+        ds.labels["p"] = "pressure"
+        ds.add_variable("w")
+        ds.nondimensionalize("p", by=10.0)
+        out = ds.stack_time()
+        zone = out.zones[0]
+        assert zone.auxdata["Run"] == "fresh_start3"
+        assert out.grid == ("x", "z") and out.labels["p"] == "pressure"
+        assert out.variable_names.index("w") < out.variable_names.index("t")
+        assert type(zone["w"]).__name__ == "PassiveVariable"
+        assert "p" in out.reference.nondimensional()
+        assert out.redimensionalize("p") == ["p"]
+        p = np.asarray(out.zones[0]["p"])  # i, time, k
+        np.testing.assert_allclose(p[1, :, 2], [102.0, 102.5, 104.0])
+        ds.zones[1]["w"] = np.zeros((4, 3))
+        with pytest.raises(ValueError, match="passive in zone"):
+            ds.stack_time()
+
+    def test_mismatch(self) -> None:
+        """A strand whose zones change dimensions is no series."""
+        ds = _surfaces((4, 1, 1), times=(0.0, 1.0), strands=(1, 1))
+        ds.create_ordered_zone(
+            data={"x": np.arange(5.0)}, solution_time=2.0, strand_id=1
+        )
+        with pytest.raises(ValueError, match="same dimensions"):
+            ds.stack_time()
+
+
+class TestFiniteElement:
+    """FE lines become quadrilaterals, FE surfaces bricks."""
+
+    def test_lines(self) -> None:
+        """A FELINESEG zone becomes FEQUADRILATERAL, layer by layer.
+
+        Demonstrates:
+        - Node ``n`` at time step ``s`` is node ``n + s N``
+        - Cell values of the earlier time
+        """
+        zone = _fe("FELINESEG", [[0, 1], [1, 2]]).stack_time().zones[0]
+        assert zone.zone_type is ZoneType.FEQUADRILATERAL
+        assert zone.node_map.tolist() == [
+            [0, 1, 4, 3],
+            [1, 2, 5, 4],
+            [3, 4, 7, 6],
+            [4, 5, 8, 7],
+        ]
+        np.testing.assert_array_equal(zone["t"], np.repeat(TIMES, 3))
+        np.testing.assert_array_equal(zone["e"], [0.0, 0.0, 0.5, 0.5])
+
+    @pytest.mark.parametrize(
+        ("zone_type", "cells", "shape"),
+        [
+            ("FETRIANGLE", [[0, 1, 2], [1, 3, 2]], FeCellShape.PRISM),
+            ("FEQUADRILATERAL", [[0, 1, 3, 2]], FeCellShape.HEXAHEDRON),
+            ("FEQUADRILATERAL", [[0, 1, 2, 2]], FeCellShape.PRISM),
+        ],
+    )
+    def test_surfaces(self, zone_type: str, cells, shape: FeCellShape) -> None:
+        """Triangles become prisms and quadrilaterals hexahedra, as FEBRICK cells.
+
+        Demonstrates:
+        - A degenerate quadrilateral, a triangle, becomes a prism too
+        """
+        zone = _fe(zone_type, cells).stack_time().zones[0]
+        assert zone.zone_type is ZoneType.FEBRICK
+        assert zone.num_elements == 2 * len(cells)
+        found = classify_cells(zone.node_map, ZoneType.FEBRICK)
+        assert set(found.tolist()) == {shape.value}
+
+    def test_femixed(self) -> None:
+        """A FEMIXED surface of triangles and quadrilaterals becomes FEBRICK."""
+        x, y, shapes, node_maps = create_femixed_surface()
+        ds = Dataset()
+        for t in TIMES:
+            ds.create_femixed_zone(
+                data={"x": x, "y": y},
+                cell_shapes=shapes,
+                node_maps=node_maps,
+                solution_time=t,
+                strand_id=1,
+            )
+        zone = ds.stack_time().zones[0]
+        cells = sum(len(m) for m in node_maps)
+        assert zone.zone_type is ZoneType.FEBRICK
+        assert zone.num_elements == 2 * cells and zone.num_nodes == 3 * len(x)
+
+    def test_not_stackable(self) -> None:
+        """Other cells at another time, volumes and polygons raise."""
+        ds = _fe("FETRIANGLE", [[0, 1, 2], [1, 3, 2]], times=(0.0, 1.0))
+        ds.create_fe_zone(
+            zone_type="FETRIANGLE",
+            node_map=[[0, 2, 1], [1, 3, 2]],
+            data={"x": np.zeros(4), "y": np.zeros(4)},
+            solution_time=2.0,
+            strand_id=1,
+        )
+        with pytest.raises(ValueError, match="other cells"):
+            ds.stack_time()
+        with pytest.raises(ValueError, match="Slice it first"):
+            _fe("FETETRAHEDRON", [[0, 1, 2, 3]]).stack_time()
+        with pytest.raises(ValueError, match="axis"):
+            _fe("FELINESEG", [[0, 1]]).stack_time(axis="j")
+        fx, fy, faces, left, right = create_poly_bconn_fine()
+        poly = Dataset()
+        for t in (0.0, 1.0):
+            poly.create_poly_zone(
+                zone_type="FEPOLYGON",
+                data={"x": fx, "y": fy},
+                face_nodes=faces,
+                face_left_elements=left,
+                face_right_elements=right,
+                solution_time=t,
+                strand_id=1,
+            )
+        with pytest.raises(NotImplementedError, match="FEPOLYGON"):
+            poly.stack_time()
+
+
+class TestProbe:
+    """``Dataset.isel`` cuts every zone, a node over time is a time history."""
+
+    def test_point_history(self) -> None:
+        """A node of every zone, stacked, is an I-ordered line over time.
+
+        Demonstrates:
+        - ``isel`` on a dataset cuts each zone with the same indices
+        - Zones sharing an array share the cut
+        """
+        ds = _surfaces()
+        for zone in ds.zones[1:]:
+            zone.share_variables(["x"], ds.zones[0])
+        probe = ds.isel(i=2, k=1)
+        assert [z.dimensions for z in probe.zones] == [(1, 1, 1)] * 3
+        assert probe.zones[1]._vars[0]._values is probe.zones[0]._vars[0]._values
+        history = probe.stack_time().zones[0]
+        assert history.dimensions == (3, 1, 1)
+        np.testing.assert_array_equal(history["p"], [201.0, 201.5, 203.0])
+        np.testing.assert_array_equal(history["t"], TIMES)
+
+    def test_ordered_only(self) -> None:
+        """FE zones can not be cut by index, ``zones=`` leaves them out."""
+        ds = _surfaces()
+        ds.create_fe_zone(
+            title="tri",
+            zone_type="FETRIANGLE",
+            node_map=[[0, 1, 2]],
+            data={"x": np.zeros(3), "z": np.zeros(3)},
+        )
+        with pytest.raises(TypeError, match="tri"):
+            ds.isel(i=0)
+        assert len(ds.isel(i=0, zones=[0, 1]).zones) == 2
+
+
+class TestWrite:
+    """Stacked zones write to every format and read back the same."""
+
+    @pytest.fixture(params=FORMATS)
+    def ext(self, request) -> str:
+        """Return each file extension in turn."""
+        return request.param
+
+    def test_round_trip(self, ext: str, output_path: Callable) -> None:
+        """An ordered and a FE stack written and read back.
+
+        Demonstrates:
+        - The stacked zones are static, the time a variable
+        """
+        for ds in (
+            _surfaces().stack_time(),
+            _fe("FETRIANGLE", [[0, 1, 2]]).stack_time(),
+        ):
+            path = output_path(f"stacked.{ext}")
+            ds.write(path)
+            back = tecio.Dataset(path)
+            assert back.variable_names[-1] == "t"
+            zone, original = back.zones[0], ds.zones[0]
+            assert zone.zone_type is original.zone_type
+            np.testing.assert_allclose(zone["t"], original["t"])
+            if zone.zone_type is ZoneType.ORDERED:
+                assert zone.dimensions == original.dimensions
+                np.testing.assert_allclose(zone["c"], original["c"])
+            else:
+                assert zone.node_map.tolist() == original.node_map.tolist()
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, *sys.argv[1:]]))

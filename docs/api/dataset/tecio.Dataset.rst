@@ -80,6 +80,8 @@
       ~Dataset.set_vector
       ~Dataset.share_connectivity
       ~Dataset.share_variables
+      ~Dataset.stack_time
+      ~Dataset.time_series
       ~Dataset.to_fe
       ~Dataset.validate
       ~Dataset.where
