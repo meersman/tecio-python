@@ -399,6 +399,10 @@ class TestLineBlanking:
         )
         line = ds.plot.line(blank=var("c") > 0).lines[0]
         np.testing.assert_array_equal(line.get_xdata(), [0, 1, np.nan, 2, 3])
+        # NaN in the data next to a hidden cell: x and y still match
+        ds.zones[0]["y"] = np.array([0.0, 1.0, np.nan, 9.0])
+        line = ds.plot.line(blank=var("c") > 0).lines[0]
+        assert len(line.get_xdata()) == len(line.get_ydata()) == 5
         # Node 1 hides both its cells, so node 0 is in no cell shown
         line = ds.plot.line(blank=var("x") == 1).lines[0]
         np.testing.assert_array_equal(line.get_xdata(), [np.nan, np.nan, 2, 3])
@@ -875,6 +879,8 @@ class TestFields:
         ax = fe.plot.contour("c", blank=var("x") < 0)
         low, _ = ax.figure.axes[1].get_ylim()
         assert low >= -0.5  # the cells at x < 0, down to -2, are hidden
+        bar = ax.figure.axes[1]
+        assert bar._colorbar.extend == "neither"  # nor arrows for hidden values
 
     def test_mistakes_and_warnings(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A grid of one variable, a volume in 2-D, 2-D axes for a 3-D grid.

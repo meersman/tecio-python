@@ -291,16 +291,19 @@ def _segments(
 
 
 def _broken(
-    values: npt.NDArray[Any], cells: npt.NDArray[np.bool_] | None
+    values: npt.NDArray[Any],
+    cells: npt.NDArray[np.bool_] | None,
+    nodes: npt.NDArray[np.bool_] | None,
 ) -> npt.NDArray[Any]:
     """Return nodal *values* of an ordered line, broken at each hidden cell.
 
-    A NaN goes between the ends of a hidden cell whose ends both show.
+    A NaN goes between the ends of a hidden cell whose ends both show. Where
+    follows from the hidden *cells* and *nodes* alone, so each coordinate breaks
+    at the same places and they keep one length.
     """
-    if cells is None:
+    if cells is None or nodes is None:
         return values
-    ends = np.isfinite(values)
-    gaps = np.flatnonzero(cells & ends[:-1] & ends[1:]) + 1
+    gaps = np.flatnonzero(cells & ~nodes[:-1] & ~nodes[1:]) + 1
     return np.insert(values, gaps, np.nan) if len(gaps) else values
 
 
@@ -447,7 +450,7 @@ def _parts(
     coords = [_blanked(values, at, cells, nodes) for values in coords]
     if sort_by is None and group_by is None:
         if at is ValueLocation.NODAL:
-            coords = [_broken(values, cells) for values in coords]
+            coords = [_broken(values, cells, nodes) for values in coords]
         return [(coords, "")]
     keys = {}
     for name in (sort_by, group_by):

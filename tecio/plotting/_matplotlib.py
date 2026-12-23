@@ -150,18 +150,15 @@ def _levels(spec: FieldPlot) -> Any:
 
 
 def _extend(spec: FieldPlot, levels: Any) -> Any:
-    """Return which ends of the color bar values pass, for its triangles."""
-    low = high = False
-    for patch in spec.patches:
-        if patch.values is None:
-            continue
-        values = patch.values[np.isfinite(patch.values)]
-        if values.size:
-            low |= bool(values.min() < levels[0])
-            high |= bool(values.max() > levels[-1])
-    return {(True, True): "both", (True, False): "min", (False, True): "max"}.get(
-        (low, high), "neither"
-    )
+    """Return which ends of the color bar the values shown pass, for its arrows."""
+    if spec.data_range is None:
+        return "neither"
+    low, high = spec.data_range
+    return {
+        (True, True): "both",
+        (True, False): "min",
+        (False, True): "max",
+    }.get((bool(low < levels[0]), bool(high > levels[-1])), "neither")
 
 
 def _shaded(color: Any, verts: Any) -> Any:

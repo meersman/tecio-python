@@ -201,6 +201,8 @@ def field_plot(
         found = [values for values in found if values.size]
         low = min((float(v.min()) for v in found), default=0.0)
         high = max((float(v.max()) for v in found), default=1.0)
+        if found:
+            plot.data_range = (low, high)
         if vmin is None and vmax is None:
             if high <= low:
                 pad = abs(low) * 0.01 or 0.5

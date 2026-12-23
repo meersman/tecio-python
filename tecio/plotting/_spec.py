@@ -85,7 +85,8 @@ class FieldPlot:
     ``"surface"`` (filled cells of one color). The color range *vmin* to *vmax*,
     in *levels* bands, is shared by all patches. With *fixed_limits*, given by
     the user, the bands run from *vmin* to *vmax* exactly, else they may round
-    outwards to nice values.
+    outwards to nice values. *data_range* is the least and largest value of the
+    cells shown, ``None`` without any.
     """
 
     kind: str
@@ -96,6 +97,7 @@ class FieldPlot:
     vmax: float = 1.0
     levels: int | npt.NDArray[np.floating] = 20
     fixed_limits: bool = False
+    data_range: tuple[float, float] | None = None
     title: str = ""
     equal_aspect: bool = True
 
