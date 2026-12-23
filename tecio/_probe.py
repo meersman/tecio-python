@@ -4,8 +4,10 @@ Finding the cell is the costly part. A k-d tree of the nodes gives the nodes
 nearest each point, and the cells around them are tested first. Cells far longer
 than wide, as in a boundary layer, can hold a point whose nearest nodes are not
 theirs, so points not found that way are tested against every cell whose
-bounding box holds them. The tree is built once per grid, and the cell and
-weights of each point once per grid, for all the variables and times on it.
+bounding box holds them, found through boxes of groups of boxes. Ordered zones
+need no tree: their blocks of cells have boxes, searched the same way. The tree
+is built once per grid, and the cell and weights of each point once per grid,
+for all the variables and times on it.
 
 A cell is split into simplices, tetrahedra in 3-D and triangles in 2-D, and the
 value at a point is the linear interpolation of the simplex holding it, exact for
@@ -43,6 +45,7 @@ _SIMPLICES = {
 }
 _NEAREST = (8, 64)
 _BLOCK = 8
+_GROUP = 32  # boxes per group of a box search
 _TOLERANCE = 1e-9
 _CHUNK = 2**18
 
@@ -210,38 +213,43 @@ class Locator:
         dims = self.src.dims or ()
         cell_dims = tuple(n - 1 for n in dims)
         lo, hi = self._block_boxes()
+        block_dims = lo.shape[:-1]
         flat_lo = lo.reshape(-1, lo.shape[-1], order="F")
         flat_hi = hi.reshape(-1, hi.shape[-1], order="F")
-        block_dims = lo.shape[:-1]
-        owners, cells = [], []
-        for point in todo:
-            hit = np.flatnonzero(
-                np.all((flat_lo <= points[point]) & (points[point] <= flat_hi), axis=1)
+        owners, blocks = box_hits(points[todo], flat_lo, flat_hi)
+        if not len(owners):
+            return
+        owners = todo[owners]
+        # The cells of each block: its first cell plus the offsets inside a block
+        start = np.stack(np.unravel_index(blocks, block_dims, order="F"), axis=1)
+        local = np.stack(
+            np.unravel_index(
+                np.arange(_BLOCK ** len(cell_dims)), (_BLOCK,) * len(cell_dims)
+            ),
+            axis=1,
+        )
+        for first in range(0, len(owners), max(1, _CHUNK // len(local))):
+            part = slice(first, first + max(1, _CHUNK // len(local)))
+            index = start[part, None, :] * _BLOCK + local[None, :, :]
+            valid = np.all(index < np.asarray(cell_dims), axis=2)
+            pair, slot = np.nonzero(valid)
+            cells = np.ravel_multi_index(
+                tuple(index[pair, slot].T), cell_dims, order="F"
+            ).astype(np.int64)
+            mine = owners[part][pair]
+            # Only cells whose own box holds the point go on to the exact test
+            xyz = self._xyz(self.corners(cells))
+            p = points[mine][:, None, :]
+            pad = 1e-9 * self._span()
+            near = np.all(
+                (xyz.min(axis=1) - pad <= p[:, 0]) & (p[:, 0] <= xyz.max(axis=1) + pad),
+                axis=1,
             )
-            for block in hit:
-                index = np.unravel_index(block, block_dims, order="F")
-                ranges = [
-                    np.arange(b * _BLOCK, min((b + 1) * _BLOCK, n))
-                    for b, n in zip(index, cell_dims, strict=True)
-                ]
-                grids = np.meshgrid(*ranges, indexing="ij")
-                ids = np.ravel_multi_index(
-                    tuple(g.ravel() for g in grids), cell_dims, order="F"
-                )
-                cells.append(ids.astype(np.int64))
-                owners.append(np.full(len(ids), point, dtype=np.int64))
-        if cells:
-            owners_all, cells_all = np.concatenate(owners), np.concatenate(cells)
-            for lo_ in range(0, len(owners_all), _CHUNK):
-                self._test(
-                    points,
-                    owners_all[lo_ : lo_ + _CHUNK],
-                    cells_all[lo_ : lo_ + _CHUNK],
-                    cell,
-                    rows,
-                    cols,
-                    vals,
-                )
+            self._test(points, mine[near], cells[near], cell, rows, cols, vals)
+
+    def _span(self) -> float:
+        """Return the largest extent of the grid, 1 for a point."""
+        return max(float(np.ptp(g)) for g in self.src.grid) or 1.0
 
     def _block_boxes(self) -> tuple[FloatArray, FloatArray]:
         """Return the low and high corners of the box of each block of cells."""
@@ -261,16 +269,12 @@ class Locator:
 
     def _scan(self, points, todo, cell, rows, cols, vals) -> None:
         """Test the points left against every cell whose box holds them."""
-        boxes = self._boxes()
-        for point in todo:
-            if cell[point] >= 0:
-                continue
-            lo, hi, ids = boxes
-            hit = np.all((points[point] >= lo) & (points[point] <= hi), axis=1)
-            candidates = ids[hit]
-            if len(candidates):
-                owners = np.full(len(candidates), point, dtype=np.int64)
-                self._test(points, owners, candidates, cell, rows, cols, vals)
+        lo, hi, ids = self._boxes()
+        owners, hits = box_hits(points[todo], lo, hi)
+        owners = todo[owners]
+        for first in range(0, len(owners), _CHUNK):
+            part = slice(first, first + _CHUNK)
+            self._test(points, owners[part], ids[hits[part]], cell, rows, cols, vals)
 
     def _boxes(self) -> tuple[FloatArray, FloatArray, IntArray]:
         if not hasattr(self, "_box_cache"):
@@ -453,6 +457,86 @@ class Locator:
         virtual = verts >= len(self.coords)
         out[virtual] = self._centroids[verts[virtual] - len(self.coords)]
         return out
+
+
+def box_hits(
+    points: FloatArray, lo: FloatArray, hi: FloatArray
+) -> tuple[IntArray, IntArray]:
+    """Return the pairs ``(point, box)`` of points inside boxes.
+
+    Boxes in their order are grouped by ``_GROUP``, each group in the box of its
+    boxes, and so on until few are left. Points are tested against those, and
+    then against the boxes of the groups that hold them, all at once in chunks:
+    the cost grows with the points and the boxes that hold them, not with their
+    product. Boxes near each other in the order, as cells of a mesh mostly are,
+    make tight groups.
+
+    Returns:
+        The point and the box of each pair.
+    """
+    count = len(lo)
+    if count <= _GROUP * _GROUP:
+        return _all_hits(points, np.arange(len(points)), lo, hi, None)
+    groups = (count + _GROUP - 1) // _GROUP
+    pad = groups * _GROUP - count
+    dims = lo.shape[1]
+    group_lo = (
+        np
+        .concatenate([lo, np.full((pad, dims), np.inf)])
+        .reshape(groups, _GROUP, dims)
+        .min(axis=1)
+    )
+    group_hi = (
+        np
+        .concatenate([hi, np.full((pad, dims), -np.inf)])
+        .reshape(groups, _GROUP, dims)
+        .max(axis=1)
+    )
+    owners, group = box_hits(points, group_lo, group_hi)
+    members = group[:, None] * _GROUP + np.arange(_GROUP)[None, :]
+    return _all_hits(points, owners, lo, hi, members)
+
+
+def _all_hits(
+    points: FloatArray,
+    owners: IntArray,
+    lo: FloatArray,
+    hi: FloatArray,
+    members: IntArray | None,
+) -> tuple[IntArray, IntArray]:
+    """Test points against boxes: all of them, or the *members* of each point.
+
+    Returns:
+        The point and the box of each pair inside.
+    """
+    found_points, found_boxes = [], []
+    if members is None:
+        per = max(1, _CHUNK // max(len(lo), 1))
+        for first in range(0, len(owners), per):
+            mine = owners[first : first + per]
+            p = points[mine][:, None, :]
+            inside = np.all((lo[None] <= p) & (p <= hi[None]), axis=2)
+            pair, box = np.nonzero(inside)
+            found_points.append(mine[pair])
+            found_boxes.append(box)
+    else:
+        per = max(1, _CHUNK // members.shape[1])
+        for first in range(0, len(owners), per):
+            mine = owners[first : first + per]
+            boxes = members[first : first + per]
+            real = boxes < len(lo)
+            pair, slot = np.nonzero(real)
+            box = boxes[pair, slot]
+            p = points[mine[pair]]
+            inside = np.all((lo[box] <= p) & (p <= hi[box]), axis=1)
+            found_points.append(mine[pair[inside]])
+            found_boxes.append(box[inside])
+    if not found_points:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    return (
+        np.concatenate(found_points).astype(np.int64),
+        np.concatenate(found_boxes).astype(np.int64),
+    )
 
 
 def _reduce_blocks(values: npt.NDArray[Any], reduce: Any) -> npt.NDArray[Any]:

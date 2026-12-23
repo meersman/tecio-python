@@ -196,6 +196,20 @@ class TestPlanes:
         assert point.zones[0].num_nodes == 1
         _assert_linear(point)
 
+    @pytest.mark.parametrize("value", [0.0, 1.0])
+    @pytest.mark.parametrize("fe", [False, True])
+    def test_boundary(self, value: float, fe: bool) -> None:
+        """A plane on either boundary of a zone cuts its face, ordered or FE."""
+        ds = _cube(warp=False)
+        if fe:
+            ds = ds.to_fe()
+        (zone,) = ds.slice(z=value).zones
+        np.testing.assert_allclose(zone["z"], value)
+        if fe:
+            assert _area(zone) == pytest.approx(1.0)
+        else:
+            assert zone.dimensions == (5, 5, 1)
+
     def test_miss(self) -> None:
         """A plane that misses every zone gives an empty dataset."""
         out = _cube().slice(x=5.0)
@@ -375,6 +389,33 @@ class TestZoneTypes:
         assert line.dimensions == (9, 1, 1)
         _assert_linear(ds.slice(x=0.5))
 
+    def test_mixed_locations(self) -> None:
+        """A variable nodal in one zone and cell-centered in another joins nodal.
+
+        Demonstrates:
+        - Each zone is read at its own location, cell values averaged to nodes
+        - A zone where the variable is passive has NaN
+        """
+        ds = _three_blocks()
+        ds.zones[0].add_variable("c", np.ones((4, 4, 4)), location="cell")
+        ds.zones[1].add_variable("c", np.full((5, 5, 5), 2.0))
+        zone = ds.slice(z=0.3, group="all").zones[0]
+        assert zone["c"].location is tecio.ValueLocation.NODAL
+        c, x = np.asarray(zone["c"]), np.asarray(zone["x"])
+        np.testing.assert_array_equal(c[x < 1.0], 1.0)
+        np.testing.assert_array_equal(c[(x > 1.0) & (x <= 2.0)], 2.0)
+        assert np.isnan(c[x >= 3.0]).all()
+
+    def test_nondimensional(self) -> None:
+        """Slices keep the nondimensional state of the values they come from."""
+        ds = _cube()
+        ds.set_reference_variable(pressure="f")
+        ds.set_reference_constant(pressure=2.0)
+        ds.nondimensionalize()
+        for group in ("zone", "all"):
+            out = ds.slice(x=0.5, group=group)
+            assert out.reference.nondimensional() == {"f": (2.0, "reference")}
+
     def test_cell_values(self) -> None:
         """A cut cell keeps the value of the cell it was cut from.
 
@@ -514,6 +555,17 @@ class TestTime:
         ]
         assert means == pytest.approx([0.0, 1.0, 2.0])
 
+    def test_static_strand(self) -> None:
+        """Slices of static zones stay static, ``strand_id=`` or not."""
+        out = _three_blocks().slice(z=0.3, strand_id=5)
+        assert [z.strand_id for z in out.zones] == [0, 0, 0]
+
+    def test_shared_face(self) -> None:
+        """A plane on the face between two zones gives that face once."""
+        zone = _three_blocks().slice(x=1.0, group="all").zones[0]
+        assert zone.num_elements == 16
+        assert _area(zone) == pytest.approx(1.0)
+
     def test_static_connectivity(self) -> None:
         """FE slices of a static grid share their connectivity too."""
         out = _transient().to_fe().slice(plane=(1.0, 1.0, 1.0, -1.4))
@@ -580,6 +632,15 @@ class TestLines:
         ]
         np.testing.assert_allclose(out.zones[0]["x"][[0, -1]], [0.0, 2.0])
         np.testing.assert_allclose(out.zones[1]["x"][[0, -1]], [3.0, 4.0])
+
+    def test_surfaces_in_3d(self) -> None:
+        """A line crosses surfaces of a 3-D grid at points, clipped to its ends."""
+        ds = _wall()
+        ds.set_grid("x", "y", "z")
+        (zone,) = ds.slice_line((0.5, -1.0, 0.5), (0.5, 1.0, 0.5)).zones
+        assert zone.num_nodes == 1
+        np.testing.assert_allclose([zone["x"][0], zone["z"][0]], [0.5, 0.5])
+        assert len(ds.slice_line((0.5, 0.5, 0.5), (0.5, 1.0, 0.5)).zones) == 0
 
     def test_two_dimensions(self) -> None:
         """In a 2-D grid a line is cut by one plane."""

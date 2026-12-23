@@ -3734,17 +3734,26 @@ class Dataset:
         Returns:
             The names of the variables that were scaled.
 
+        Every scale is checked before any variable is divided, so a scale that
+        cannot be used leaves the dataset as it was.
+
         Raises:
-            ValueError: If a probe holds other than one point, or a variable named
-                has no usable value.
+            ValueError: If a probe holds other than one point, or its point is in
+                no zone, or a variable named has no usable value.
         """
         method = "value"
+        grid: set[str] = set()
         if isinstance(by, Dataset):
             values = _point_values(by)
             method = "point"
+            grid = set(self.grid) | set(by.grid)  # a probe's grid is its point
+            if not any(np.isfinite(v) for n, v in values.items() if n not in grid):
+                raise ValueError(
+                    "The probe has no values: its point is in no zone, or every "
+                    "variable is passive there."
+                )
         else:
             values = {str(k): float(v) for k, v in by.items()}
-        grid = set(self.grid)
         velocity = []
         if method == "point":  # a mapping gives each scale as it is
             velocity = [self._ref_vars[k] for k in VELOCITY if k in self._ref_vars]
@@ -3762,10 +3771,11 @@ class Dataset:
                 and self._nondim_state(n) is None
                 and np.isfinite(values[n])
             ]
-            zero = [n for n in names if scale_of(n) == 0.0]
+            zero = [n for n in names if not (np.isfinite(scale_of(n)) and scale_of(n))]
             if zero:
                 warnings.warn(
-                    f"Variables {zero} are zero at the point and are not scaled.",
+                    f"Variables {zero} are zero or have no speed at the point, and "
+                    "are not scaled.",
                     stacklevel=3,
                 )
             names = [n for n in names if n not in zero]
@@ -3782,8 +3792,8 @@ class Dataset:
             ]
             if missing:
                 raise ValueError(f"Variable(s) {missing} have no value at the point.")
-        for name in names:
-            scale = check_scale(name, scale_of(name))
+        scales = {name: check_scale(name, scale_of(name)) for name in names}
+        for name, scale in scales.items():
             self._rescale(name, scale, True, inplace, (scale, method))
         return names
 

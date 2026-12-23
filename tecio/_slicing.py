@@ -30,6 +30,7 @@ import numpy.typing as npt
 from . import _cut
 from ._constants import ValueLocation, ZoneType
 from ._cut import IntArray, Piece, Source
+from ._nondim import NondimState, get_state, set_state
 
 if TYPE_CHECKING:
     from ._dataset import Dataset
@@ -215,7 +216,7 @@ class _Strands:
         self.seen: dict[tuple[Any, ...], int] = {}
 
     def of(self, key: tuple[Any, ...], source: int) -> int:
-        if source == 0 and self.first is None:
+        if source == 0:  # a slice of a static zone is static
             return 0
         if key not in self.seen:
             self.seen[key] = (self.first or 1) + len(self.seen)
@@ -257,7 +258,10 @@ def _cut_all(src: Source, cut: Cut, ordered: bool) -> Piece | None:
     for normal, offset in cut.clip:
         if piece is None:
             return None
-        piece = _cut.clip_lines(piece, normal, offset)
+        if piece.dimension == 0:
+            piece = _cut.clip_points(piece, normal, offset)
+        else:
+            piece = _cut.clip_lines(piece, normal, offset)
     return piece
 
 
@@ -288,11 +292,14 @@ def _make_shapes(members: Sequence[Member], cut: Cut, group: str) -> list[Shape]
     coords, cells, dimension = _gather(pieces)
     if len(pieces) > 1:
         rep = _cut.merge_points(coords)
-        cells = [(rep[c], o) for c, o in cells]
+        cells = _distinct([(rep[c], o) for c, o in cells])
     if dimension == 0:
         point_cells = np.concatenate([o for _, o in cells])
         points = np.concatenate([c[:, 0] for c, _ in cells])
         keep, where = np.unique(points, return_index=True)
+        if cut.direction is not None:
+            order = np.argsort(coords[keep] @ np.asarray(cut.direction), kind="stable")
+            keep, where = keep[order], where[order]
         return [
             Shape(
                 ZoneType.ORDERED,
@@ -305,6 +312,33 @@ def _make_shapes(members: Sequence[Member], cut: Cut, group: str) -> list[Shape]
     if dimension == 1:
         return _line_shapes(coords, cells, cut, group, len(coords))
     return _surface_shapes(coords, cells, cut, group, all(p.polygons for p in pieces))
+
+
+def _distinct(
+    cells: Sequence[tuple[IntArray, IntArray]],
+) -> list[tuple[IntArray, IntArray]]:
+    """Drop the cells that repeat another's points, the first kept.
+
+    A plane on the face between two zones cuts both, and their slices are the
+    same cells once their points are merged.
+
+    Returns:
+        The cells, in their groups.
+    """
+    keep = [np.zeros(len(c), dtype=bool) for c, _ in cells]
+    widths = {c.shape[1] for c, _ in cells if len(c)}
+    for width in widths:
+        groups = [n for n, (c, _) in enumerate(cells) if len(c) and c.shape[1] == width]
+        keys = np.concatenate([np.sort(cells[n][0], axis=1) for n in groups])
+        _, first = np.unique(keys, axis=0, return_index=True)
+        mask = np.zeros(len(keys), dtype=bool)
+        mask[first] = True
+        start = 0
+        for n in groups:
+            size = len(cells[n][0])
+            keep[n] = mask[start : start + size]
+            start += size
+    return [(c[k], o[k]) for (c, o), k in zip(cells, keep, strict=True)]
 
 
 def _gather(
@@ -489,14 +523,20 @@ def _zone(
     data: dict[str, Any] = {}
     locations: dict[str, str] = {}
     keys: dict[str, tuple[Any, ...]] = {}
+    states: dict[str, Any] = {}
     for position, name in enumerate(names):
         variables = [m.zone._vars[position] for m in members]
         if all(v._values is None for v in variables):
             continue
-        location = next(v._location for v in variables if v._values is not None)
-        nodal = location is ValueLocation.NODAL
+        # Nodal if any member is: the cell values of the others go to their nodes
+        nodal = any(
+            v._location is ValueLocation.NODAL
+            for v in variables
+            if v._values is not None
+        )
         if not nodal and shape.cell_take is None:
             continue
+        states[name] = _state_of(name, variables)
         key = (
             tuple(
                 (id(m.piece), id(v._values))
@@ -507,7 +547,7 @@ def _zone(
         )
         values = memo.get(key)
         if values is None:
-            values = _values(members, variables, shape, nodal)
+            values = _values(members, variables, shape, nodal, name)
         keys[name] = key
         data[name] = values
         locations[name] = "nodal" if nodal or shape.nodal_cells else "cell_centered"
@@ -525,13 +565,37 @@ def _zone(
     for var in zone._vars:
         if var._name in keys and var._values is not None:
             memo[keys[var._name]] = var._values
+            set_state(var._values, states[var._name])
     return zone
 
 
+def _state_of(name: str, variables: Sequence[Any]) -> NondimState | None:
+    """Return the nondimensional state the arrays of *variables* share.
+
+    Raises:
+        ValueError: If the arrays are in different states.
+    """
+    found = {get_state(v._values) for v in variables if v._values is not None}
+    if len(found) > 1:
+        raise ValueError(
+            f"Variable {name!r} is nondimensional in some zones and not in others, "
+            "or by other scales: redimensionalize() it first."
+        )
+    return found.pop() if found else None
+
+
 def _values(
-    members: Sequence[Member], variables: Sequence[Any], shape: Shape, nodal: bool
+    members: Sequence[Member],
+    variables: Sequence[Any],
+    shape: Shape,
+    nodal: bool,
+    name: str,
 ) -> npt.NDArray[Any]:
-    """Return the values of one variable on the points or cells of *shape*."""
+    """Return the values of one variable on the points or cells of *shape*.
+
+    Each member is read at its own location. Nodal values of a member whose
+    values are cell-centered are the averages of its cells around each node.
+    """
     parts = []
     dtypes = set()
     for member, var in zip(members, variables, strict=True):
@@ -541,9 +605,10 @@ def _values(
                 parts.append(np.full(piece.num_points, np.nan))
                 continue
             dtypes.add(var._values.dtype)
-            parts.append(
-                piece.weights @ np.ravel(var._values, order="F").astype(np.float64)
-            )
+            source = var._values
+            if var._location is not ValueLocation.NODAL:
+                source = np.asarray(member.zone[name].as_nodal())
+            parts.append(piece.weights @ np.ravel(source, order="F").astype(np.float64))
         else:
             owners = (
                 np.concatenate([o for _, o in piece.fe_cells()])
@@ -674,6 +739,13 @@ def probe_dataset(
             solution_time=0.0 if static_group else time,
             strand_id=0 if static_group else (strand_id or 1),
         )
+        # The values keep the nondimensional state of the arrays they come from,
+        # the points that of the grid they are given in
+        for var in zone._vars:
+            if var._values is not None:
+                position = names.index(var._name)
+                state = _state_of(var._name, [z._vars[position] for z, *_ in located])
+                set_state(var._values, state)
         out.add_zone(zone)
     if disagree:
         warnings.warn(

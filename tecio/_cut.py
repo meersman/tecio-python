@@ -2,7 +2,9 @@
 
 A plane ``A x + B y + C z + D = 0`` is a value ``f`` at every node. A node is on
 the positive side when ``f >= 0``, so a node on the plane counts as positive and a
-cell is cut only when its nodes take both sides. An edge between nodes of both
+cell is cut only when its nodes take both sides. A zone with nodes on the plane
+and the others all on its positive side has ``f`` turned around first, so a plane
+on its boundary cuts it whichever side the zone is on. An edge between nodes of both
 sides is cut at ``w = f(p) / (f(p) - f(q))``; a node on the plane is the point
 itself. Points are keyed by the edge or node they come from, so cells that share
 an edge share the point, and a slice has no holes where its zone has none.
@@ -388,7 +390,7 @@ def cut_source(
     An ordered zone gives an ordered slice when *ordered* allows and one index
     crosses the plane once on every line, see :func:`ordered_cut`.
     """
-    f = src.plane(normal, offset)
+    f = _sided(src.plane(normal, offset))
     positive = f >= 0.0
     if positive.all() or not positive.any():
         return None
@@ -406,13 +408,30 @@ def cut_piece(piece: Piece, normal: Sequence[float], offset: float) -> Piece | N
     Returns:
         The new piece, ``None`` if the plane misses it.
     """
-    f = piece.coords @ np.asarray(normal, dtype=np.float64) + float(offset)
+    f = _sided(piece.coords @ np.asarray(normal, dtype=np.float64) + float(offset))
     if piece.dims is not None and piece.dimension > 0:
         fast = ordered_cut(piece.dims, f)
         if fast is not None:
             weights, dims = fast
             return _ordered_piece(weights @ piece.weights, weights @ piece.coords, dims)
     return _cut(None, piece, piece.fe_cells(), f, piece.num_points)
+
+
+def _sided(f: FloatArray) -> FloatArray:
+    """Return *f*, turned around when the plane only touches its negative side.
+
+    Nodes on the plane count as positive, so a zone lying on the positive side
+    of a plane through its boundary would have no negative node and not be cut,
+    while the same plane on the other side would. Turned around, the nodes on
+    the plane are the positive ones and the boundary is cut either way.
+
+    Returns:
+        *f*, or ``-f``.
+    """
+    on = f == 0.0
+    if on.any() and not on.all() and (f >= 0.0).all():
+        return -f
+    return f
 
 
 def _ordered_piece(
@@ -798,6 +817,23 @@ def ordered_cut(
     return None
 
 
+def clip_points(piece: Piece, normal: Sequence[float], offset: float) -> Piece | None:
+    """Keep the points of a piece of points on the positive side of a plane.
+
+    Returns:
+        The points left, ``None`` if there are none.
+    """
+    f = piece.coords @ np.asarray(normal, dtype=np.float64) + float(offset)
+    kept = []
+    for corners, owners in piece.fe_cells():
+        keep = f[corners[:, 0]] >= 0.0
+        if keep.any():
+            kept.append((corners[keep], owners[keep]))
+    if not kept:
+        return None
+    return Piece(piece.weights, piece.coords, 0, kept)
+
+
 def clip_lines(piece: Piece, normal: Sequence[float], offset: float) -> Piece | None:
     """Keep the part of a line piece on the positive side of a plane.
 
@@ -854,17 +890,6 @@ def merge_points(coords: FloatArray, rtol: float = 1e-9) -> IntArray:
     labels = _components(pairs[:, 0], pairs[:, 1], len(coords))
     _, first = np.unique(labels, return_index=True)
     return first[labels].astype(np.int64)
-
-
-def regions(cells: IntArray, num_points: int) -> IntArray:
-    """Return the connected region of each cell, cells joined by shared points."""
-    count = len(cells)
-    owner = np.repeat(np.arange(count, dtype=np.int64), cells.shape[1])
-    graph_a = owner + num_points
-    graph_b = cells.ravel()
-    labels = _components(graph_a, graph_b, num_points + count)
-    _, region = np.unique(labels[num_points:], return_inverse=True)
-    return region.astype(np.int64)
 
 
 def orient(rings: IntArray, coords: FloatArray, normal: Sequence[float]) -> IntArray:

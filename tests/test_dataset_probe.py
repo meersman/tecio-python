@@ -313,6 +313,55 @@ class TestZones:
         ds.set_grid("x", "y")
         assert ds.probe((0.5, 0.5)).zones[0].num_nodes == 1
 
+    def test_many_points(self) -> None:
+        """Thousands of points in an ordered zone match its FE copy.
+
+        Demonstrates:
+        - Ordered zones are searched through boxes of blocks of cells
+        """
+        rng = np.random.default_rng(5)
+        i, j, k = np.meshgrid(
+            np.linspace(0, 1, 70),
+            np.linspace(0, 1, 40) ** 3,
+            np.linspace(0, 1, 10),
+            indexing="ij",
+        )
+        x, y, z = i + 0.05 * np.sin(5.0 * j), j + 0.01 * k, k
+        ds = Dataset()
+        ds.create_ordered_zone(data={"x": x, "y": y, "z": z, "f": _linear(x, y, z)})
+        ds.set_grid("x", "y", "z")
+        points = rng.uniform(-0.05, 1.05, (3000, 3))
+        f = _values(ds.probe(points))
+        np.testing.assert_allclose(_values(ds.to_fe().probe(points)), f)
+        found = np.isfinite(f)
+        assert found.sum() > 2000
+        np.testing.assert_allclose(f[found], _linear(*points[found].T))
+
+    def test_box_search(self) -> None:
+        """The search of boxes in groups finds every box holding each point."""
+        from tecio._probe import box_hits
+
+        rng = np.random.default_rng(6)
+        centres = rng.uniform(0.0, 1.0, (40000, 3))
+        half = rng.uniform(0.0, 0.05, (40000, 3))
+        points = rng.uniform(0.0, 1.0, (200, 3))
+        lo, hi = centres - half, centres + half
+        found = set(zip(*box_hits(points, lo, hi), strict=True))
+        inside = np.all(
+            (lo[None] <= points[:, None]) & (points[:, None] <= hi[None]), axis=2
+        )
+        assert found == set(zip(*np.nonzero(inside), strict=True))
+
+    def test_nondimensional(self) -> None:
+        """Probes keep the nondimensional state of the values, and of the grid."""
+        ds = _cube()
+        ds.nondimensionalize(["f", "x"], by=2.0)
+        probe = ds.probe((0.2, 0.5, 0.5))
+        assert probe.reference.nondimensional() == {
+            "f": (2.0, "value"),
+            "x": (2.0, "value"),
+        }
+
     def test_cell_values(self) -> None:
         """A cell-centered value is that of the cell, nodal at the point."""
         ds = _cube()
@@ -463,6 +512,28 @@ class TestNondimensionalize:
         assert ds.nondimensionalize(by={"U": 3.0, "p": 1.0e5}) == ["U", "p"]
         np.testing.assert_allclose(ds.zones[0]["U"], 1.0)
         assert ds.reference.nondimensional()["U"] == (3.0, "value")
+
+    def test_outside(self) -> None:
+        """A probe of a point in no zone has nothing to scale by."""
+        ds = _flow()
+        with pytest.raises(ValueError, match="no zone"):
+            ds.nondimensionalize(by=ds.probe((5.0, 0.5, 0.5)))
+        assert ds.reference.nondimensional() == {}
+
+    def test_mapping_grid(self) -> None:
+        """A mapping that names grid variables scales them too."""
+        ds = _flow()
+        names = ds.nondimensionalize(by={"x": 0.5, "y": 0.5, "z": 0.5, "p": 1.0e5})
+        assert names == ["x", "y", "z", "p"]
+        np.testing.assert_allclose(ds.zones[0]["x"][-1, 0, 0], 2.0)
+
+    def test_all_or_nothing(self) -> None:
+        """A scale that cannot be used leaves every variable as it was."""
+        ds = _flow()
+        with pytest.raises(ValueError, match="'q'"):
+            ds.nondimensionalize(["p", "U", "q"], by={"p": 1.0e5, "U": 3.0, "q": 0.0})
+        assert ds.reference.nondimensional() == {}
+        np.testing.assert_allclose(ds.zones[0]["U"], 3.0)
 
     def test_one_point_only(self) -> None:
         """A probe of more than one point gives no single scale."""
