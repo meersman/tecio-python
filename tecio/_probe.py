@@ -1,0 +1,519 @@
+"""Point probes: the cell holding each point, and the weights of its nodes.
+
+Finding the cell is the costly part. A k-d tree of the nodes gives the nodes
+nearest each point, and the cells around them are tested first. Cells far longer
+than wide, as in a boundary layer, can hold a point whose nearest nodes are not
+theirs, so points not found that way are tested against every cell whose
+bounding box holds them. The tree is built once per grid, and the cell and
+weights of each point once per grid, for all the variables and times on it.
+
+A cell is split into simplices, tetrahedra in 3-D and triangles in 2-D, and the
+value at a point is the linear interpolation of the simplex holding it, exact for
+linear fields as the slices are. A polygon or polyhedron is split around the mean
+of its face nodes.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
+from scipy import sparse
+from scipy.spatial import KDTree
+
+from ._constants import ZoneType
+from ._cut import _AS_CORNERS, _CLASSIC, IntArray, Source, _ordered_corners
+
+FloatArray = npt.NDArray[np.float64]
+
+# Simplices of a brick (6 tetrahedra about the diagonal 0-6), a quadrilateral and
+# a bar, in corner positions
+_SIMPLICES = {
+    8: np.array([
+        [0, 1, 2, 6],
+        [0, 2, 3, 6],
+        [0, 3, 7, 6],
+        [0, 7, 4, 6],
+        [0, 4, 5, 6],
+        [0, 5, 1, 6],
+    ]),
+    4: np.array([[0, 1, 2], [0, 2, 3]]),
+    2: np.array([[0, 1]]),
+}
+_NEAREST = (8, 64)
+_BLOCK = 8
+_TOLERANCE = 1e-9
+_CHUNK = 2**18
+
+
+class Locator:
+    """Find the cells of one zone holding points, and their interpolation weights."""
+
+    def __init__(self, src: Source) -> None:
+        self.src = src
+        self._coords: FloatArray | None = None
+        self._ordered_boxes: tuple[FloatArray, FloatArray] | None = None
+        self._tree: KDTree | None = None
+        self._incidence: tuple[IntArray, IntArray] | None = None
+        self._faces: Any = None
+
+    @property
+    def coords(self) -> FloatArray:
+        """Node coordinates in float64, made when a tree or polyhedra need them."""
+        if self._coords is None:
+            self._coords = self.src.coords()
+        return self._coords
+
+    def _xyz(self, nodes: IntArray) -> FloatArray:
+        """Return the coordinates of some nodes, without copying all of them."""
+        return np.stack(
+            [np.asarray(g[nodes], dtype=np.float64) for g in self.src.grid], axis=-1
+        )
+
+    # -- Cells ---------------------------------------------------------------------
+
+    def corners(self, cells: IntArray) -> IntArray:
+        """Return the corners of cells as bricks, quadrilaterals or bars."""
+        zone = self.src.zone
+        kind = zone.zone_type
+        if kind is ZoneType.ORDERED:
+            dims = self.src.dims or ()
+            index = np.unravel_index(cells, tuple(n - 1 for n in dims), order="F")
+            return _ordered_corners(dims, index)
+        if kind in _CLASSIC:
+            return np.asarray(zone.node_map, dtype=np.int64)[cells][
+                :, list(_CLASSIC[kind])
+            ]
+        shapes = list(zone.section_shapes or ())
+        maps = [np.asarray(m, dtype=np.int64) for m in zone.node_maps or ()]
+        offsets = np.cumsum([0, *(len(m) for m in maps)])
+        section = np.searchsorted(offsets, cells, side="right") - 1
+        width = {1: 2, 2: 4, 3: 8}[self.src.dimension]
+        out = np.empty((len(cells), width), dtype=np.int64)
+        for s, (shape, m) in enumerate(zip(shapes, maps, strict=True)):
+            rows = section == s
+            out[rows] = m[cells[rows] - offsets[s]][:, list(_AS_CORNERS[shape])]
+        return out
+
+    def _cells_of_nodes(self, nodes: IntArray) -> tuple[IntArray, IntArray]:
+        """Return the cells around each node, as ``(entry, cell)`` pairs."""
+        src = self.src
+        if src.zone.zone_type is ZoneType.ORDERED:
+            dims = src.dims or ()
+            index = np.unravel_index(nodes, dims, order="F")
+            cell_dims = tuple(n - 1 for n in dims)
+            entries, cells = [], []
+            for shift in np.ndindex(*(2,) * len(dims)):
+                c = [i - s for i, s in zip(index, shift, strict=True)]
+                ok = np.all(
+                    [(x >= 0) & (x < n) for x, n in zip(c, cell_dims, strict=True)],
+                    axis=0,
+                )
+                entries.append(np.flatnonzero(ok))
+                cells.append(
+                    np.ravel_multi_index(tuple(x[ok] for x in c), cell_dims, order="F")
+                )
+            return np.concatenate(entries), np.concatenate(cells).astype(np.int64)
+        offsets, members = self._node_cells()
+        starts, ends = offsets[nodes], offsets[nodes + 1]
+        counts = ends - starts
+        entries = np.repeat(np.arange(len(nodes)), counts)
+        within = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
+        return entries, members[np.repeat(starts, counts) + within]
+
+    def _node_cells(self) -> tuple[IntArray, IntArray]:
+        """Return the cells of each node, compressed: offsets and cells."""
+        if self._incidence is None:
+            src = self.src
+            if src.is_poly:
+                offsets, nodes, left, right = self.faces()
+                face = np.repeat(np.arange(len(offsets) - 1), np.diff(offsets))
+                node = np.r_[nodes, nodes]
+                cell = np.r_[left[face], right[face]]
+            else:
+                parts = [(c, np.repeat(ids, c.shape[1])) for c, ids in src.blocks()]
+                node = np.concatenate([c.ravel() for c, _ in parts])
+                cell = np.concatenate([i for _, i in parts])
+            keep = cell >= 0
+            pairs = np.unique(np.column_stack([node[keep], cell[keep]]), axis=0)
+            offsets = np.searchsorted(pairs[:, 0], np.arange(src.num_nodes + 1))
+            self._incidence = (offsets.astype(np.int64), pairs[:, 1].astype(np.int64))
+        return self._incidence
+
+    def faces(self) -> Any:
+        if self._faces is None:
+            self._faces = self.src.faces()
+        return self._faces
+
+    # -- Locating ------------------------------------------------------------------
+
+    def locate(
+        self, points: FloatArray
+    ) -> tuple[npt.NDArray[np.bool_], sparse.csr_array, IntArray]:
+        """Return which points are in the zone, their weights and their cells.
+
+        Returns:
+            A mask of the points found, the weights ``(points, nodes)`` with empty
+            rows for the others, and the cell of each point, -1 if none.
+        """
+        count = len(points)
+        cell = np.full(count, -1, dtype=np.int64)
+        rows: list[IntArray] = []
+        cols: list[IntArray] = []
+        vals: list[FloatArray] = []
+        low = np.array([float(np.min(g)) for g in self.src.grid])
+        high = np.array([float(np.max(g)) for g in self.src.grid])
+        span = float(np.max(high - low)) or 1.0
+        inside = np.all(
+            (points >= low - 1e-9 * span) & (points <= high + 1e-9 * span), axis=1
+        )
+        todo = np.flatnonzero(inside)
+        if self.src.zone.zone_type is ZoneType.ORDERED and len(todo):
+            self._locate_ordered(points, todo, cell, rows, cols, vals)
+            todo = np.zeros(0, dtype=np.int64)
+        if self._tree is None and len(todo):
+            self._tree = KDTree(self.coords)
+        for k in _NEAREST:
+            if not len(todo):
+                break
+            k = min(k, len(self.coords))
+            assert self._tree is not None
+            _, near = self._tree.query(points[todo], k=k)
+            near = np.asarray(near).reshape(len(todo), -1)
+            entry, cells = self._cells_of_nodes(near.ravel())
+            owner = todo[entry // near.shape[1]]
+            pairs = np.unique(np.column_stack([owner, cells]), axis=0)
+            found = self._test(points, pairs[:, 0], pairs[:, 1], cell, rows, cols, vals)
+            todo = todo[~found[todo]]
+        if len(todo):
+            self._scan(points, todo, cell, rows, cols, vals)
+        weights = sparse.csr_array(
+            (
+                np.concatenate(vals) if vals else np.zeros(0),
+                (
+                    np.concatenate(rows) if rows else np.zeros(0, dtype=np.int64),
+                    np.concatenate(cols) if cols else np.zeros(0, dtype=np.int64),
+                ),
+            ),
+            shape=(count, self.src.num_nodes),
+        )
+        return cell >= 0, weights, cell
+
+    def _locate_ordered(self, points, todo, cell, rows, cols, vals) -> None:
+        """Find points in an ordered zone through the boxes of blocks of cells.
+
+        The box of each block of ``8 x 8 x 8`` cells holds all of them, however
+        stretched, so the cells of the blocks whose box holds a point are all the
+        candidates there are.
+        """
+        dims = self.src.dims or ()
+        cell_dims = tuple(n - 1 for n in dims)
+        lo, hi = self._block_boxes()
+        flat_lo = lo.reshape(-1, lo.shape[-1], order="F")
+        flat_hi = hi.reshape(-1, hi.shape[-1], order="F")
+        block_dims = lo.shape[:-1]
+        owners, cells = [], []
+        for point in todo:
+            hit = np.flatnonzero(
+                np.all((flat_lo <= points[point]) & (points[point] <= flat_hi), axis=1)
+            )
+            for block in hit:
+                index = np.unravel_index(block, block_dims, order="F")
+                ranges = [
+                    np.arange(b * _BLOCK, min((b + 1) * _BLOCK, n))
+                    for b, n in zip(index, cell_dims, strict=True)
+                ]
+                grids = np.meshgrid(*ranges, indexing="ij")
+                ids = np.ravel_multi_index(
+                    tuple(g.ravel() for g in grids), cell_dims, order="F"
+                )
+                cells.append(ids.astype(np.int64))
+                owners.append(np.full(len(ids), point, dtype=np.int64))
+        if cells:
+            owners_all, cells_all = np.concatenate(owners), np.concatenate(cells)
+            for lo_ in range(0, len(owners_all), _CHUNK):
+                self._test(
+                    points,
+                    owners_all[lo_ : lo_ + _CHUNK],
+                    cells_all[lo_ : lo_ + _CHUNK],
+                    cell,
+                    rows,
+                    cols,
+                    vals,
+                )
+
+    def _block_boxes(self) -> tuple[FloatArray, FloatArray]:
+        """Return the low and high corners of the box of each block of cells."""
+        if self._ordered_boxes is None:
+            dims = self.src.dims or ()
+            span = max(float(np.ptp(g)) for g in self.src.grid) or 1.0
+            pad = 1e-9 * span
+            lows, highs = [], []
+            for g in self.src.grid:
+                values = np.asarray(g).reshape(dims, order="F")
+                lows.append(_reduce_blocks(values, np.minimum).astype(np.float64) - pad)
+                highs.append(
+                    _reduce_blocks(values, np.maximum).astype(np.float64) + pad
+                )
+            self._ordered_boxes = (np.stack(lows, axis=-1), np.stack(highs, axis=-1))
+        return self._ordered_boxes
+
+    def _scan(self, points, todo, cell, rows, cols, vals) -> None:
+        """Test the points left against every cell whose box holds them."""
+        boxes = self._boxes()
+        for point in todo:
+            if cell[point] >= 0:
+                continue
+            lo, hi, ids = boxes
+            hit = np.all((points[point] >= lo) & (points[point] <= hi), axis=1)
+            candidates = ids[hit]
+            if len(candidates):
+                owners = np.full(len(candidates), point, dtype=np.int64)
+                self._test(points, owners, candidates, cell, rows, cols, vals)
+
+    def _boxes(self) -> tuple[FloatArray, FloatArray, IntArray]:
+        if not hasattr(self, "_box_cache"):
+            lows, highs, all_ids = [], [], []
+            pad = 1e-9 * (float(np.ptp(self.coords, axis=0).max()) or 1.0)
+            if self.src.is_poly:
+                offsets, nodes, left, right = self.faces()
+                face = np.repeat(np.arange(len(offsets) - 1), np.diff(offsets))
+                cell = np.r_[left[face], right[face]]
+                node = np.r_[nodes, nodes]
+                keep = cell >= 0
+                cell, node = cell[keep], node[keep]
+                n = int(cell.max()) + 1
+                lo = np.full((n, self.coords.shape[1]), np.inf)
+                hi = np.full((n, self.coords.shape[1]), -np.inf)
+                np.minimum.at(lo, cell, self.coords[node])
+                np.maximum.at(hi, cell, self.coords[node])
+                lows, highs, all_ids = [lo], [hi], [np.arange(n)]
+            else:
+                for corners, ids in self.src.blocks():
+                    c = self._xyz(corners)
+                    lows.append(c.min(axis=1))
+                    highs.append(c.max(axis=1))
+                    all_ids.append(ids)
+            self._box_cache = (
+                np.concatenate(lows) - pad,
+                np.concatenate(highs) + pad,
+                np.concatenate(all_ids),
+            )
+        return self._box_cache
+
+    def _test(
+        self, points, owners, cells, cell, rows, cols, vals
+    ) -> npt.NDArray[np.bool_]:
+        """Test points in candidate cells, keep the first cell holding each.
+
+        Returns:
+            The mask of all points found so far.
+        """
+        open_ = cell[owners] < 0
+        owners, cells = owners[open_], cells[open_]
+        if not len(owners):
+            return cell >= 0
+        if self.src.is_poly:
+            simplices, nodes, weights_of = self._poly_simplices(cells)
+        else:
+            corners = self.corners(cells)
+            pattern = _SIMPLICES[corners.shape[1]]
+            nodes = corners[:, pattern]  # (pairs, simplices, d + 1)
+            simplices = None
+            weights_of = None
+        pair_of = np.repeat(np.arange(len(owners)), nodes.shape[1])
+        verts = nodes.reshape(-1, nodes.shape[2])
+        corners_xyz = (
+            self._vertex_coords(verts, simplices)
+            if simplices is not None
+            else self._xyz(verts)
+        )
+        lam, ok = _barycentric(corners_xyz, points[owners[pair_of]])
+        hit = np.flatnonzero(ok)
+        # The first simplex holding each point
+        point_of = owners[pair_of[hit]]
+        order = np.argsort(point_of, kind="stable")
+        hit = hit[order]
+        _, first = np.unique(point_of[order], return_index=True)
+        hit = hit[first]
+        points_found = owners[pair_of[hit]]
+        cell[points_found] = cells[pair_of[hit]]
+        if simplices is None:
+            rows.append(np.repeat(points_found, verts.shape[1]))
+            cols.append(verts[hit].ravel())
+            vals.append(lam[hit].ravel())
+        else:
+            assert weights_of is not None
+            r, c, v = weights_of(hit, lam[hit], points_found)
+            rows.append(r)
+            cols.append(c)
+            vals.append(v)
+        return cell >= 0
+
+    # -- Polygons and polyhedra ----------------------------------------------------
+
+    def _poly_simplices(self, cells: IntArray):
+        """Split candidate poly cells around the mean of their face nodes.
+
+        Returns:
+            Marker, the simplices as vertex ids (a vertex past the nodes is the
+            centroid of its pair's cell), and a function giving the weights.
+        """
+        offsets, nodes, left, right = self.faces()
+        dimension = self.src.dimension
+        face_of_cell_cell = np.r_[left, right]
+        face_ids = np.r_[np.arange(len(left)), np.arange(len(right))]
+        order = np.argsort(face_of_cell_cell, kind="stable")
+        sorted_cells = face_of_cell_cell[order]
+        sorted_faces = face_ids[order]
+        starts = np.searchsorted(sorted_cells, cells)
+        ends = np.searchsorted(sorted_cells, cells, side="right")
+        counts = ends - starts
+        pair = np.repeat(np.arange(len(cells)), counts)
+        within = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
+        faces = sorted_faces[np.repeat(starts, counts) + within]
+        sizes = offsets[faces + 1] - offsets[faces]
+        centroid = len(self.coords) + pair  # virtual vertex per pair
+        simplices = []
+        owner_pair = []
+        if dimension == 2:
+            a = nodes[offsets[faces]]
+            b = nodes[offsets[faces] + 1]
+            simplices.append(np.column_stack([a, b, centroid]))
+            owner_pair.append(pair)
+        else:
+            max_size = int(sizes.max()) if len(sizes) else 0
+            for k in range(1, max_size - 1):
+                use = sizes > k + 1
+                f = faces[use]
+                simplices.append(
+                    np.column_stack([
+                        nodes[offsets[f]],
+                        nodes[offsets[f] + k],
+                        nodes[offsets[f] + k + 1],
+                        centroid[use],
+                    ])
+                )
+                owner_pair.append(pair[use])
+        simplex_nodes = np.concatenate(simplices)
+        simplex_pair = np.concatenate(owner_pair)
+        # Centroid of each pair's cell: mean over its face nodes
+        node_lists = [nodes[offsets[f] : offsets[f + 1]] for f in faces]
+        lengths = np.array([len(n) for n in node_lists], dtype=np.int64)
+        flat = np.concatenate(node_lists) if node_lists else np.zeros(0, dtype=np.int64)
+        flat_pair = np.repeat(pair, lengths)
+        sums = np.zeros((len(cells), self.coords.shape[1]))
+        np.add.at(sums, flat_pair, self.coords[flat])
+        hits = np.bincount(flat_pair, minlength=len(cells))
+        self._centroids = sums / np.maximum(hits, 1)[:, None]
+        self._poly_parts = (flat, flat_pair, hits)
+        # Reorder simplices by pair, as the caller expects (pairs, simplices, d+1)
+        order = np.argsort(simplex_pair, kind="stable")
+        simplex_nodes, simplex_pair = simplex_nodes[order], simplex_pair[order]
+        per = np.bincount(simplex_pair, minlength=len(cells))
+        width = int(per.max()) if len(per) else 0
+        table = np.full((len(cells), width, dimension + 1), -1, dtype=np.int64)
+        slot = np.arange(len(simplex_pair)) - np.repeat(np.cumsum(per) - per, per)
+        table[simplex_pair, slot] = simplex_nodes
+        # Missing simplices repeat the first of the pair, harmless duplicates
+        missing = table[:, :, 0] < 0
+        table[missing] = np.repeat(table[:, :1], width, axis=1)[missing]
+
+        def weights_of(hit, lam, found):
+            verts = table.reshape(-1, dimension + 1)[hit]
+            rows, cols, vals = [], [], []
+            for j in range(dimension + 1):
+                v = verts[:, j]
+                real = v < len(self.coords)
+                rows.append(found[real])
+                cols.append(v[real])
+                vals.append(lam[real, j])
+                virtual = np.flatnonzero(~real)
+                if len(virtual):
+                    p = v[virtual] - len(self.coords)
+                    flat_, flat_pair_, hits_ = self._poly_parts
+                    take = np.isin(flat_pair_, p)
+                    member_pair = flat_pair_[take]
+                    member_node = flat_[take]
+                    share = np.zeros(len(cells))
+                    share[p] = lam[virtual, j]
+                    point_of_pair = np.full(len(cells), -1, dtype=np.int64)
+                    point_of_pair[p] = found[virtual]
+                    rows.append(point_of_pair[member_pair])
+                    cols.append(member_node)
+                    vals.append(share[member_pair] / hits_[member_pair])
+            return np.concatenate(rows), np.concatenate(cols), np.concatenate(vals)
+
+        return True, table, weights_of
+
+    def _vertex_coords(self, verts: IntArray, _: Any) -> FloatArray:
+        real = np.minimum(verts, len(self.coords) - 1)
+        out = self.coords[real]
+        virtual = verts >= len(self.coords)
+        out[virtual] = self._centroids[verts[virtual] - len(self.coords)]
+        return out
+
+
+def _reduce_blocks(values: npt.NDArray[Any], reduce: Any) -> npt.NDArray[Any]:
+    """Reduce node values over blocks of ``_BLOCK`` cells along every axis.
+
+    A block of cells spans the nodes from its first to one past its last cell, so
+    neighboring blocks share their boundary nodes.
+
+    Returns:
+        The reduced values, one per block.
+    """
+    out = values
+    for axis in range(values.ndim):
+        count = out.shape[axis] - 1
+        starts = np.arange(0, max(count, 1), _BLOCK)
+        reduced = reduce.reduceat(out, starts, axis=axis)
+        if len(starts) > 1:
+            bound = np.take(out, starts[1:], axis=axis)
+            head = [slice(None)] * out.ndim
+            head[axis] = slice(0, len(starts) - 1)
+            reduced[tuple(head)] = reduce(reduced[tuple(head)], bound)
+        out = reduced
+    return out
+
+
+def _barycentric(
+    corners: FloatArray, points: FloatArray
+) -> tuple[FloatArray, npt.NDArray[np.bool_]]:
+    """Return the barycentric coordinates of points in simplices, and whether in.
+
+    Degenerate simplices, of repeated nodes, hold no point.
+    """
+    d = corners.shape[2]
+    base = corners[:, 0]
+    edges = np.transpose(corners[:, 1:] - base[:, None], (0, 2, 1))  # (n, d, d)
+    det = np.linalg.det(edges)
+    scale = np.abs(edges).max(axis=(1, 2)) ** d
+    good = np.abs(det) > 1e-12 * np.maximum(scale, 1e-300)
+    lam = np.full((len(corners), d + 1), -1.0)
+    if good.any():
+        solved = np.linalg.solve(edges[good], (points[good] - base[good])[:, :, None])[
+            :, :, 0
+        ]
+        lam[good, 1:] = solved
+        lam[good, 0] = 1.0 - solved.sum(axis=1)
+    inside = good & (lam >= -_TOLERANCE).all(axis=1)
+    return lam, inside
+
+
+def as_points(points: Any, dimension: int) -> FloatArray:
+    """Return probe points ``(n, dimension)`` in float64.
+
+    Raises:
+        ValueError: If the points do not have *dimension* coordinates.
+    """
+    array = np.asarray(points, dtype=np.float64)
+    if array.ndim == 1:
+        array = array[None, :]
+    if array.ndim != 2 or array.shape[1] != dimension:
+        raise ValueError(
+            f"Points need {dimension} coordinates, one per grid variable, got shape "
+            f"{np.shape(points)}."
+        )
+    return array

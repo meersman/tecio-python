@@ -65,6 +65,7 @@
       ~Dataset.nondimensionalize
       ~Dataset.pop_variable
       ~Dataset.pop_zone
+      ~Dataset.probe
       ~Dataset.redimensionalize
       ~Dataset.rename_variable
       ~Dataset.reorder_variables
@@ -80,6 +81,8 @@
       ~Dataset.set_vector
       ~Dataset.share_connectivity
       ~Dataset.share_variables
+      ~Dataset.slice
+      ~Dataset.slice_line
       ~Dataset.stack_time
       ~Dataset.time_series
       ~Dataset.to_fe

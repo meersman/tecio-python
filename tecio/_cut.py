@@ -1,0 +1,900 @@
+"""Geometry of slices: cut the cells of a zone by a plane and chain the pieces.
+
+A plane ``A x + B y + C z + D = 0`` is a value ``f`` at every node. A node is on
+the positive side when ``f >= 0``, so a node on the plane counts as positive and a
+cell is cut only when its nodes take both sides. An edge between nodes of both
+sides is cut at ``w = f(p) / (f(p) - f(q))``; a node on the plane is the point
+itself. Points are keyed by the edge or node they come from, so cells that share
+an edge share the point, and a slice has no holes where its zone has none.
+
+Every cut is linear interpolation along the edges of the cells, kept as a sparse
+matrix ``W`` from the nodes of the zone to the points of the slice. A value of the
+zone is ``W @ values`` on the slice, the same matrix for every variable and for
+every time of a grid that does not move. A second cut multiplies the matrices.
+
+Cells are cut by their faces: a face crossed by the plane gives a segment between
+the points on two of its edges, and the segments of a volume cell close into a
+ring, the polygon of the cell on the plane. Surface cells give segments and line
+cells give points. Classic and FEMIXED cells are handled as bricks,
+quadrilaterals and bars with repeated nodes, which give zero-length segments that
+are dropped. Polyhedra and polygons are cut through their faces.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import numpy.typing as npt
+from scipy import sparse
+from scipy.sparse import csgraph
+
+from ._constants import FeCellShape, ZoneType
+from ._elements import _BRICK_FACES
+
+if TYPE_CHECKING:
+    from ._zone import Zone
+
+IntArray = npt.NDArray[np.int64]
+FloatArray = npt.NDArray[np.float64]
+
+# Corners of each cell as a brick, quadrilateral or bar, repeating nodes
+_AS_CORNERS: dict[FeCellShape, tuple[int, ...]] = {
+    FeCellShape.BAR: (0, 1),
+    FeCellShape.TRIANGLE: (0, 1, 2, 2),
+    FeCellShape.QUADRILATERAL: (0, 1, 2, 3),
+    FeCellShape.TETRAHEDRON: (0, 1, 2, 2, 3, 3, 3, 3),
+    FeCellShape.PYRAMID: (0, 1, 2, 3, 4, 4, 4, 4),
+    FeCellShape.PRISM: (0, 1, 2, 2, 3, 4, 5, 5),
+    FeCellShape.HEXAHEDRON: (0, 1, 2, 3, 4, 5, 6, 7),
+}
+_CLASSIC: dict[ZoneType, tuple[int, ...]] = {
+    ZoneType.FELINESEG: (0, 1),
+    ZoneType.FETRIANGLE: (0, 1, 2, 2),
+    ZoneType.FEQUADRILATERAL: (0, 1, 2, 3),
+    ZoneType.FETETRAHEDRON: (0, 1, 2, 2, 3, 3, 3, 3),
+    ZoneType.FEBRICK: (0, 1, 2, 3, 4, 5, 6, 7),
+}
+_WIDTH_DIMENSION = {2: 1, 4: 2, 8: 3}
+_CHUNK = 2**20
+
+
+# ======================================================================================
+# Zones as nodes and cells
+# ======================================================================================
+
+
+def var_position(zone: Zone, name: str) -> int:
+    """Return the position of variable *name* in a zone of a dataset.
+
+    Raises:
+        ValueError: If the zone is in no dataset.
+    """
+    dataset = zone.dataset
+    if dataset is None:
+        raise ValueError(f"Zone {zone.title!r} is in no dataset.")
+    return dataset._var_pos[name]
+
+
+@dataclass
+class Source:
+    """The nodes and cells of one zone, as a slice or a probe needs them.
+
+    Node and cell indices follow the arrays of the zone raveled in Fortran order,
+    as a file stores them.
+    """
+
+    zone: Zone
+    grid: tuple[npt.NDArray[Any], ...]  # raveled grid arrays, as stored
+    dimension: int  # cell dimension
+    dims: tuple[int, ...] | None = None  # natural dimensions of an ordered zone
+    num_nodes: int = 0
+
+    @property
+    def is_poly(self) -> bool:
+        """Whether the cells are polygons or polyhedra, given by faces."""
+        return self.zone.zone_type in (ZoneType.FEPOLYGON, ZoneType.FEPOLYHEDRON)
+
+    def plane(self, normal: Sequence[float], offset: float) -> FloatArray:
+        """Return ``normal . x + offset`` at every node, in float64."""
+        f = np.full(self.num_nodes, float(offset))
+        for coefficient, values in zip(normal, self.grid, strict=True):
+            if coefficient:
+                f += np.multiply(values, float(coefficient), dtype=np.float64)
+        return f
+
+    def coords(self) -> FloatArray:
+        """Return the node coordinates ``(num_nodes, d)`` in float64."""
+        return np.column_stack([np.asarray(g, dtype=np.float64) for g in self.grid])
+
+    def blocks(self) -> Iterator[tuple[IntArray, IntArray]]:
+        """Yield the cells in chunks, as ``(corners, cell ids)``.
+
+        Corners are those of a brick, quadrilateral or bar, nodes repeated for other
+        shapes. Polygonal zones have no fixed corners: use their faces.
+
+        Raises:
+            ValueError: For a polygonal zone.
+        """
+        zone = self.zone
+        kind = zone.zone_type
+        if kind is ZoneType.ORDERED:
+            dims = self.dims or ()
+            cell_dims = tuple(n - 1 for n in dims)
+            total = int(np.prod(cell_dims))
+            for lo in range(0, total, _CHUNK):
+                ids = np.arange(lo, min(lo + _CHUNK, total), dtype=np.int64)
+                index = np.unravel_index(ids, cell_dims, order="F")
+                yield _ordered_corners(dims, index), ids
+        elif kind in _CLASSIC:
+            nodes = np.asarray(zone.node_map, dtype=np.int64)
+            columns = list(_CLASSIC[kind])
+            for lo in range(0, len(nodes), _CHUNK):
+                ids = np.arange(lo, min(lo + _CHUNK, len(nodes)), dtype=np.int64)
+                yield nodes[lo : lo + _CHUNK][:, columns], ids
+        elif kind is ZoneType.FEMIXED:
+            offset = 0
+            for shape, maps in zip(
+                zone.section_shapes or (), zone.node_maps or (), strict=True
+            ):
+                maps = np.asarray(maps, dtype=np.int64)
+                columns = list(_AS_CORNERS[FeCellShape(shape)])
+                for lo in range(0, len(maps), _CHUNK):
+                    part = maps[lo : lo + _CHUNK]
+                    ids = np.arange(len(part), dtype=np.int64) + offset + lo
+                    yield part[:, columns], ids
+                offset += len(maps)
+        else:
+            raise ValueError(f"Zone {zone.title!r} has no corner cells.")
+
+    def faces(self) -> tuple[IntArray, IntArray, IntArray, IntArray]:
+        """Return the faces of a poly zone: offsets, nodes, left and right cells."""
+        zone = self.zone
+        nodes = np.asarray(zone.face_nodes, dtype=np.int64)
+        counts = zone.face_node_counts
+        counts = (
+            np.full(len(nodes) // 2, 2, dtype=np.int64)
+            if counts is None
+            else np.asarray(counts, dtype=np.int64)
+        )
+        offsets = np.concatenate([[0], np.cumsum(counts)])
+        left = np.asarray(zone.face_left_elements, dtype=np.int64)
+        right = np.asarray(zone.face_right_elements, dtype=np.int64)
+        return offsets, nodes, left, right
+
+
+def source_of(zone: Zone, grid: Sequence[str]) -> Source:
+    """Return the nodes and cells of *zone* on the grid variables *grid*.
+
+    Raises:
+        ValueError: If a grid variable is passive in the zone, or the zone has no
+            connectivity.
+    """
+    arrays = []
+    for name in grid:
+        values = zone._vars[var_position(zone, name)]._values
+        if values is None:
+            raise ValueError(
+                f"Grid variable {name!r} is passive in zone {zone.title!r}."
+            )
+        arrays.append(np.ravel(values, order="F"))
+    dims = None
+    if zone.zone_type is ZoneType.ORDERED:
+        dims = tuple(n for n in zone.dimensions if n > 1) or (1,)
+        dimension = 0 if dims == (1,) else len(dims)
+    else:
+        dimension = zone.cell_dimension
+    return Source(zone, tuple(arrays), dimension, dims, len(arrays[0]))
+
+
+def _ordered_corners(dims: tuple[int, ...], index: tuple[IntArray, ...]) -> IntArray:
+    """Return the corner nodes of ordered cells, as a brick, quadrilateral or bar."""
+    strides = np.cumprod((1, *dims[:-1]))
+    if len(dims) == 3:
+        offsets = (
+            (0, 0, 0),
+            (1, 0, 0),
+            (1, 1, 0),
+            (0, 1, 0),
+            (0, 0, 1),
+            (1, 0, 1),
+            (1, 1, 1),
+            (0, 1, 1),
+        )
+    elif len(dims) == 2:
+        offsets = ((0, 0), (1, 0), (1, 1), (0, 1))
+    else:
+        offsets = ((0,), (1,))
+    base = sum(
+        np.asarray(i, dtype=np.int64) * s for i, s in zip(index, strides, strict=True)
+    )
+    shift = np.array([
+        sum(o * s for o, s in zip(off, strides, strict=True)) for off in offsets
+    ])
+    return np.asarray(base, dtype=np.int64)[:, None] + shift[None, :]
+
+
+def ordered_cells(dims: tuple[int, ...]) -> IntArray:
+    """Return every cell of ordered *dims* as corners, in Fortran cell order."""
+    cell_dims = tuple(n - 1 for n in dims)
+    index = np.unravel_index(np.arange(int(np.prod(cell_dims))), cell_dims, order="F")
+    return _ordered_corners(dims, index)
+
+
+def crossed_cells(
+    src: Source, positive: npt.NDArray[np.bool_]
+) -> tuple[IntArray, IntArray]:
+    """Return the corners and ids of the cells with nodes on both sides."""
+    if src.zone.zone_type is ZoneType.ORDERED and src.dims is not None:
+        dims = src.dims
+        side = positive.reshape(dims, order="F")
+        cell_dims = tuple(n - 1 for n in dims)
+        corners = np.ndindex(*(2,) * len(dims))
+        any_side = np.zeros(cell_dims, dtype=bool)
+        all_side = np.ones(cell_dims, dtype=bool)
+        for corner in corners:
+            view = side[
+                tuple(slice(c, c + n) for c, n in zip(corner, cell_dims, strict=True))
+            ]
+            any_side |= view
+            all_side &= view
+        index = np.nonzero(any_side & ~all_side)
+        ids = np.ravel_multi_index(index, cell_dims, order="F").astype(np.int64)
+        order = np.argsort(ids)
+        index = tuple(i[order] for i in index)
+        return _ordered_corners(dims, index), ids[order]
+    picked_corners, picked_ids = [], []
+    for corners, ids in src.blocks():
+        side = positive[corners]
+        cut = side.any(axis=1) & ~side.all(axis=1)
+        picked_corners.append(corners[cut])
+        picked_ids.append(ids[cut])
+    if not picked_corners:
+        width = {3: 8, 2: 4}.get(src.dimension, 2)
+        return np.zeros((0, width), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    return np.concatenate(picked_corners), np.concatenate(picked_ids)
+
+
+# ======================================================================================
+# Cutting
+# ======================================================================================
+
+
+@dataclass
+class Piece:
+    """What a plane leaves of one zone, or of an earlier piece.
+
+    ``weights`` gives the points from the nodes of the zone. Cells are rings of
+    point indices, segments or single points, each with the cell of the zone it
+    came from, -1 when it has none. An ordered piece has ``dims`` instead, its
+    points in Fortran order.
+    """
+
+    weights: sparse.csr_array
+    coords: FloatArray
+    dimension: int
+    cells: list[tuple[IntArray, IntArray]] = field(default_factory=list)
+    dims: tuple[int, ...] | None = None
+    polygons: bool = False  # from polyhedra, kept as polygons
+
+    @property
+    def num_points(self) -> int:
+        """Number of points."""
+        return int(self.coords.shape[0])
+
+    def fe_cells(self) -> list[tuple[IntArray, IntArray]]:
+        """Return the cells, those of an ordered piece made explicit."""
+        if self.dims is None:
+            return self.cells
+        if self.dims == (1,) or self.dimension == 0:
+            ids = np.arange(self.num_points, dtype=np.int64)
+            return [(ids[:, None], np.full(len(ids), -1, dtype=np.int64))]
+        corners = ordered_cells(self.dims)
+        return [(corners, np.full(len(corners), -1, dtype=np.int64))]
+
+
+def _edge_keys(u: IntArray, v: IntArray, f: FloatArray, n: int) -> IntArray:
+    """Return the key of the point where the plane cuts each edge ``u``-``v``.
+
+    A node on the plane is its own point, keyed by its index. Other points are
+    keyed by their edge, the same for both directions.
+    """
+    on_u = f[u] == 0.0
+    on_v = f[v] == 0.0
+    low = np.minimum(u, v)
+    high = np.maximum(u, v)
+    return np.where(on_u, u, np.where(on_v, v, n + low * n + high))
+
+
+def _cut_rings(
+    rings: IntArray,
+    owner: IntArray,
+    positive: npt.NDArray[np.bool_],
+    f: FloatArray,
+    n: int,
+) -> tuple[IntArray, IntArray]:
+    """Cut closed rings of nodes, faces or polygons, into segments of point keys.
+
+    A ring crossed twice gives one segment. One crossed four or more times, a
+    warped quadrilateral or a concave polygon, pairs each crossing to the negative
+    side with the next one back.
+
+    Returns:
+        The segments ``(s, 2)`` as point keys, and the owner of each.
+    """
+    if not len(rings):
+        return np.zeros((0, 2), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    width = rings.shape[1]
+    side = positive[rings]
+    cross = side != np.roll(side, -1, axis=1)
+    counts = cross.sum(axis=1)
+    segments, owners = [], []
+    for count in np.unique(counts[counts > 0]):
+        rows = np.flatnonzero(counts == count)
+        positions = np.nonzero(cross[rows])[1].reshape(len(rows), int(count))
+        leaving = side[rows, positions[:, 0]]  # first crossing leaves the positive side
+        positions = np.where(
+            leaving[:, None], positions, np.roll(positions, -1, axis=1)
+        )
+        u = np.take_along_axis(rings[rows], positions, axis=1)
+        v = np.take_along_axis(rings[rows], (positions + 1) % width, axis=1)
+        keys = _edge_keys(u, v, f, n)
+        segments.append(keys.reshape(-1, 2))
+        owners.append(np.repeat(owner[rows], int(count) // 2))
+    if not segments:
+        return np.zeros((0, 2), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    return np.concatenate(segments), np.concatenate(owners)
+
+
+def _points(keys: IntArray, f: FloatArray, n: int) -> tuple[IntArray, sparse.csr_array]:
+    """Return the point index of each key, and the weights of the points.
+
+    Returns:
+        The index of each key among the points, shaped as *keys*, and the
+        weights ``(points, n)``.
+    """
+    unique, inverse = np.unique(keys, return_inverse=True)
+    node = unique < n
+    edge = np.where(node, 0, unique - n)
+    p = np.where(node, unique, edge // max(n, 1))
+    q = np.where(node, unique, edge % max(n, 1))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        w = np.where(node, 0.0, f[p] / (f[p] - f[q]))
+    rows = np.arange(len(unique))
+    weights = sparse.csr_array(
+        (
+            np.concatenate([1.0 - w, w]),
+            (np.concatenate([rows, rows]), np.concatenate([p, q])),
+        ),
+        shape=(len(unique), n),
+    )
+    return inverse.reshape(keys.shape).astype(np.int64), weights
+
+
+def _drop_zero_length(
+    segments: IntArray, owners: IntArray
+) -> tuple[IntArray, IntArray]:
+    keep = segments[:, 0] != segments[:, 1]
+    return segments[keep], owners[keep]
+
+
+def cut_source(
+    src: Source, normal: Sequence[float], offset: float, ordered: bool = True
+) -> Piece | None:
+    """Return what the plane leaves of a zone, ``None`` if it misses the zone.
+
+    An ordered zone gives an ordered slice when *ordered* allows and one index
+    crosses the plane once on every line, see :func:`ordered_cut`.
+    """
+    f = src.plane(normal, offset)
+    positive = f >= 0.0
+    if positive.all() or not positive.any():
+        return None
+    if ordered and src.dims is not None and src.dimension > 0:
+        fast = ordered_cut(src.dims, f)
+        if fast is not None:
+            weights, dims = fast
+            return _ordered_piece(weights, _apply(weights, src, None), dims)
+    return _cut(src, None, None, f, src.num_nodes)
+
+
+def cut_piece(piece: Piece, normal: Sequence[float], offset: float) -> Piece | None:
+    """Cut a piece again, a surface to lines or lines to points.
+
+    Returns:
+        The new piece, ``None`` if the plane misses it.
+    """
+    f = piece.coords @ np.asarray(normal, dtype=np.float64) + float(offset)
+    if piece.dims is not None and piece.dimension > 0:
+        fast = ordered_cut(piece.dims, f)
+        if fast is not None:
+            weights, dims = fast
+            return _ordered_piece(weights @ piece.weights, weights @ piece.coords, dims)
+    return _cut(None, piece, piece.fe_cells(), f, piece.num_points)
+
+
+def _ordered_piece(
+    weights: sparse.csr_array, coords: FloatArray, dims: tuple[int, ...]
+) -> Piece:
+    dimension = 0 if dims == (1,) else len(dims)
+    return Piece(sparse.csr_array(weights), coords, dimension, dims=dims)
+
+
+def _cut(
+    src: Source | None,
+    piece: Piece | None,
+    blocks: list[tuple[IntArray, IntArray]] | None,
+    f: FloatArray,
+    n: int,
+) -> Piece | None:
+    """Cut the cells of a zone or a piece by the plane of values *f*.
+
+    Returns:
+        The new piece, ``None`` if the plane misses the cells.
+    """
+    positive = f >= 0.0
+    if positive.all() or not positive.any():
+        return None
+    if src is not None:
+        dimension = src.dimension
+    else:
+        assert piece is not None
+        dimension = piece.dimension
+    polygons = False
+    if src is not None and src.is_poly:
+        offsets, nodes, left, right = src.faces()
+        segments, owners = _cut_faces(
+            offsets, nodes, left, right, positive, f, n, dimension
+        )
+        polygons = dimension == 3
+    else:
+        if blocks is None:
+            assert src is not None
+            corners, ids = crossed_cells(src, positive)
+            blocks = [(corners, ids)]
+        segments, owners = _cut_blocks(blocks, positive, f, n, dimension)
+    if not len(segments):
+        return None
+    if dimension == 1:  # line cells give points
+        inverse, weights = _points(segments[:, 0], f, n)
+        coords = _apply(weights, src, piece)
+        point_owner = np.full(weights.shape[0], -1, dtype=np.int64)
+        point_owner[inverse] = owners
+        cells = [(np.arange(weights.shape[0], dtype=np.int64)[:, None], point_owner)]
+        return _finish(weights, coords, 0, cells, piece)
+    inverse, weights = _points(segments, f, n)
+    inverse, owners = _drop_zero_length(inverse, owners)
+    coords = _apply(weights, src, piece)
+    if dimension == 2:
+        return _finish(weights, coords, 1, [(inverse, owners)], piece)
+    rings = rings_of(owners, inverse[:, 0], inverse[:, 1], weights.shape[0])
+    if not rings:
+        return None
+    out = _finish(weights, coords, 2, rings, piece)
+    out.polygons = polygons
+    return out
+
+
+def _apply(
+    weights: sparse.csr_array, src: Source | None, piece: Piece | None
+) -> FloatArray:
+    if piece is not None:
+        return weights @ piece.coords
+    assert src is not None
+    columns = [weights @ np.asarray(g, dtype=np.float64) for g in src.grid]
+    return np.column_stack(columns)
+
+
+def _finish(
+    weights: sparse.csr_array,
+    coords: FloatArray,
+    dimension: int,
+    cells: list[tuple[IntArray, IntArray]],
+    piece: Piece | None,
+) -> Piece:
+    """Return the new piece, its weights taken back to the nodes of the zone."""
+    if piece is not None:  # owners are the cells of the zone already
+        weights = sparse.csr_array(weights @ piece.weights)
+    return Piece(sparse.csr_array(weights), coords, dimension, cells)
+
+
+def _cut_blocks(
+    blocks: list[tuple[IntArray, IntArray]],
+    positive: npt.NDArray[np.bool_],
+    f: FloatArray,
+    n: int,
+    dimension: int,
+) -> tuple[IntArray, IntArray]:
+    """Cut cells given by corners into segments (or points, for bars).
+
+    Returns:
+        The segments as point keys, a bar's point twice, and their cells.
+    """
+    segments, owners = [], []
+    for corners, ids in blocks:
+        if not len(corners):
+            continue
+        if dimension == 1:  # bars: the crossing is a point, kept as a segment to itself
+            side = positive[corners]
+            cut = side[:, 0] != side[:, 1]
+            keys = _edge_keys(corners[cut, 0], corners[cut, 1], f, n)
+            segments.append(np.column_stack([keys, keys]))
+            owners.append(ids[cut])
+            continue
+        side = positive[corners]
+        cut = side.any(axis=1) & ~side.all(axis=1)
+        corners, ids = corners[cut], ids[cut]
+        if dimension == 2:
+            seg, own = _cut_rings(corners, ids, positive, f, n)
+        else:
+            faces = corners[:, np.asarray(_BRICK_FACES)].reshape(-1, 4)
+            seg, own = _cut_rings(
+                faces, np.repeat(ids, len(_BRICK_FACES)), positive, f, n
+            )
+        segments.append(seg)
+        owners.append(own)
+    if not segments:
+        return np.zeros((0, 2), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    return np.concatenate(segments), np.concatenate(owners)
+
+
+def _cut_faces(
+    offsets: IntArray,
+    nodes: IntArray,
+    left: IntArray,
+    right: IntArray,
+    positive: npt.NDArray[np.bool_],
+    f: FloatArray,
+    n: int,
+    dimension: int,
+) -> tuple[IntArray, IntArray]:
+    """Cut the faces of a poly zone, the segments or points going to both cells.
+
+    Returns:
+        The segments as point keys, and the cell of each.
+    """
+    counts = np.diff(offsets)
+    if dimension == 2:  # polygon edges: a crossing is a point of both cells
+        side = positive[nodes]
+        u, v = nodes[offsets[:-1]], nodes[offsets[:-1] + 1]
+        cut = side[offsets[:-1]] != side[offsets[:-1] + 1]
+        keys = _edge_keys(u[cut], v[cut], f, n)
+        faces = np.flatnonzero(cut)
+        return _pair_in_cells(keys, faces, left, right)
+    segments, owners = [], []
+    for count in np.unique(counts):
+        faces = np.flatnonzero(counts == count)
+        rings = nodes[offsets[faces][:, None] + np.arange(count)]
+        seg, own = _cut_rings(rings, faces, positive, f, n)
+        segments.append(seg)
+        owners.append(own)
+    if not segments:
+        return np.zeros((0, 2), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    seg, face = np.concatenate(segments), np.concatenate(owners)
+    both = right[face] >= 0
+    return (
+        np.concatenate([seg, seg[both]]),
+        np.concatenate([left[face], right[face][both]]),
+    )
+
+
+def _pair_in_cells(
+    keys: IntArray, faces: IntArray, left: IntArray, right: IntArray
+) -> tuple[IntArray, IntArray]:
+    """Pair the crossings of each polygon into segments.
+
+    A convex polygon is crossed twice. A concave one crossed more often pairs its
+    crossings in the order of their keys, which is only right for two; such
+    polygons are rare in surface meshes.
+
+    Returns:
+        The segments as point keys, and the cell of each.
+    """
+    both = right[faces] >= 0
+    cell = np.concatenate([left[faces], right[faces][both]])
+    point = np.concatenate([keys, keys[both]])
+    order = np.lexsort((point, cell))
+    cell, point = cell[order], point[order]
+    starts = np.flatnonzero(np.r_[True, cell[1:] != cell[:-1]])
+    sizes = np.diff(np.r_[starts, len(cell)])
+    even = np.repeat(sizes % 2 == 0, sizes)
+    cell, point = cell[even], point[even]
+    return point.reshape(-1, 2), cell[::2]
+
+
+# ======================================================================================
+# Chaining segments into rings and lines
+# ======================================================================================
+
+
+def _walk(
+    neighbors: IntArray, starts: IntArray
+) -> tuple[list[IntArray], npt.NDArray[np.bool_]]:
+    """Follow each start through vertices of at most two neighbors.
+
+    Returns:
+        The vertices of each walk, and whether it closed back on its start.
+    """
+    count = len(starts)
+    current = starts.copy()
+    previous = np.full(count, -1, dtype=np.int64)
+    alive = np.ones(count, dtype=bool)
+    closed = np.zeros(count, dtype=bool)
+    steps = [current.copy()]
+    limit = len(neighbors) + 1
+    for _ in range(limit):
+        first, second = neighbors[current, 0], neighbors[current, 1]
+        following = np.where(first != previous, first, second)
+        ended = alive & ((following < 0) | (following == starts))
+        closed |= ended & (following == starts)
+        alive &= ~ended
+        if not alive.any():
+            break
+        previous = np.where(alive, current, previous)
+        current = np.where(alive, following, current)
+        steps.append(np.where(alive, current, -1))
+    table = np.stack(steps, axis=1)
+    return [row[row >= 0] for row in table], closed
+
+
+def _neighbors(a: IntArray, b: IntArray, count: int) -> tuple[IntArray, IntArray]:
+    """Return two neighbors of every vertex, -1 for missing, and the degrees."""
+    ends = np.concatenate([a, b])
+    others = np.concatenate([b, a])
+    degree = np.bincount(ends, minlength=count)
+    order = np.argsort(ends, kind="stable")
+    ends, others = ends[order], others[order]
+    first = np.searchsorted(ends, np.arange(count))
+    table = np.full((count, 2), -1, dtype=np.int64)
+    has1 = degree >= 1
+    table[has1, 0] = others[first[has1]]
+    has2 = degree >= 2
+    table[has2, 1] = others[first[has2] + 1]
+    return table, degree
+
+
+def _components(a: IntArray, b: IntArray, count: int) -> IntArray:
+    graph = sparse.coo_array(
+        (np.ones(len(a), dtype=np.int8), (a, b)), shape=(count, count)
+    )
+    return csgraph.connected_components(graph, directed=False)[1].astype(np.int64)
+
+
+def rings_of(
+    owner: IntArray, a: IntArray, b: IntArray, num_points: int
+) -> list[tuple[IntArray, IntArray]]:
+    """Close the segments of each cell into rings of points.
+
+    A cell whose segments do not close, a point of it in other than two of
+    them, is left out.
+
+    Returns:
+        Rings grouped by length, as ``(rings, cells)``.
+    """
+    if not len(a):
+        return []
+    span = np.int64(num_points)
+    keys, inverse = np.unique(
+        np.concatenate([owner * span + a, owner * span + b]), return_inverse=True
+    )
+    half = len(a)
+    u, v = inverse[:half], inverse[half:]
+    neighbors, degree = _neighbors(u, v, len(keys))
+    bad = degree != 2
+    if bad.any():
+        drop = np.unique(keys[bad] // span)
+        keep = ~np.isin(owner, drop)
+        return rings_of(owner[keep], a[keep], b[keep], num_points)
+    labels = _components(u, v, len(keys))
+    _, starts = np.unique(labels, return_index=True)
+    walks, _ = _walk(neighbors, starts.astype(np.int64))
+    groups: dict[int, tuple[list[IntArray], list[int]]] = {}
+    for start, walk in zip(starts, walks, strict=True):
+        if len(walk) < 3:
+            continue
+        rings, cells = groups.setdefault(len(walk), ([], []))
+        rings.append(keys[walk] % span)
+        cells.append(int(keys[start] // span))
+    return [
+        (np.stack(rings).astype(np.int64), np.asarray(cells, dtype=np.int64))
+        for _, (rings, cells) in sorted(groups.items())
+    ]
+
+
+@dataclass
+class Polyline:
+    """Points of a chained line, and the cell of each of its segments."""
+
+    points: IntArray
+    cells: IntArray
+    closed: bool
+
+
+def polylines(segments: IntArray, cells: IntArray, num_points: int) -> list[Polyline]:
+    """Chain segments into lines, open or closed, one per connected set.
+
+    A point shared by more than two segments, where lines would branch, breaks
+    the lines there.
+
+    Returns:
+        The lines, with the points of a closed line not repeated.
+    """
+    if not len(segments):
+        return []
+    a, b = segments[:, 0], segments[:, 1]
+    degree = np.bincount(np.concatenate([a, b]), minlength=num_points)
+    keep = (degree[a] <= 2) & (degree[b] <= 2)
+    a, b, cells = a[keep], b[keep], cells[keep]
+    used = np.unique(np.concatenate([a, b]))
+    local = np.full(num_points, -1, dtype=np.int64)
+    local[used] = np.arange(len(used))
+    u, v = local[a], local[b]
+    neighbors, degree = _neighbors(u, v, len(used))
+    labels = _components(u, v, len(used))
+    # Start an open line at its first end, a closed one at its first point
+    order = np.lexsort((np.arange(len(used)), degree != 1, labels))
+    _, first = np.unique(labels[order], return_index=True)
+    starts = order[first]
+    walks, closed = _walk(neighbors, starts.astype(np.int64))
+    pair_keys = np.minimum(u, v) * len(used) + np.maximum(u, v)
+    by_key = np.argsort(pair_keys)
+    lines = []
+    for walk, is_closed in zip(walks, closed, strict=True):
+        ends = np.r_[walk, walk[:1]] if is_closed else walk
+        steps = np.minimum(ends[:-1], ends[1:]) * len(used) + np.maximum(
+            ends[:-1], ends[1:]
+        )
+        found = by_key[np.searchsorted(pair_keys, steps, sorter=by_key)]
+        lines.append(Polyline(used[walk], cells[found], bool(is_closed)))
+    return lines
+
+
+# ======================================================================================
+# Ordered slices
+# ======================================================================================
+
+
+def ordered_cut(
+    dims: tuple[int, ...], f: FloatArray
+) -> tuple[sparse.csr_array, tuple[int, ...]] | None:
+    """Return an ordered slice, if one index crosses the plane once on every line.
+
+    Along that index, each line of the grid has one cell with nodes on both
+    sides, so the slice keeps the other indices: an IJK zone cut across I is a
+    JK zone. ``None`` when no index does, for an unstructured slice.
+
+    Returns:
+        The weights of the slice points, in Fortran order, and their dimensions.
+    """
+    values = f.reshape(dims, order="F")
+    side = values >= 0.0
+    strides = np.cumprod((1, *dims[:-1]))
+    for axis in range(len(dims)):
+        if dims[axis] < 2:
+            continue
+        change = np.diff(side, axis=axis)
+        if not (change.sum(axis=axis) == 1).all():
+            continue
+        low = change.argmax(axis=axis)  # the cell crossing on each line
+        others = [a for a in range(len(dims)) if a != axis]
+        grids = np.indices(tuple(dims[a] for a in others))
+        base = sum(
+            np.ravel(grids[k], order="F") * strides[a] for k, a in enumerate(others)
+        )
+        lows = np.ravel(low, order="F")
+        p = np.asarray(base + lows * strides[axis], dtype=np.int64)
+        q = p + strides[axis]
+        fp, fq = f[p], f[q]
+        w = np.where(fp == 0.0, 0.0, fp / (fp - fq))
+        rows = np.arange(len(p))
+        weights = sparse.csr_array(
+            (np.r_[1.0 - w, w], (np.r_[rows, rows], np.r_[p, q])),
+            shape=(len(p), len(f)),
+        )
+        out = tuple(dims[a] for a in others) or (1,)
+        return weights, out
+    return None
+
+
+def clip_lines(piece: Piece, normal: Sequence[float], offset: float) -> Piece | None:
+    """Keep the part of a line piece on the positive side of a plane.
+
+    A segment crossing the plane ends at it, at a new point.
+
+    Returns:
+        The clipped piece, ``None`` if nothing is left.
+    """
+    f = piece.coords @ np.asarray(normal, dtype=np.float64) + float(offset)
+    blocks = piece.fe_cells()
+    segments = np.concatenate([c for c, _ in blocks])
+    owners = np.concatenate([o for _, o in blocks])
+    side = f[segments] >= 0.0
+    keep = side.all(axis=1)
+    cross = side.any(axis=1) & ~keep
+    inside, outside = segments[cross][side[cross]], segments[cross][~side[cross]]
+    fp, fq = f[inside], f[outside]
+    w = fp / (fp - fq)
+    count = piece.num_points
+    new = np.arange(len(inside), dtype=np.int64) + count
+    # A segment from a point on the plane ends at that point: it has no length
+    new = np.where(fp == 0.0, inside, new)
+    rows = np.arange(len(inside))
+    step = sparse.csr_array(
+        (np.r_[1.0 - w, w], (np.r_[rows, rows], np.r_[inside, outside])),
+        shape=(len(inside), count),
+    )
+    weights = sparse.csr_array(sparse.vstack([piece.weights, step @ piece.weights]))
+    coords = np.vstack([piece.coords, step @ piece.coords])
+    segments = np.concatenate([segments[keep], np.column_stack([inside, new])])
+    owners = np.concatenate([owners[keep], owners[cross]])
+    segments, owners = _drop_zero_length(segments, owners)
+    if not len(segments):
+        return None
+    return Piece(weights, coords, 1, [(segments, owners)])
+
+
+# ======================================================================================
+# Combining pieces
+# ======================================================================================
+
+
+def merge_points(coords: FloatArray, rtol: float = 1e-9) -> IntArray:
+    """Return for each point the first point at the same place, within a tolerance.
+
+    The tolerance is *rtol* times the largest extent of the points.
+    """
+    from scipy.spatial import KDTree
+
+    if len(coords) < 2:
+        return np.arange(len(coords), dtype=np.int64)
+    extent = float(np.ptp(coords, axis=0).max()) or 1.0
+    pairs = KDTree(coords).query_pairs(rtol * extent, output_type="ndarray")
+    labels = _components(pairs[:, 0], pairs[:, 1], len(coords))
+    _, first = np.unique(labels, return_index=True)
+    return first[labels].astype(np.int64)
+
+
+def regions(cells: IntArray, num_points: int) -> IntArray:
+    """Return the connected region of each cell, cells joined by shared points."""
+    count = len(cells)
+    owner = np.repeat(np.arange(count, dtype=np.int64), cells.shape[1])
+    graph_a = owner + num_points
+    graph_b = cells.ravel()
+    labels = _components(graph_a, graph_b, num_points + count)
+    _, region = np.unique(labels[num_points:], return_inverse=True)
+    return region.astype(np.int64)
+
+
+def orient(rings: IntArray, coords: FloatArray, normal: Sequence[float]) -> IntArray:
+    """Return *rings* turned so that each runs counterclockwise about *normal*."""
+    if coords.shape[1] != 3 or not len(rings):
+        return rings
+    corners = coords[rings]
+    following = np.roll(corners, -1, axis=1)
+    area = np.cross(corners, following).sum(axis=1)
+    flip = area @ np.asarray(normal, dtype=np.float64) < 0
+    rings = rings.copy()
+    rings[flip] = rings[flip][:, ::-1]
+    return rings
+
+
+def quads_of(rings: IntArray) -> tuple[IntArray, IntArray]:
+    """Split convex rings into quadrilaterals, a triangle repeating its last node.
+
+    Returns:
+        The quadrilaterals, and the ring each came from.
+    """
+    count, length = rings.shape
+    pattern = []
+    k = 1
+    while k + 2 <= length - 1:
+        pattern.append((0, k, k + 1, k + 2))
+        k += 2
+    if k + 1 == length - 1:
+        pattern.append((0, k, k + 1, k + 1))
+    columns = np.asarray(pattern)
+    quads = rings[:, columns].reshape(-1, 4)
+    source = np.repeat(np.arange(count, dtype=np.int64), len(pattern))
+    return quads, source

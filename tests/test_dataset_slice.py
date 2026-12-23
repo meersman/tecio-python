@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""pytest tests for geometric cuts of a dataset: ``Dataset.slice`` and ``slice_line``.
+
+Each test cuts small zones whose values are a linear function of the grid, so a cut
+is right when its values are that function of its points: linear interpolation
+along the edges of the cells is exact for them. The tests double as a reference:
+
+* Planes by a grid value, by coefficients, many parallel planes, and the line or
+  point where two or three planes meet.
+* Ordered output where the zone allows it, unstructured output otherwise: every
+  zone type, FEMIXED and polyhedra included.
+* One slice per zone, one per time, or one per connected region.
+* Transient zones on a grid that does not move, cut once, slices sharing a grid.
+* Straight lines through the zones, clipped and ordered from start to end.
+* Writing the slices to every format.
+
+Run directly:
+
+    $ python tests/test_dataset_slice.py -v
+"""
+
+from __future__ import annotations
+
+import sys
+from collections.abc import Callable
+from pathlib import Path
+
+import numpy as np
+import numpy.typing as npt
+import pytest
+from create_test_data import (
+    create_femixed_block,
+    create_femixed_surface,
+    create_femixed_volume,
+    create_poly_bconn_fine,
+    create_polyhedron_cube_pair,
+    create_polyhedron_mixed_faces,
+)
+
+import tecio
+from tecio import Dataset, ZoneType
+
+FORMATS: list[str] = ["szplt", "plt", "dat"]
+
+
+@pytest.fixture(autouse=True)
+def _in_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run in an empty directory, away from an alias file of the machine."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+
+def _linear(*coords: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    """Return ``1 + 2 x - 3 y + 0.5 z``, of as many coordinates as given."""
+    out = 1.0 + 2.0 * coords[0] - 3.0 * coords[1]
+    if len(coords) > 2:
+        out = out + 0.5 * coords[2]
+    return out
+
+
+def _block(
+    ds: Dataset,
+    title: str = "block",
+    shift: float = 0.0,
+    n: int = 5,
+    warp: bool = True,
+    **kwargs,
+) -> None:
+    """Add an ordered ``n``-cube of a warped unit cube, shifted along x, with ``f``."""
+    i, j, k = np.meshgrid(*(np.linspace(0.0, 1.0, n),) * 3, indexing="ij")
+    x = i + shift + (0.1 * np.sin(3.0 * j) if warp else 0.0)
+    y = j + (0.05 * k if warp else 0.0)
+    z = k
+    ds.create_ordered_zone(
+        title=title, data={"x": x, "y": y, "z": z, "f": _linear(x, y, z)}, **kwargs
+    )
+
+
+def _cube(n: int = 5, warp: bool = True) -> Dataset:
+    """Return one ordered block, grid ``x``, ``y``, ``z``."""
+    ds = Dataset()
+    _block(ds, n=n, warp=warp)
+    ds.set_grid("x", "y", "z")
+    return ds
+
+
+def _assert_linear(ds: Dataset) -> None:
+    """Check every zone of *ds* holds the linear field of its own points."""
+    assert ds.zones
+    for zone in ds.zones:
+        coords = [np.asarray(zone[name], dtype=np.float64) for name in ds.grid]
+        np.testing.assert_allclose(zone["f"], _linear(*coords), atol=1e-12)
+
+
+def _area(zone) -> float:
+    """Return the area of an FE surface of quadrilaterals or polygons."""
+    xyz = np.column_stack([np.ravel(zone[n]) for n in ("x", "y", "z")])
+    if zone.zone_type is ZoneType.FEPOLYGON:
+        nodes = np.asarray(zone.face_nodes).reshape(-1, 2)
+        left = np.asarray(zone.face_left_elements)
+        right = np.asarray(zone.face_right_elements)
+        total = 0.0
+        for cell in range(zone.num_elements):
+            edges = nodes[(left == cell) | (right == cell)]
+            centre = xyz[np.unique(edges)].mean(axis=0)
+            for a, b in edges:
+                total += 0.5 * np.linalg.norm(
+                    np.cross(xyz[a] - centre, xyz[b] - centre)
+                )
+        return total
+    cells = np.asarray(zone.node_map)
+    a, b, c, d = (xyz[cells[:, n]] for n in range(4))
+    return float(0.5 * np.linalg.norm(np.cross(c - a, d - b), axis=1).sum())
+
+
+# ======================================================================================
+# Planes
+# ======================================================================================
+
+
+class TestPlanes:
+    """Planes by a grid value or by coefficients, and where planes meet."""
+
+    def test_axis_plane(self) -> None:
+        """``x=`` cuts at a value of the first grid variable, an ordered JK zone.
+
+        Demonstrates:
+        - Each line of I crosses the plane once, so the slice is ordered
+        - Every point lies on the plane, every value is interpolated exactly
+        - The title adds the cut, an auxiliary item ``Slice`` describes it
+        """
+        ds = _cube()
+        out = ds.slice(x=0.5)
+        zone = out.zones[0]
+        assert zone.zone_type is ZoneType.ORDERED
+        assert zone.dimensions == (5, 5, 1)
+        np.testing.assert_allclose(zone["x"], 0.5)
+        _assert_linear(out)
+        assert zone.title == "block: x = 0.5"
+        assert zone.auxdata["Slice"] == "x = 0.5"
+        assert out.grid == ds.grid
+        assert out.variable_names == ds.variable_names
+
+    def test_many_planes(self) -> None:
+        """An array of values gives a slice per value, in order."""
+        out = _cube().slice(z=[0.25, 0.5, 0.75])
+        assert [z.title for z in out.zones] == [
+            "block: z = 0.25",
+            "block: z = 0.5",
+            "block: z = 0.75",
+        ]
+        _assert_linear(out)
+
+    @pytest.mark.parametrize(
+        ("plane", "area"),
+        [
+            ((1.0, 0.0, 0.0, -0.33), 1.0),
+            ((1.0, 1.0, 0.0, -0.8), 0.8 * np.sqrt(2.0)),
+            ((1.0, 1.0, 1.0, -1.5), 0.75 * np.sqrt(3.0)),
+        ],
+    )
+    def test_plane_area(self, plane: tuple[float, ...], area: float) -> None:
+        """A cut of a unit cube by ``A x + B y + C z + D = 0`` has the exact area.
+
+        Demonstrates:
+        - ``plane=`` takes the coefficients, the cut crossing cells at any angle
+        - The FE cut of the same cube has the same area as the exact section
+        """
+        fe = _cube(n=6, warp=False).to_fe()
+        zone = fe.slice(plane=plane).zones[0]
+        assert zone.zone_type is ZoneType.FEQUADRILATERAL
+        assert _area(zone) == pytest.approx(area)
+        _assert_linear(fe.slice(plane=plane))
+
+    def test_plane_on_grid_nodes(self) -> None:
+        """A plane through a layer of nodes takes those nodes, no slivers."""
+        out = _cube(n=6, warp=False).to_fe().slice(x=0.4)
+        zone = out.zones[0]
+        assert zone.num_nodes == 36
+        assert zone.num_elements == 25
+        assert _area(zone) == pytest.approx(1.0)
+
+    def test_line_and_point(self) -> None:
+        """Two values cut a line, three a point.
+
+        Demonstrates:
+        - ``x=, y=`` is the line where the planes meet, I-ordered along z
+        - ``x=, y=, z=`` is one point
+        """
+        ds = _cube(warp=False)
+        line = ds.slice(x=0.3, y=0.6).zones[0]
+        assert line.zone_type is ZoneType.ORDERED
+        assert line.title == "block: x = 0.3, y = 0.6"
+        np.testing.assert_allclose(line["z"], np.linspace(0.0, 1.0, 5))
+        point = ds.slice(x=0.3, y=0.6, z=0.7)
+        assert point.zones[0].num_nodes == 1
+        _assert_linear(point)
+
+    def test_miss(self) -> None:
+        """A plane that misses every zone gives an empty dataset."""
+        out = _cube().slice(x=5.0)
+        assert len(out.zones) == 0
+        assert out.variable_names == ["x", "y", "z", "f"]
+
+    def test_index_cut(self) -> None:
+        """``i=``, ``j=`` and ``k=`` cut ordered zones at a node index, as ``isel``."""
+        out = _cube().slice(k=2)
+        assert out.zones[0].dimensions == (5, 5, 1)
+        np.testing.assert_allclose(out.zones[0]["z"], 0.5)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            ({}, "Give a cut"),
+            ({"x": 0.5, "plane": (1, 0, 0, 0)}, "not both"),
+            ({"x": 0.5, "i": 1}, "not both"),
+            ({"plane": (1, 0, 0)}, "4 coefficients"),
+            ({"x": [0.1, 0.2], "y": 0.5}, "single values"),
+            ({"x": 0.5, "group": "every"}, "group"),
+        ],
+    )
+    def test_errors(self, kwargs: dict, match: str) -> None:
+        """Wrong arguments raise ``ValueError`` saying what is wrong."""
+        with pytest.raises(ValueError, match=match):
+            _cube().slice(**kwargs)
+
+    def test_no_grid(self) -> None:
+        """A dataset without a grid can not be cut by planes."""
+        ds = Dataset()
+        ds.create_ordered_zone(data={"a": np.zeros((2, 2))})
+        with pytest.raises(ValueError, match="Set the grid"):
+            ds.slice(x=0.0)
+
+
+# ======================================================================================
+# Zone types
+# ======================================================================================
+
+
+def _wall() -> Dataset:
+    """Return a warped ordered surface of 12 x 1 x 9 nodes, ``f`` and ``f2`` of x, z."""
+    i, k = np.meshgrid(np.linspace(0, 1, 12), np.linspace(0, 1, 9), indexing="ij")
+    x = (i + 0.1 * np.sin(3.0 * k))[:, None, :]
+    z = (k**2 + 0.05 * i)[:, None, :]
+    y = (0.02 * i * k)[:, None, :]
+    ds = Dataset()
+    ds.create_ordered_zone(
+        title="wall",
+        data={"x": x, "y": y, "z": z, "f": _linear(x, y, z), "f2": _linear(x, z)},
+    )
+    return ds
+
+
+def _femixed(builder: Callable, *args) -> Dataset:
+    """Return a dataset of one FEMIXED zone built by *builder*, with ``f``."""
+    *coords, shapes, maps = builder(*args)
+    names = ("x", "y", "z")[: len(coords)]
+    data = dict(zip(names, coords, strict=True))
+    ds = Dataset()
+    ds.create_femixed_zone(
+        data={**data, "f": _linear(*coords)}, cell_shapes=shapes, node_maps=maps
+    )
+    ds.set_grid(*names)
+    return ds
+
+
+def _polyhedra(builder: Callable) -> Dataset:
+    """Return a dataset of one FEPOLYHEDRON zone built by *builder*, with ``f``."""
+    x, y, z, nodes, counts, left, right = builder()
+    ds = Dataset()
+    ds.create_poly_zone(
+        zone_type="FEPOLYHEDRON",
+        data={"x": x, "y": y, "z": z, "f": _linear(x, y, z)},
+        face_nodes=nodes,
+        face_node_counts=counts,
+        face_left_elements=left,
+        face_right_elements=right,
+    )
+    ds.set_grid("x", "y", "z")
+    return ds
+
+
+class TestZoneTypes:
+    """Every kind of zone cuts exactly, to a zone of one dimension less."""
+
+    def test_fe_brick(self) -> None:
+        """An FEBRICK zone cuts to FEQUADRILATERAL, the same values as ordered."""
+        ds = _cube()
+        out = ds.to_fe().slice(plane=(1.0, 1.0, 1.0, -1.4))
+        assert out.zones[0].zone_type is ZoneType.FEQUADRILATERAL
+        _assert_linear(out)
+
+    def test_femixed_block(self) -> None:
+        """Hexahedra and tetrahedra of one FEMIXED zone cut together, no gaps."""
+        ds = _femixed(create_femixed_block, 4)
+        out = ds.slice(x=2.5)
+        _assert_linear(out)
+        zone = out.zones[0]
+        assert _area(zone) == pytest.approx(16.0)
+
+    def test_femixed_shapes(self) -> None:
+        """Tetrahedra, pyramids, prisms and hexahedra cut exactly."""
+        ds = _femixed(create_femixed_volume)
+        _assert_linear(ds.slice(z=0.3))
+        _assert_linear(ds.slice(y=0.3))
+
+    @pytest.mark.parametrize(
+        "builder", [create_polyhedron_cube_pair, create_polyhedron_mixed_faces]
+    )
+    def test_polyhedra(self, builder: Callable) -> None:
+        """Polyhedra cut to an FEPOLYGON zone, a polygon per cell cut."""
+        ds = _polyhedra(builder)
+        out = ds.slice(x=0.27)
+        zone = out.zones[0]
+        assert zone.zone_type is ZoneType.FEPOLYGON
+        _assert_linear(out)
+
+    def test_polyhedron_pair_area(self) -> None:
+        """Two stacked unit cubes cut lengthwise give two unit squares."""
+        out = _polyhedra(create_polyhedron_cube_pair).slice(x=0.5)
+        zone = out.zones[0]
+        assert zone.num_elements == 2
+        assert _area(zone) == pytest.approx(2.0)
+
+    def test_surfaces_to_lines(self) -> None:
+        """With a 2-D grid, surfaces cut to lines.
+
+        Demonstrates:
+        - An ordered surface cuts to an I-ordered line
+        - FEQUADRILATERAL, FEMIXED and FEPOLYGON surfaces cut to lines too
+        """
+        i, j = np.meshgrid(np.linspace(0, 1, 8), np.linspace(0, 1, 6), indexing="ij")
+        x, y = i + 0.1 * j * j, j
+        ds = Dataset()
+        ds.create_ordered_zone(data={"x": x, "y": y, "f": _linear(x, y)})
+        ds.set_grid("x", "y")
+        ordered = ds.slice(x=0.5).zones[0]
+        assert ordered.zone_type is ZoneType.ORDERED
+        assert ordered.dimensions == (6, 1, 1)
+        _assert_linear(ds.slice(x=0.5))
+        _assert_linear(ds.to_fe().slice(plane=(1.0, 1.0, -1.1)))
+        _assert_linear(_femixed(create_femixed_surface).slice(x=0.513))
+
+        x, y, faces, left, right = create_poly_bconn_fine()
+        poly = Dataset()
+        poly.create_poly_zone(
+            zone_type="FEPOLYGON",
+            data={"x": x, "y": y, "f": _linear(x, y)},
+            face_nodes=faces,
+            face_left_elements=left,
+            face_right_elements=right,
+        )
+        poly.set_grid("x", "y")
+        _assert_linear(poly.slice(x=float(np.median(x)) + 0.013))
+
+    def test_wall_surface(self) -> None:
+        """An I x 1 x K surface, as a wall, cuts to a K line, in 2-D or 3-D grids.
+
+        Demonstrates:
+        - With a 2-D grid of ``x``, ``z`` the surface is cut as a plane
+        - With a 3-D grid and only surfaces, the surfaces are cut to lines
+        - ``slice_line`` crosses it, exact on the way
+        """
+        ds = _wall()
+        ds.set_grid("x", "z")
+        line = ds.slice(x=0.5).zones[0]
+        assert line.zone_type is ZoneType.ORDERED
+        assert line.dimensions == (9, 1, 1)
+        np.testing.assert_allclose(line["f2"], _linear(line["x"], line["z"]))
+        cross = ds.slice_line((0.1, 0.2), (0.9, 0.7))
+        zone = cross.zones[0]
+        np.testing.assert_allclose(zone["f2"], _linear(zone["x"], zone["z"]))
+        ds.set_grid("x", "y", "z")
+        line = ds.slice(x=0.5).zones[0]
+        assert line.dimensions == (9, 1, 1)
+        _assert_linear(ds.slice(x=0.5))
+
+    def test_cell_values(self) -> None:
+        """A cut cell keeps the value of the cell it was cut from.
+
+        Demonstrates:
+        - Cell-centered values make the slice unstructured, one value per piece
+        """
+        ds = _cube(warp=False)
+        ds.add_variable(
+            "c", np.arange(64.0).reshape(4, 4, 4, order="F"), location="cell"
+        )
+        out = ds.slice(x=0.6)
+        zone = out.zones[0]
+        assert zone.zone_type is ZoneType.FEQUADRILATERAL
+        assert zone["c"].location is tecio.ValueLocation.CELL_CENTERED
+        np.testing.assert_array_equal(np.unique(np.ravel(zone["c"]) % 4), [2])
+        _assert_linear(out)
+
+    def test_default_zones(self) -> None:
+        """Without ``zones=``, only zones of the grid's dimension are cut."""
+        ds = _cube()
+        ds.create_fe_zone(
+            title="wall",
+            zone_type="FEQUADRILATERAL",
+            node_map=[[0, 1, 2, 3]],
+            data={
+                "x": np.array([0.0, 1.0, 1.0, 0.0]),
+                "y": np.array([0.0, 0.0, 1.0, 1.0]),
+                "z": np.zeros(4),
+                "f": np.zeros(4),
+            },
+        )
+        assert [z.title for z in ds.slice(x=0.5).zones] == ["block: x = 0.5"]
+        line = ds.slice(x=0.5, zones=["wall"]).zones[0]
+        assert line.title == "wall: x = 0.5"
+        assert line.num_nodes == 2
+
+
+# ======================================================================================
+# Groups
+# ======================================================================================
+
+
+def _three_blocks() -> Dataset:
+    """Return blocks at x 0-1 and 1-2, which touch, and 3-4, apart from them."""
+    ds = Dataset()
+    for title, shift in (("A", 0.0), ("B", 1.0), ("C", 3.0)):
+        _block(ds, title, shift, warp=False)
+    ds.set_grid("x", "y", "z")
+    return ds
+
+
+class TestGroups:
+    """One slice per zone, per time, or per connected region."""
+
+    def test_zone(self) -> None:
+        """``group="zone"``, the default, gives a slice per zone, as titled."""
+        out = _three_blocks().slice(z=0.3)
+        assert [z.title for z in out.zones] == [
+            "A: z = 0.3",
+            "B: z = 0.3",
+            "C: z = 0.3",
+        ]
+
+    def test_all(self) -> None:
+        """``group="all"`` joins the slices, points that coincide merged."""
+        out = _three_blocks().slice(z=0.3, group="all")
+        (zone,) = out.zones
+        assert zone.title == "Slice: z = 0.3"
+        assert zone.num_nodes == 3 * 25 - 5
+        assert _area(zone) == pytest.approx(3.0)
+        _assert_linear(out)
+
+    def test_region(self) -> None:
+        """``group="region"`` gives a zone per connected piece of the cut."""
+        out = _three_blocks().slice(z=0.3, group="region")
+        assert [z.title for z in out.zones] == [
+            "Slice: z = 0.3, region 1",
+            "Slice: z = 0.3, region 2",
+        ]
+        assert [_area(z) for z in out.zones] == pytest.approx([2.0, 1.0])
+
+    def test_zones_subset(self) -> None:
+        """``zones=`` cuts only the zones named."""
+        out = _three_blocks().slice(z=0.3, zones=["A", 2])
+        assert [z.title for z in out.zones] == ["A: z = 0.3", "C: z = 0.3"]
+
+
+# ======================================================================================
+# Time
+# ======================================================================================
+
+
+def _transient(times: tuple[float, ...] = (0.0, 1.0, 2.0)) -> Dataset:
+    """Return one block per time, one strand, the grid shared, ``f`` moving with t."""
+    ds = Dataset()
+    for t in times:
+        _block(ds, f"t{t:g}", solution_time=t, strand_id=1)
+        ds.zones[-1]["f"] = np.asarray(ds.zones[-1]["f"]) + t
+        if len(ds.zones) > 1:
+            ds.zones[-1].share_variables(["x", "y", "z"], ds.zones[0])
+    ds.set_grid("x", "y", "z")
+    return ds
+
+
+class TestTime:
+    """Slices follow the time and strand of their zones."""
+
+    def test_strands(self) -> None:
+        """A transient zone's slices take a strand per plane, and keep its times.
+
+        Demonstrates:
+        - ``strand_id=`` numbers the strands from another value
+        - The slices of one plane stack to a time series
+        """
+        out = _transient().slice(x=[0.3, 0.7])
+        assert [(z.solution_time, z.strand_id) for z in out.zones] == [
+            (0.0, 1),
+            (1.0, 1),
+            (2.0, 1),
+            (0.0, 2),
+            (1.0, 2),
+            (2.0, 2),
+        ]
+        later = _transient().slice(x=0.3, strand_id=7)
+        assert {z.strand_id for z in later.zones} == {7}
+        stacked = out.stack_time(zones=[0, 1, 2]).zones[0]
+        assert stacked.dimensions == (5, 5, 3)
+
+    def test_static_grid_cut_once(self) -> None:
+        """Slices of a grid that does not move share their grid arrays."""
+        out = _transient().slice(x=0.3)
+        first, *rest = out.zones
+        for zone in rest:
+            assert zone._vars[1]._values is first._vars[1]._values
+        means = [
+            float(np.mean(z["f"] - _linear(z["x"], z["y"], z["z"]))) for z in out.zones
+        ]
+        assert means == pytest.approx([0.0, 1.0, 2.0])
+
+    def test_static_connectivity(self) -> None:
+        """FE slices of a static grid share their connectivity too."""
+        out = _transient().to_fe().slice(plane=(1.0, 1.0, 1.0, -1.4))
+        assert [z.shared_connectivity for z in out.zones] == [None, 0, 0]
+
+    def test_all_per_time(self) -> None:
+        """``group="all"`` gives a slice per time, static zones in each."""
+        ds = _transient()
+        _block(ds, "static", shift=1.0)
+        out = ds.slice(z=0.3, group="all")
+        assert [z.solution_time for z in out.zones] == [0.0, 1.0, 2.0]
+        assert all(z.num_nodes == 2 * 25 - 5 for z in out.zones)
+
+
+# ======================================================================================
+# Lines
+# ======================================================================================
+
+
+class TestLines:
+    """``slice_line`` cuts a straight line, clipped to its ends and ordered."""
+
+    def test_through_cube(self) -> None:
+        """A line through a cube starts where it enters and runs to its end.
+
+        Demonstrates:
+        - The points are where the line crosses cell faces
+        - A start outside the zone is clipped to the boundary
+        """
+        ds = _cube(warp=False)
+        out = ds.slice_line((-1.0, 0.3, 0.6), (0.5, 0.3, 0.6))
+        (zone,) = out.zones
+        assert zone.zone_type is ZoneType.ORDERED
+        x = np.asarray(zone["x"])
+        np.testing.assert_allclose(x, [0.0, 0.25, 0.5])
+        np.testing.assert_allclose(zone["y"], 0.3)
+        _assert_linear(out)
+
+    def test_reversed(self) -> None:
+        """A line from the other end has its points in the other order."""
+        ds = _cube(warp=False)
+        zone = ds.slice_line((0.5, 0.3, 0.6), (-1.0, 0.3, 0.6)).zones[0]
+        np.testing.assert_allclose(zone["x"], [0.5, 0.25, 0.0])
+
+    def test_oblique(self) -> None:
+        """A diagonal line through warped cells is exact, in order along it."""
+        ds = _cube()
+        a, b = np.array([0.2, 0.1, 0.05]), np.array([0.9, 0.8, 0.95])
+        zone = ds.slice_line(a, b).zones[0]
+        xyz = np.column_stack([np.asarray(zone[n]) for n in "xyz"])
+        along = (xyz - a) @ (b - a) / np.dot(b - a, b - a)
+        assert np.all(np.diff(along) > 0)
+        off = xyz - a - np.outer(along, b - a)
+        np.testing.assert_allclose(off, 0.0, atol=1e-12)
+        np.testing.assert_allclose(along[[0, -1]], [0.0, 1.0], atol=1e-12)
+        _assert_linear(ds.slice_line(a, b))
+
+    def test_regions(self) -> None:
+        """A line through blocks apart is a zone per piece, joined where they touch."""
+        out = _three_blocks().slice_line((-0.5, 0.5, 0.5), (4.5, 0.5, 0.5))
+        assert [z.title for z in out.zones] == [
+            "Slice: line (-0.5, 0.5, 0.5) to (4.5, 0.5, 0.5), region 1",
+            "Slice: line (-0.5, 0.5, 0.5) to (4.5, 0.5, 0.5), region 2",
+        ]
+        np.testing.assert_allclose(out.zones[0]["x"][[0, -1]], [0.0, 2.0])
+        np.testing.assert_allclose(out.zones[1]["x"][[0, -1]], [3.0, 4.0])
+
+    def test_two_dimensions(self) -> None:
+        """In a 2-D grid a line is cut by one plane."""
+        i, j = np.meshgrid(np.linspace(0, 1, 5), np.linspace(0, 1, 5), indexing="ij")
+        ds = Dataset()
+        ds.create_ordered_zone(data={"x": i, "y": j, "f": _linear(i, j)})
+        ds.set_grid("x", "y")
+        zone = ds.slice_line((0.0, 0.0), (1.0, 1.0)).zones[0]
+        np.testing.assert_allclose(zone["x"], np.linspace(0, 1, 5))
+
+    def test_same_points(self) -> None:
+        """A line needs two different points."""
+        with pytest.raises(ValueError, match="two different points"):
+            _cube().slice_line((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
+
+
+# ======================================================================================
+# Writing
+# ======================================================================================
+
+
+class TestWrite:
+    """Slices write and read back in every format."""
+
+    @pytest.mark.parametrize("ext", FORMATS)
+    def test_round_trip(self, ext: str, output_path: Callable) -> None:
+        """Ordered, FE and polygon slices, and transient ones, round-trip."""
+        ds = _transient()
+        out = ds.slice(x=0.3)
+        out.add_zone(_cube().to_fe().slice(plane=(1, 1, 1, -1.4)).zones[0])
+        if ext != "szplt":  # SZPLT files hold no polygons
+            out.add_zone(_polyhedra(create_polyhedron_cube_pair).slice(x=0.5).zones[0])
+        path = output_path(f"slices.{ext}")
+        out.write(path)
+        back = Dataset(path)
+        assert [z.title for z in back.zones] == [z.title for z in out.zones]
+        for zone, read in zip(out.zones, back.zones, strict=True):
+            assert read.zone_type is zone.zone_type
+            np.testing.assert_allclose(read["f"], zone["f"], rtol=1e-6)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, *sys.argv[1:]]))

@@ -26,7 +26,7 @@ __all__ = [
 
 # How a scale was chosen
 STATISTICS = ("min", "max", "mean", "median")
-METHODS = ("reference", *STATISTICS, "value")
+METHODS = ("reference", *STATISTICS, "value", "point")
 # Reference keywords that have a reference constant to divide by
 PAIRS = ("pressure", "temperature", "density", "u", "v", "w")
 VELOCITY = ("u", "v", "w")

@@ -42,6 +42,8 @@ Example:
 
 from __future__ import annotations
 
+import builtins
+import math
 import os
 import uuid
 import warnings
@@ -75,6 +77,7 @@ from ._located import PassiveVariable, SharingWarning, ZoneView, clamp_division
 from ._nondim import (
     METHODS,
     PAIRS,
+    VELOCITY,
     NondimState,
     carry_state,
     check_scale,
@@ -3641,14 +3644,15 @@ class Dataset:
         self,
         variables: VariableKeys | str = None,
         *,
-        by: float | str = "reference",
+        by: float | str | Mapping[str, float] | Dataset = "reference",
         inplace: bool = False,
     ) -> list[str]:
         """Divide variables by a scale, and remember it to undo it.
 
         Without *variables*, every variable assigned to a reference pressure,
         temperature, density or velocity component is scaled, unless it was already,
-        or the reference constant it needs is not set. The scales are kept per
+        or the reference constant it needs is not set. By a mapping or a probe,
+        every variable it gives a value is scaled instead. The scales are kept per
         variable, shown in :attr:`reference`, written to a file and read back, so
         :meth:`redimensionalize` multiplies with the same scale.
 
@@ -3664,8 +3668,13 @@ class Dataset:
             by: ``"reference"`` divides by the reference constant. ``"min"``,
                 ``"max"``, ``"mean"`` and ``"median"`` take that statistic of the
                 variable over all zones, missing values (NaN) left out and no
-                weighting. A number divides by that number. Only the first needs a
-                reference variable, the others scale any variable.
+                weighting. A number divides by that number. A mapping
+                ``{name: value}`` divides each variable by its value. A
+                :meth:`probe` of one point divides by the values there, such as
+                the free stream: every variable with a value other than zero, the
+                grid left out and the reference velocity components by the speed
+                there, at the last time of a transient probe. Only the first
+                needs a reference variable, the others scale any variable.
             inplace: Change the arrays instead of making new ones. By default the
                 arrays of the dataset, which other datasets may share, are not
                 touched, and zones that shared an array share the new one.
@@ -3675,8 +3684,9 @@ class Dataset:
 
         Raises:
             ValueError: If a variable named is already nondimensional, has no
-                reference constant to divide by, or the scale is zero or not finite.
-            TypeError: If *by* is not a number or a name.
+                reference constant or value to divide by, the scale is zero or not
+                finite, or a probe holds more than one point.
+            TypeError: If *by* is not a number, a name, a mapping or a probe.
 
         Example:
             >>> ds.set_reference_variable(pressure="p", u="U", v="V")
@@ -3685,7 +3695,11 @@ class Dataset:
             ['p', 'U', 'V']
             >>> ds.redimensionalize()
             ['p', 'U', 'V']
+            >>> ds.nondimensionalize(by=ds.probe(x=-10.0, y=0.0, z=0.0))
+            ['p', 'U', 'V']
         """
+        if isinstance(by, (Dataset, Mapping)):
+            return self._nondimensionalize_at(variables, by, inplace)
         if variables is None:
             names = [
                 n
@@ -3706,6 +3720,70 @@ class Dataset:
                 )
         scales = {name: self._scale_of(name, by) for name in names}
         for name, (scale, method) in scales.items():
+            self._rescale(name, scale, True, inplace, (scale, method))
+        return names
+
+    def _nondimensionalize_at(
+        self,
+        variables: VariableKeys | str,
+        by: Mapping[str, float] | Dataset,
+        inplace: bool,
+    ) -> list[str]:
+        """Divide variables by their values at a point, or in a mapping.
+
+        Returns:
+            The names of the variables that were scaled.
+
+        Raises:
+            ValueError: If a probe holds other than one point, or a variable named
+                has no usable value.
+        """
+        method = "value"
+        if isinstance(by, Dataset):
+            values = _point_values(by)
+            method = "point"
+        else:
+            values = {str(k): float(v) for k, v in by.items()}
+        grid = set(self.grid)
+        velocity = []
+        if method == "point":  # a mapping gives each scale as it is
+            velocity = [self._ref_vars[k] for k in VELOCITY if k in self._ref_vars]
+        speed = math.sqrt(sum(values.get(n, 0.0) ** 2 for n in velocity))
+
+        def scale_of(name: str) -> float:
+            return speed if name in velocity else values[name]
+
+        if variables is None:
+            names = [
+                n
+                for n in self.variable_names
+                if n in values
+                and n not in grid
+                and self._nondim_state(n) is None
+                and np.isfinite(values[n])
+            ]
+            zero = [n for n in names if scale_of(n) == 0.0]
+            if zero:
+                warnings.warn(
+                    f"Variables {zero} are zero at the point and are not scaled.",
+                    stacklevel=3,
+                )
+            names = [n for n in names if n not in zero]
+        else:
+            names = self._resolve_names(variables)
+            done = [n for n in names if self._nondim_state(n) is not None]
+            if done:
+                raise ValueError(
+                    f"Variable(s) {done} are nondimensional already, call "
+                    "redimensionalize() first."
+                )
+            missing = [
+                n for n in names if n not in values or not np.isfinite(values[n])
+            ]
+            if missing:
+                raise ValueError(f"Variable(s) {missing} have no value at the point.")
+        for name in names:
+            scale = check_scale(name, scale_of(name))
             self._rescale(name, scale, True, inplace, (scale, method))
         return names
 
@@ -4444,12 +4522,12 @@ class Dataset:
 
     def isel(
         self,
-        indexers: Mapping[str, int | slice] | None = None,
+        indexers: Mapping[str, int | builtins.slice] | None = None,
         *,
         zones: ZoneKeys = None,
         squeeze: bool = True,
         deep: bool = False,
-        **indexers_kwargs: int | slice,
+        **indexers_kwargs: int | builtins.slice,
     ) -> Dataset:
         """Return a dataset of the same part of every selected ordered zone.
 
@@ -4731,6 +4809,263 @@ class Dataset:
         for zone in stacked:
             out.add_zone(zone)
         return out
+
+    def slice(
+        self,
+        x: float | npt.ArrayLike | None = None,
+        y: float | npt.ArrayLike | None = None,
+        z: float | npt.ArrayLike | None = None,
+        *,
+        plane: npt.ArrayLike | None = None,
+        i: int | None = None,
+        j: int | None = None,
+        k: int | None = None,
+        zones: ZoneKeys = None,
+        group: str = "zone",
+        strand_id: int | None = None,
+    ) -> Dataset:
+        """Return a dataset of the slices of the zones by planes.
+
+        *x*, *y* and *z* are values of the first, second and third grid variable,
+        whatever their names. One of them makes a plane, an array of values many
+        parallel planes. Two make the line where their planes meet and three a
+        point. *plane* gives ``(A, B, C, D)`` of the plane ``A x + B y + C z + D =
+        0``, one coefficient per grid variable and the constant, or rows of them for
+        many planes. *i*, *j* and *k* cut ordered zones at a node index, as
+        :meth:`isel`.
+
+        A slice interpolates linearly along the edges of the cells the plane cuts,
+        so a cut has no holes where the zone has none. A volume gives a surface, a
+        surface a line and a line points:
+
+        - An ordered zone whose lines of one index each cross the plane once gives
+          an ordered zone of the other indices, an IJK block cut across I a JK
+          zone. Otherwise, and for zones with cell-centered data, the slice is
+          unstructured.
+        - Surfaces cut from volumes are FEQUADRILATERAL zones, a triangle with a
+          repeated node, and FEPOLYGON zones when cut from polyhedra.
+        - Lines are I-ordered zones when they chain into one line, FELINESEG zones
+          otherwise. Points are an I-ordered zone.
+
+        Nodal values are interpolated, a cell keeps the value of the cell it was cut
+        from. Without *zones*, the zones whose cells have the dimension of the grid
+        are cut, volumes in 3-D, or the zones of the highest dimension when there
+        are none. A grid that does not move is cut once for all times, and the
+        slices share their grid and connectivity.
+
+        Args:
+            x: Value of the first grid variable, or values for many slices.
+            y: Value of the second grid variable.
+            z: Value of the third grid variable.
+            plane: ``(A, B, C, D)``, or rows of them.
+            i: Node index along I of ordered zones.
+            j: Node index along J of ordered zones.
+            k: Node index along K of ordered zones.
+            zones: Zones to cut, 0-based indices or titles.
+            group: ``"zone"``, one slice per zone cut, with its title, time, strand
+                and auxiliary data. ``"all"``, one slice per time of all the zones
+                cut, points that coincide joined. ``"region"``, as ``"all"`` with
+                one zone per connected region.
+            strand_id: First strand of the transient slices. A transient zone's
+                slices take a new strand per plane, numbered from 1 by default.
+
+        Returns:
+            A new dataset of the slices, with the variables, grid and metadata of
+            this one. Slices take the solution time of their zones and an auxiliary
+            item ``Slice`` describing the cut.
+
+        Raises:
+            ValueError: If no cut or two kinds of cut are given, values for a line or
+                point are not single, *plane* does not fit the grid, or *group* is
+                unknown.
+
+        Example:
+            >>> stations = ds.slice(x=np.linspace(0.2, 0.45, 11))
+            >>> section = ds.slice(y=0.5, zones=walls)  # a line on the surfaces
+            >>> tilted = ds.slice(plane=(1.0, 0.0, 1.0, -0.3), group="region")
+        """
+        from ._slicing import Cut, slice_dataset
+
+        indices = {a: v for a, v in (("i", i), ("j", j), ("k", k)) if v is not None}
+        values = {n: v for n, v in enumerate((x, y, z)) if v is not None}
+        if indices:
+            if values or plane is not None:
+                raise ValueError("Give index cuts i, j, k or planes, not both.")
+            return self.isel(indices, zones=zones)
+        grid = tuple(self.grid)
+        if not grid:
+            raise ValueError("Set the grid first, with set_grid() or guess_grid().")
+        if plane is not None:
+            if values:
+                raise ValueError("Give plane= or x, y, z, not both.")
+            rows = np.atleast_2d(np.asarray(plane, dtype=np.float64))
+            if rows.ndim != 2 or rows.shape[1] != len(grid) + 1:
+                raise ValueError(
+                    f"A plane of a grid of {len(grid)} variables has {len(grid) + 1} "
+                    f"coefficients, got shape {np.shape(plane)}."
+                )
+            cuts = [
+                Cut([(tuple(r[:-1]), float(r[-1]))], _plane_label(r, grid))
+                for r in rows
+            ]
+        elif values:
+            if max(values) >= len(grid):
+                raise ValueError(
+                    f"The grid has {len(grid)} variables, {grid}, there is no "
+                    f"{'xyz'[max(values)]} to cut at."
+                )
+            arrays = {
+                a: np.atleast_1d(np.asarray(v, dtype=np.float64))
+                for a, v in values.items()
+            }
+            if len(arrays) > 1 and any(a.size != 1 for a in arrays.values()):
+                raise ValueError(
+                    "A line or point of two or three values takes single values."
+                )
+            if len(arrays) == 1:
+                ((axis, array),) = arrays.items()
+                cuts = [
+                    Cut([_axis_plane(axis, v, len(grid))], f"{grid[axis]} = {v:g}")
+                    for v in array.ravel()
+                ]
+            else:
+                planes = [
+                    _axis_plane(a, float(v[0]), len(grid)) for a, v in arrays.items()
+                ]
+                label = ", ".join(
+                    f"{grid[a]} = {float(v[0]):g}" for a, v in arrays.items()
+                )
+                cuts = [Cut(planes, label)]
+        else:
+            raise ValueError("Give a cut: x, y or z values, plane=, or i, j or k.")
+        return slice_dataset(self, cuts, zones, group, strand_id)
+
+    def slice_line(
+        self,
+        start: npt.ArrayLike,
+        end: npt.ArrayLike,
+        *,
+        zones: ZoneKeys = None,
+        group: str = "region",
+        strand_id: int | None = None,
+    ) -> Dataset:
+        """Return the straight line from *start* to *end* through the zones.
+
+        The points are where the line crosses the faces of the cells, not a number
+        of samples, and the values are interpolated as by :meth:`slice`: the line
+        is cut by two planes that hold it, or one in a 2-D grid. Lines run from
+        *start* towards *end*.
+
+        Args:
+            start: First point, one coordinate per grid variable.
+            end: Last point.
+            zones: Zones to cut, as :meth:`slice`.
+            group: ``"region"``, the default, one I-ordered zone per piece of line
+                inside the zones, ``"all"`` one zone per time, ``"zone"`` one per
+                zone cut.
+            strand_id: First strand of transient lines, see :meth:`slice`.
+
+        Returns:
+            A new dataset of the lines.
+
+        Raises:
+            ValueError: If the points do not fit the grid or are the same, or the
+                grid has other than 2 or 3 variables.
+
+        Example:
+            >>> profile = ds.slice_line((0.4, 0.069, 0.0), (0.4, 0.072, 0.0))
+            >>> profile.plot.line("uvel", "y")
+        """
+        from ._probe import as_points
+        from ._slicing import Cut, slice_dataset
+
+        grid = tuple(self.grid)
+        a = as_points(start, len(grid))[0]
+        b = as_points(end, len(grid))[0]
+        direction = b - a
+        length = float(np.linalg.norm(direction))
+        if length == 0.0:
+            raise ValueError("The line needs two different points.")
+        unit = direction / length
+        if len(grid) == 3:
+            helper = np.eye(3)[int(np.argmin(np.abs(unit)))]
+            first = np.cross(unit, helper)
+            first /= np.linalg.norm(first)
+            second = np.cross(unit, first)
+            normals = [first, second]
+        elif len(grid) == 2:
+            normals = [np.array([-unit[1], unit[0]])]
+        else:
+            raise ValueError(f"A line needs a grid of 2 or 3 variables, got {grid}.")
+        planes = [(tuple(n), float(-n @ a)) for n in normals]
+        clip = [(tuple(unit), float(-unit @ a)), (tuple(-unit), float(unit @ b))]
+        label = f"line {tuple(float(v) for v in a)} to {tuple(float(v) for v in b)}"
+        cut = Cut(planes, label, clip=clip, direction=tuple(unit))
+        return slice_dataset(self, [cut], zones, group, strand_id, allow_ordered=False)
+
+    def probe(
+        self,
+        points: npt.ArrayLike | None = None,
+        *,
+        x: npt.ArrayLike | None = None,
+        y: npt.ArrayLike | None = None,
+        z: npt.ArrayLike | None = None,
+        zones: ZoneKeys = None,
+        strand_id: int | None = None,
+    ) -> Dataset:
+        """Return the values at points, one I-ordered zone of the points per time.
+
+        The cell holding each point is found with a k-d tree of the nodes, and its
+        values interpolated linearly, as a slice does. A cell-centered value is that
+        of the cell, at the point. A point in no zone has NaN. A point in more than
+        one zone takes the values of the first, transient zones before static ones,
+        and a warning tells when they differ.
+
+        Without *zones*, the zones whose cells have the dimension of the grid hold
+        the points: volumes in 3-D. To probe surfaces, set a 2-D grid. Static zones
+        give one zone, transient ones a zone per time, a strand to stack with
+        :meth:`stack_time`. To probe by node index, use :meth:`isel`.
+
+        Args:
+            points: The points, ``(n, d)`` with one coordinate per grid variable, or
+                one point.
+            x: Values of the first grid variable, instead of *points*.
+            y: Values of the second grid variable, broadcast with the others.
+            z: Values of the third grid variable.
+            zones: Zones that hold the points, 0-based indices or titles.
+            strand_id: Strand of transient probes, 1 by default.
+
+        Returns:
+            A new dataset, the grid variables the points and the other variables
+            their values, all nodal.
+
+        Raises:
+            ValueError: If the points do not fit the grid, or no zone can hold them.
+
+        Example:
+            >>> ref = ds.probe(x=-10.0, y=0.0, z=0.0)
+            >>> ds.nondimensionalize(by=ref)
+            >>> history = ds.probe((0.4, 0.07, 0.0)).stack_time()
+        """
+        from ._probe import as_points
+        from ._slicing import probe_dataset
+
+        grid = tuple(self.grid)
+        if points is None:
+            given = list((x, y, z)[: len(grid)])
+            if any(v is None for v in given):
+                raise ValueError(
+                    f"Give points, or x, y, z for every grid variable {grid}."
+                )
+            points = np.column_stack([
+                np.ravel(v)
+                for v in np.broadcast_arrays(*[
+                    np.asarray(v, dtype=np.float64) for v in given
+                ])
+            ])
+        elif any(v is not None for v in (x, y, z)):
+            raise ValueError("Give points or x, y, z, not both.")
+        return probe_dataset(self, as_points(points, len(grid)), zones, strand_id)
 
     def _reference_aux(self, names: Sequence[str]) -> dict[str, str]:
         """Return the reference state as the dataset auxiliary data of a file.
@@ -5439,3 +5774,37 @@ def _rotated(
             set_state(array, state)
         out.append(array)
     return out
+
+
+def _axis_plane(
+    axis: int, value: float, dimension: int
+) -> tuple[tuple[float, ...], float]:
+    """Return the plane where grid variable *axis* is *value*."""
+    normal = tuple(1.0 if a == axis else 0.0 for a in range(dimension))
+    return normal, -float(value)
+
+
+def _plane_label(row: npt.NDArray[np.float64], grid: Sequence[str]) -> str:
+    """Return ``A x + B y + C z + D = 0`` with the grid names."""
+    terms = [f"{c:g} {name}" for c, name in zip(row[:-1], grid, strict=True) if c]
+    return " + ".join([*terms, f"{row[-1]:g}"]) + " = 0"
+
+
+def _point_values(probe: Dataset) -> dict[str, float]:
+    """Return the values of a probe of one point, at its last time.
+
+    Raises:
+        ValueError: If the probe has no zones, or more than one point.
+    """
+    if not probe.zones:
+        raise ValueError("The probe has no zones.")
+    zone = max(probe.zones, key=lambda z: z.solution_time)
+    if zone.num_nodes != 1:
+        raise ValueError(
+            f"Scaling by a probe takes one point, the probe has {zone.num_nodes}."
+        )
+    values = {}
+    for var in zone._vars:
+        if var._values is not None:
+            values[var._name] = float(np.ravel(var._values)[0])
+    return values

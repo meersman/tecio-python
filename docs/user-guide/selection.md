@@ -224,11 +224,94 @@ history = ds.isel(i=400, k=0).stack_time()  # one I-ordered line, I = time
 history.plot.line("t", "pres")
 ```
 
+## Slicing by planes and lines
+
+{meth}`~tecio.Dataset.slice` cuts the zones by planes, at any angle and through
+any cells. `x=`, `y=` and `z=` are values of the first, second and third grid
+variable, whatever their names, and `plane=(A, B, C, D)` is the plane
+`A x + B y + C z + D = 0`:
+
+```python
+stations = ds.slice(x=np.linspace(0.2, 0.45, 11))   # 11 parallel planes
+tilted = ds.slice(plane=(1.0, 0.0, 1.0, -0.3))
+line = ds.slice(y=0.5, z=0.0)                      # where two planes meet
+section = ds.slice(y=0.5, zones=["wing"])          # a surface cut to a line
+```
+
+The slice interpolates linearly along the edges of the cells the plane crosses,
+so a linear field is exact on it, and a cut has no holes where the zone has
+none. A volume cuts to a surface, a surface to a line and a line to points:
+
+| Zone cut | Slice |
+| --- | --- |
+| Ordered, each line of one index crossing the plane once | Ordered, of the other indices: an IJK block cut across I is a JK zone |
+| Other ordered zones, FE and FEMIXED volumes | FEQUADRILATERAL, a triangle with a repeated node |
+| FEPOLYHEDRON | FEPOLYGON, a polygon per cell |
+| Surfaces | An I-ordered line, or FELINESEG when the pieces do not chain into one |
+| Lines | Points, one I-ordered zone |
+
+- Without `zones=`, the zones whose cells have the dimension of the grid are
+  cut: the volumes of a 3-D grid. Name zones, or set a 2-D grid, to cut
+  surfaces.
+- `group="zone"`, the default, gives a slice per zone cut, titled after it.
+  `group="all"` joins the slices of each time, points that coincide merged,
+  and `group="region"` makes one zone per connected piece of them.
+- Nodal values are interpolated. A cut cell keeps the value of its cell, and
+  cell-centered values make the slice unstructured.
+- A slice keeps the solution time of its zone. Transient zones give a strand
+  per plane, numbered from 1 or `strand_id=`, so the slices of one plane stack
+  with {meth}`~tecio.Dataset.stack_time`. A grid that does not move is cut
+  once: the slices of every time share their grid and connectivity, in memory
+  and in a file.
+- Each slice has an auxiliary item `Slice` describing the cut.
+- `i=`, `j=` and `k=` cut ordered zones at a node index, as `isel` does.
+
+{meth}`~tecio.Dataset.slice_line` cuts the straight line between two points.
+The points of the line are where it crosses cell faces, ordered from the start
+to the end and clipped to them, one zone per piece of line inside the zones:
+
+```python
+profile = ds.slice_line((0.4, 0.069, 0.0), (0.4, 0.076, 0.0))
+profile.plot.line("uvel", "y")
+```
+
+## Probing points
+
+{meth}`~tecio.Dataset.probe` returns the values at points, one I-ordered zone of
+the points:
+
+```python
+probe = ds.probe([(0.4, 0.0712, 0.0), (0.3, 0.059, 0.0005)])
+probe = ds.probe(x=np.linspace(0.2, 0.4, 50), y=0.07, z=0.0)
+history = ds.probe((0.4, 0.0712)).stack_time()   # a time history
+```
+
+- A k-d tree of the nodes finds the cells near each point, and the cell that
+  holds it gives the values, interpolated linearly. An ordered zone is searched
+  through the boxes of blocks of its cells instead, which needs no tree of a
+  large grid.
+- A point in no zone has NaN. A point in more than one zone takes the values of
+  the first, and a warning tells when the zones differ there.
+- As for slices, the zones whose cells have the dimension of the grid hold the
+  points. Set a 2-D grid to probe surfaces.
+- Transient zones give a probe per time, static zones holding points at every
+  time, which stacks to a time history.
+- Cell-centered values are those of the cell, and every probed value is nodal.
+
+A probe of one point scales the dataset by the state there, such as the free
+stream:
+
+```python
+ds.nondimensionalize(by=ds.probe(x=-10.0, y=0.0, z=0.0))
+```
+
+Every variable with a value other than zero at the point is divided by it, the
+grid left out and the reference velocity components by the speed. The method
+is recorded as `point`, so {meth}`~tecio.Dataset.redimensionalize` undoes it.
+A mapping `{name: value}` scales by values given directly.
+
 ## Scope of selection
 
-`isel` is an index-space operation on ordered zones, and `where` fills or
-drops values as they are. It does not intersect
-a mesh with an arbitrary geometric plane, extract an isosurface, or
-interpolate onto another grid. Such geometric operations require additional
-numerical algorithms. The current dataset API does not present them as
-built-in analysis operations.
+The slices and probes interpolate linearly within the cells, and are exact for
+fields that vary linearly. They do not extract isosurfaces, interpolate onto
+another grid, or take blanking into account.
