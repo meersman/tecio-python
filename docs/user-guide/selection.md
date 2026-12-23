@@ -156,11 +156,13 @@ arrays.
 
 Zones of the same cells at several solution times are a time series.
 {meth}`~tecio.Dataset.time_series` returns the values of one variable over the
-series, time first, for spectra and averages:
+series, time last, for spectra and averages. Time is the last axis here as in
+{meth}`~tecio.Dataset.stack_time`, and NumPy's and SciPy's FFT and spectral
+functions work along the last axis by default:
 
 ```python
-t, p = ds.time_series("pres")      # (T,) and (T, 534, 130)
-spectrum = np.fft.rfft(p - p.mean(axis=0), axis=0)
+t, p = ds.time_series("pres")      # (T,) and (534, 130, T)
+spectrum = np.fft.rfft(p - p.mean(axis=-1, keepdims=True))
 ```
 
 {meth}`~tecio.Dataset.stack_time` makes a series one zone with time as a

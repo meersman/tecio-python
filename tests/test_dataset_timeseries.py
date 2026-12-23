@@ -112,15 +112,17 @@ class TestSeries:
         """Zones that each have a time of their own are one series.
 
         Demonstrates:
-        - ``time_series`` returns the times and the values, time first, sorted
+        - ``time_series`` returns the times and the values, time last, sorted
+        - The values are those of the stacked zone
         """
         ds = _surfaces(times=(2.0, 0.0, 0.5))
         times, values = ds.time_series("p")
         np.testing.assert_array_equal(times, [0.0, 0.5, 2.0])
-        assert values.shape == (3, 4, 3)
+        assert values.shape == (4, 3, 3)
         np.testing.assert_array_equal(
-            values[:, 1, 2], [102.0, 102.5, 104.0]
+            values[1, 2, :], [102.0, 102.5, 104.0]
         )  # i 1, k 2
+        np.testing.assert_array_equal(values, ds.stack_time().zones[0]["p"])
 
     def test_strands(self) -> None:
         """Zones that share times form one series per strand.

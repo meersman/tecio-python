@@ -4587,11 +4587,15 @@ class Dataset:
     def time_series(
         self, variable: str | int, zones: ZoneKeys = None
     ) -> tuple[npt.NDArray[np.float64], npt.NDArray[Any]]:
-        """Return the values of *variable* in a time series of zones, time first.
+        """Return the values of *variable* in a time series of zones, time last.
 
         The zones are sorted by solution time and must have the same shape. They
         must be one series: one strand, or, when every strand holds one zone, as in
         files that write each sample as its own strand, zones of one mesh.
+
+        Time is the last axis, as in :meth:`stack_time` and as NumPy's and SciPy's
+        FFT and spectral functions take it by default, so ``values[..., n]`` is the
+        array of the variable at ``times[n]``.
 
         Args:
             variable: Name or 0-based index of the variable.
@@ -4599,7 +4603,7 @@ class Dataset:
                 the transient zones.
 
         Returns:
-            The times ``(T,)``, and the values ``(T, *shape)`` with the shape of the
+            The times ``(T,)``, and the values ``(*shape, T)`` with the shape of the
             variable in one zone.
 
         Raises:
@@ -4607,8 +4611,8 @@ class Dataset:
                 a zone, or its shape changes.
 
         Example:
-            >>> t, p = ds.time_series("p")
-            >>> spectrum = np.fft.rfft(p - p.mean(axis=0), axis=0)
+            >>> t, p = ds.time_series("p")  # 534 x 1 x 130 walls: (534, 130, T)
+            >>> spectrum = np.fft.rfft(p - p.mean(axis=-1, keepdims=True))
         """
         from ._timeseries import time_series, values_over_time
 

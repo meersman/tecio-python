@@ -93,7 +93,7 @@ def _mesh(zone: Zone) -> tuple[Any, ...]:
 
 
 def values_over_time(series: Sequence[Zone], position: int, name: str) -> npt.NDArray:
-    """Return the values of variable *position* in each zone, stacked on axis 0.
+    """Return the values of variable *position* in each zone, time the last axis.
 
     Raises:
         ValueError: If the variable is passive in a zone, or its shape changes.
@@ -110,7 +110,7 @@ def values_over_time(series: Sequence[Zone], position: int, name: str) -> npt.ND
             f"Variable {name!r} changes shape over time, {sorted(shapes)}, so its "
             "zones are no time series."
         )
-    return np.stack(arrays)
+    return np.stack(arrays, axis=-1)
 
 
 def stack_zones(
