@@ -71,6 +71,7 @@ from ._constants import (
     ZoneType,
 )
 from ._containers import VariableList, select_variable_arrays
+from ._criteria import CellRule
 from ._elements import _FACE_NODES, CELL_SHAPE_DIMENSION, cell_face_neighbors
 from ._located import (
     Located,
@@ -91,6 +92,7 @@ from ._reference import (
     coerce_value,
     parse_value,
 )
+from ._subset import Condition, ordered_to_fe, where_zone
 from ._utils import public_dir
 from ._validate import check_format, check_precision, file_precision, finish
 from ._variable import (
@@ -101,11 +103,13 @@ from ._variable import (
     as_values,
     check_name,
 )
+from ._varmeta import LABEL_KEY
 from ._vectors import Tensor, Vector
 from ._writer import _as_cell_shape, _check_section_node_map, count_face_connections
 
 if TYPE_CHECKING:
     from ._dataset import Dataset
+    from .plotting import PlotAccessor
 
 __all__ = ["Zone"]
 
@@ -1398,6 +1402,43 @@ class Zone:
         if not isinstance(title, str):
             raise TypeError(f"Zone title must be a string, got {title!r}")
         self._title: str = title
+
+    @property
+    def plot(self) -> PlotAccessor:
+        """Plots of the zone: ``zone.plot()`` or ``zone.plot.line(...)``.
+
+        See :class:`tecio.plotting.PlotAccessor`. matplotlib draws them by default.
+        """
+        from .plotting import PlotAccessor
+
+        return PlotAccessor(self)
+
+    @property
+    def label(self) -> str | None:
+        """Label of the zone for plot legends, ``None`` if not set.
+
+        Stored as the zone auxiliary data ``Label`` and written with the file, so
+        Tecplot 360 shows it with the dynamic text ``&(AUXZONE[n]:Label)``. A plot
+        uses the title when no label is set. Set ``None``, or delete it, to remove
+        it.
+
+        Example:
+            >>> zone.label = "Nose tip"
+        """
+        return self._auxdata.get(LABEL_KEY)
+
+    @label.setter
+    def label(self, label: str | None) -> None:
+        if label is None:
+            self._auxdata.pop(LABEL_KEY, None)
+            return
+        if not isinstance(label, str):
+            raise TypeError(f"A zone label is a string, got {label!r}.")
+        self._auxdata[LABEL_KEY] = label
+
+    @label.deleter
+    def label(self) -> None:
+        self._auxdata.pop(LABEL_KEY, None)
 
     @property
     def zone_type(self) -> ZoneType:
@@ -3515,6 +3556,95 @@ class Zone:
                 memo[key] = cut
             var._values = cut
         return zone
+
+    # -- Filtering ---------------------------------------------------------------------
+
+    def where(
+        self,
+        condition: Condition,
+        other: Any = np.nan,
+        *,
+        drop: bool = False,
+        cells: CellRule = "all",
+    ) -> Zone:
+        """Return this zone with *other* wherever *condition* is false.
+
+        As :meth:`xarray.DataArray.where`: the zone keeps its shape and
+        connectivity, and the values that do not meet the condition become
+        *other*, ``nan`` by default, which a plot leaves out. Integer variables
+        become floating point to hold ``nan``. In a zone of surface or volume
+        cells the grid variables keep their values, as xarray keeps coordinates,
+        since a plot needs finite coordinates. A line zone fills them too, so a
+        line plot breaks there.
+
+        With ``drop=True`` what is not kept is cut away, and what is left of it
+        is still filled:
+
+        * An ordered zone drops each I, J or K index at which nothing is kept,
+          and stays ordered. A 1-D zone so keeps the points that meet the
+          condition. Cell-centered data has no values between nodes that were not
+          neighbors, so dropping indices between kept ones raises for it.
+        * A finite-element zone keeps the cells that meet the condition, and the
+          nodes those cells use, renumbered. FEMIXED sections left empty are
+          dropped, face neighbors too.
+
+        Args:
+            condition: A :class:`~tecio.Criterion` such as
+                ``tecio.var("Mach") > 1``, a boolean array of the zone's nodes or
+                cells, or a function of the zone that returns one.
+            other: The number put where the condition is false.
+            drop: Cut away what is not kept instead of filling it.
+            cells: How a cell meets a nodal condition: ``"all"`` of its nodes
+                meet it, or ``"any"`` of them does. A node meets a cell-centered
+                condition when any cell around it does.
+
+        Returns:
+            A new zone that belongs to no dataset. Arrays that change are new,
+            the others are those of this zone. Title, solution time, strand,
+            auxiliary data and passive variables are kept.
+
+        Raises:
+            ValueError: If ``drop=True`` and nothing meets the condition, cell
+                data would lose its cells, *cells* is not ``"all"`` or ``"any"``,
+                or an array does not fit the zone, or fits both its nodes and its
+                cells and has no location.
+            TypeError: If *other* is not a real number.
+            NotImplementedError: If cells of a polygonal or polyhedral zone are
+                dropped.
+
+        Example:
+            >>> fast = zone.where(tecio.var("Mach") > 1.0)
+            >>> upper = zone.where(tecio.var("y") >= tecio.var("x"), drop=True)
+        """
+        if cells not in ("all", "any"):
+            raise ValueError(f"cells is 'all' or 'any', got {cells!r}.")
+        zone = where_zone(self, condition, cells, other, drop)
+        if zone is None:
+            raise ValueError(f"Nothing in zone {self._title!r} meets the condition.")
+        return zone
+
+    def to_fe(self) -> Zone:
+        """Return this ordered zone as a finite-element zone.
+
+        An I zone becomes FELINESEG, an IJ zone FEQUADRILATERAL and an IJK zone
+        FEBRICK, by its axes of more than one node, so an I by 1 by K zone is
+        FEQUADRILATERAL. Nodes and cells are numbered as the ordered zone stores
+        its arrays, I fastest, so a nodal array of the result is the ordered one
+        raveled in Fortran order. Cells keep the orientation of the I, J, K axes.
+
+        Returns:
+            A new zone that belongs to no dataset, with copied arrays. Title,
+            solution time, strand, auxiliary data and passive variables are kept.
+
+        Raises:
+            TypeError: If the zone is not ordered.
+            ValueError: If it has no dimensions yet, or is a single node.
+
+        Example:
+            >>> fe = zone.to_fe()
+            >>> fast = fe.where(tecio.var("Mach") > 1.0, drop=True)
+        """
+        return ordered_to_fe(self, {})
 
     # -- Copying -----------------------------------------------------------------------
 

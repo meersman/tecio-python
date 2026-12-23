@@ -23,6 +23,20 @@ and {doc}`writers`. Complete runnable examples are collected in
    Sharing
 ```
 
+## Filtering
+
+See {doc}`../user-guide/selection`.
+
+```{eval-rst}
+.. currentmodule:: tecio
+
+.. autosummary::
+   :toctree: dataset
+
+   var
+   Criterion
+```
+
 ## Vectors and tensors
 
 See {doc}`../user-guide/vectors`.

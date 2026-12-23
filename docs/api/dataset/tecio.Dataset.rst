@@ -20,7 +20,9 @@
       ~Dataset.num_auxdata_items
       ~Dataset.num_vars
       ~Dataset.num_zones
+      ~Dataset.plot
       ~Dataset.reference
+      ~Dataset.solution_times
       ~Dataset.tensors
       ~Dataset.title
       ~Dataset.units
@@ -78,7 +80,9 @@
       ~Dataset.set_vector
       ~Dataset.share_connectivity
       ~Dataset.share_variables
+      ~Dataset.to_fe
       ~Dataset.validate
+      ~Dataset.where
       ~Dataset.write
    
    

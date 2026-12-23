@@ -26,6 +26,9 @@ the objects that make up a dataset.
 The {doc}`dataset` reference also covers mesh and connectivity utilities,
 warnings, and data-loading helpers.
 
+The {doc}`plotting` reference covers {func}`tecio.plot`, `ds.plot` and
+plotting backends.
+
 ## File access
 
 | Interface | Description |
@@ -72,6 +75,7 @@ and usage.
 :maxdepth: 1
 
 dataset
+plotting
 open
 readers
 writers

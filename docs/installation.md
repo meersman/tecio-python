@@ -32,6 +32,7 @@ See {doc}`api/cli` for the available commands.
 | Python | 3.10+ | Python runtime |
 | [NumPy](https://numpy.org/) | 2.0+ | Numerical arrays and operations |
 | [SciPy](https://scipy.org/) (optional) | 1.13+ | Export to MATLAB `.mat` files |
+| [matplotlib](https://matplotlib.org/) (optional) | 3.9+ | Plotting datasets |
 
 NumPy is installed automatically. To install the optional SciPy dependency
 for `tec2mat`, use the `mat` extra:
@@ -42,6 +43,13 @@ pip install "tecio-python[mat]"
 
 For a pipx installation, use `pipx install "tecio-python[mat]"`, or add
 SciPy to an existing installation with `pipx inject tecio-python scipy`.
+
+To plot datasets with {meth}`Dataset.plot <tecio.Dataset.plot>`, install
+matplotlib with the `plot` extra:
+
+```bash
+pip install "tecio-python[plot]"
+```
 
 ### SciPy compatibility
 

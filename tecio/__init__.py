@@ -30,6 +30,7 @@ from ._constants import (
     ZoneType,
 )
 from ._containers import VariableList, ZoneList
+from ._criteria import Criterion, var
 from ._dat_read import TecplotDatReader
 from ._dat_write import TecplotDatWriter
 from ._dataset import Dataset
@@ -94,6 +95,7 @@ from ._vectors import (
 )
 from ._writer import EmptyZoneWarning, TecplotWriter
 from ._zone import Zone
+from .plotting import plot
 
 # Ensure these display as their canonical public name in docs and help(),
 # rather than the private module they're actually defined in.
@@ -211,6 +213,9 @@ __all__ = [
     "Sharing",
     "Vector",
     "Tensor",
+    "Criterion",
+    "var",
+    "plot",
     "VECTOR_LABELS",
     "TENSOR_LABELS",
     "rotation_matrix",

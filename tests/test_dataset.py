@@ -961,6 +961,26 @@ class TestSharing:
 class TestEdit:
     """Change the zones and variables of a dataset."""
 
+    def test_solution_times(self) -> None:
+        """The distinct times of the transient zones, sorted.
+
+        Demonstrates:
+        - A static zone (strand 0) is left out whatever its time
+        - Loop over the times to pick the zones of each
+        """
+        ds = Dataset()
+        assert ds.solution_times == ()
+        for time, strand in ((2.0, 1), (1.0, 1), (2.0, 2), (7.0, 0)):
+            ds.create_ordered_zone(
+                data={"x": np.arange(3.0)}, solution_time=time, strand_id=strand
+            )
+        assert ds.solution_times == (1.0, 2.0)
+        at = {
+            t: [z.zone_index for z in ds.zones if z.solution_time == t]
+            for t in ds.solution_times
+        }
+        assert at == {1.0: [1], 2.0: [0, 2]}
+
     def test_edit_zones_and_variables(self, output_path: Callable) -> None:
         """Reorder, replace and remove zones and variables.
 

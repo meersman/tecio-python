@@ -70,7 +70,8 @@ docs = [
     "myst-parser>=3.0",
 ]
 mat = ["scipy"]
-all = ["tecio-python[dev,docs,mat]"]
+plot = ["matplotlib>=3.9"]
+all = ["tecio-python[dev,docs,mat,plot]"]
 
 [tool.setuptools.packages.find]
 include = ["tecio*"]

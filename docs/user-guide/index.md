@@ -21,6 +21,7 @@ vectors
 selection
 sharing
 metadata
+plotting
 io
 migration
 ```

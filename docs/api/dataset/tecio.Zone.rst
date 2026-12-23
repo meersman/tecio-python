@@ -32,6 +32,7 @@
       ~Zone.face_nodes
       ~Zone.face_right_elements
       ~Zone.is_initialized
+      ~Zone.label
       ~Zone.node_map
       ~Zone.node_maps
       ~Zone.nodes_per_cell
@@ -42,6 +43,7 @@
       ~Zone.num_faces
       ~Zone.num_nodes
       ~Zone.num_sections
+      ~Zone.plot
       ~Zone.reference
       ~Zone.section_num_elements
       ~Zone.section_shapes
@@ -84,7 +86,9 @@
       ~Zone.share_variables
       ~Zone.tensor
       ~Zone.to_dict
+      ~Zone.to_fe
       ~Zone.validate
       ~Zone.vector
+      ~Zone.where
    
    

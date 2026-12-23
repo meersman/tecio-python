@@ -51,7 +51,7 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast, overload
+from typing import TYPE_CHECKING, Any, cast, overload
 
 import numpy as np
 import numpy.typing as npt
@@ -67,6 +67,7 @@ from ._constants import (
     ZoneType,
 )
 from ._containers import ZoneList
+from ._criteria import CellRule
 from ._elements import match_cells, match_nodes
 from ._io import _validated_ext
 from ._io import open as tecio_open
@@ -112,6 +113,7 @@ from ._reference import (
     read_rules,
     warn_incompressible,
 )
+from ._subset import Condition, ordered_to_fe, where_zone
 from ._szl_write import TecplotSzlWriter
 from ._utils import public_dir
 from ._validate import check_format, check_precision, file_precision, finish
@@ -148,6 +150,9 @@ from ._zone import (
     as_zone_type,
     remap_face_neighbor_zones,
 )
+
+if TYPE_CHECKING:
+    from .plotting import PlotAccessor
 
 __all__ = ["Dataset"]
 
@@ -1615,6 +1620,29 @@ class Dataset:
     def num_zones(self) -> int:
         """Number of zones in the dataset."""
         return len(self._zones)
+
+    @property
+    def plot(self) -> PlotAccessor:
+        """Plots of the dataset: ``ds.plot()`` or ``ds.plot.line(...)``.
+
+        See :class:`tecio.plotting.PlotAccessor`. matplotlib draws them by default.
+        """
+        from .plotting import PlotAccessor
+
+        return PlotAccessor(self)
+
+    @property
+    def solution_times(self) -> tuple[float, ...]:
+        """The distinct solution times of the transient zones, in increasing order.
+
+        Only zones with a strand ID other than 0 are transient, a static zone's
+        solution time is not listed. Empty if no zone is transient.
+
+        Example:
+            >>> for t in ds.solution_times:
+            ...     pressure = [z["p"] for z in ds.zones if z.solution_time == t]
+        """
+        return tuple(sorted({z.solution_time for z in self._zones if z.strand_id > 0}))
 
     def _zone_indices(self, zones: ZoneKeys) -> list[int]:
         """Return the 0-based indices of the zones selected by *zones*."""
@@ -4454,6 +4482,87 @@ class Dataset:
             out._replace_zone(
                 index, zone._isel(indexers, indexers_kwargs, squeeze, deep, memo)
             )
+        return out
+
+    def where(
+        self,
+        condition: Condition,
+        other: Any = np.nan,
+        *,
+        drop: bool = False,
+        zones: ZoneKeys = None,
+        cells: CellRule = "all",
+    ) -> Dataset:
+        """Return a dataset of the selected zones with *other* where *condition* is false.
+
+        Each zone is filtered as by :meth:`Zone.where`, see there for what is
+        filled and what ``drop=True`` cuts away. With ``drop=True``, zones where
+        nothing meets the condition are left out. Arrays that change are new, so
+        they are no longer shared between zones. The grid, the reference state
+        and the other metadata of the dataset come with the zones.
+
+        Args:
+            condition: A :class:`~tecio.Criterion`, or a function of a zone that
+                returns a boolean array of its nodes or cells.
+            other: The number put where the condition is false, ``nan`` by
+                default.
+            drop: Cut away what is not kept instead of filling it.
+            zones: Zones to take, 0-based indices or titles. Defaults to all.
+            cells: How a cell meets a nodal condition, ``"all"`` or ``"any"`` of
+                its nodes, see :meth:`Zone.where`.
+
+        Returns:
+            The new dataset.
+
+        Raises:
+            ValueError: As :meth:`Zone.where`, except that nothing meeting the
+                condition only leaves the zone out, or *cells* is not ``"all"`` or
+                ``"any"``.
+            TypeError: If *other* is not a real number.
+            NotImplementedError: As :meth:`Zone.where`.
+
+        Example:
+            >>> shock = ds.where(tecio.var("Mach") > 1.0)
+            >>> wake = ds.where(tecio.var("x") > 1.0, drop=True, zones=["wake"])
+        """
+        if cells not in ("all", "any"):
+            raise ValueError(f"cells is 'all' or 'any', got {cells!r}.")
+        out = self.select(zones)
+        empty = []
+        for index, zone in enumerate(list(out._zones)):
+            part = where_zone(zone, condition, cells, other, drop)
+            if part is None:
+                empty.append(index)
+            else:
+                out._replace_zone(index, part)
+        if empty:
+            out.delete_zones(empty)
+        return out
+
+    def to_fe(self, zones: ZoneKeys = None) -> Dataset:
+        """Return a dataset with the selected ordered zones as finite-element zones.
+
+        Each zone is converted as by :meth:`Zone.to_fe`. Zones that share an array
+        share the converted array, and zones of the same dimensions share their
+        connectivity. Other zones of the selection are kept as they are.
+
+        Args:
+            zones: Zones to take, 0-based indices or titles. Defaults to all.
+
+        Returns:
+            The new dataset.
+
+        Raises:
+            ValueError: As :meth:`Zone.to_fe`, for any of the ordered zones.
+
+        Example:
+            >>> fe = ds.to_fe()
+        """
+        out = self.select(zones)
+        memo: dict[Any, Any] = {}
+        for index, zone in enumerate(list(out._zones)):
+            if zone.zone_type is ZoneType.ORDERED:
+                out._replace_zone(index, ordered_to_fe(zone, memo))
         return out
 
     def _reference_aux(self, names: Sequence[str]) -> dict[str, str]:
