@@ -161,7 +161,7 @@ series, time last, for spectra and averages. Time is the last axis here as in
 functions work along the last axis by default:
 
 ```python
-t, p = ds.time_series("pres")      # (T,) and (534, 130, T)
+t, p = ds.time_series("pres")  # (T,) and (534, 130, T)
 spectrum = np.fft.rfft(p - p.mean(axis=-1, keepdims=True))
 ```
 
@@ -174,7 +174,7 @@ samples such as `scipy.signal.lombscargle`.
 dimension, to plot, slice and write like any other zone:
 
 ```python
-xt = ds.stack_time()               # 534 x 1 x 130 walls -> 534 x 130 x T
+xt = ds.stack_time()  # 534 x 1 x 130 walls -> 534 x 130 x T
 xt.set_grid(x="x", y="t")
 xt.plot.contour("pres")
 xt.write("wall_time.szplt")
@@ -196,8 +196,9 @@ xt.write("wall_time.szplt")
   transient zones are stacked, `zones=` picks others.
 - However they are grouped, the zones of a series must match: one zone type,
   the same dimensions or numbers of nodes and cells, the same connectivity in
-  the same order, and each variable passive in all of them or none, at one
-  value location, of one shape and in one nondimensional state. Coordinates
+  the same order (set, for finite-element zones), and each variable passive in
+  all of them or none, at one value location, of one shape and in one
+  nondimensional state. Coordinates
   may change, as on a moving or deforming mesh: what matters is that a node or
   cell index is the same node or cell at every time. Solution times must be
   finite and distinct. {meth}`~tecio.Dataset.time_series` checks the same, for
@@ -219,7 +220,7 @@ xt.write("wall_time.szplt")
 A node of every zone stacked is a time history, a point probe by index:
 
 ```python
-history = ds.isel(i=400, k=0).stack_time()   # one I-ordered line, I = time
+history = ds.isel(i=400, k=0).stack_time()  # one I-ordered line, I = time
 history.plot.line("t", "pres")
 ```
 

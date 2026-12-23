@@ -441,6 +441,28 @@ class TestCompatibility:
             with pytest.raises(ValueError, match="other connectivity"):
                 call()
 
+    def test_no_connectivity(self) -> None:
+        """Finite-element zones without node maps are no series.
+
+        Demonstrates:
+        - Two missing node maps do not show the cells match
+        - Both methods reject them
+        """
+        ds = Dataset()
+        for t in (0.0, 1.0):
+            ds.create_fe_zone(
+                zone_type="FELINESEG",
+                num_nodes=3,
+                num_elements=2,
+                data={"x": np.arange(3.0), "q": np.full(3, t)},
+                solution_time=t,
+                strand_id=1,
+            )
+        ds.set_grid(x="x")
+        for call in (lambda: ds.stack_time(), lambda: ds.time_series("q")):
+            with pytest.raises(ValueError, match="no connectivity"):
+                call()
+
     def test_femixed_sections(self) -> None:
         """FEMIXED zones must have the same sections, in the same order."""
         x, y, shapes, maps = create_femixed_surface()

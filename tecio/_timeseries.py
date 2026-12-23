@@ -137,6 +137,12 @@ def check_series(
             f"The zones of a time series must be of one type, got "
             f"{sorted(k.name for k in kinds)}."
         )
+    for zone in series:
+        if zone._conn_missing():
+            raise ValueError(
+                f"Zone {zone.title!r} has no connectivity: a time series of "
+                "finite-element zones needs it to match each zone's cells."
+            )
     for zone in series[1:]:
         if _mesh(zone) != _mesh(first):
             what = (
@@ -162,7 +168,11 @@ def check_series(
 def _same_cells(a: Zone, b: Zone) -> bool:
     """Return whether two zones of one type and size have the same cells, in order."""
     kind = a.zone_type
-    if kind is ZoneType.ORDERED or a._conn is b._conn:
+    if kind is ZoneType.ORDERED:
+        return True
+    if a._conn is None or b._conn is None:
+        return False
+    if a._conn is b._conn:
         return True
     if kind is ZoneType.FEMIXED:
         return tuple(a.section_shapes or ()) == tuple(b.section_shapes or ()) and all(
