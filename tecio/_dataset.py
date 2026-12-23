@@ -4504,7 +4504,8 @@ class Dataset:
         Args:
             condition: A :class:`~tecio.Criterion`, or a function of a zone that
                 returns a boolean array of its nodes or cells.
-            other: The value where the condition is false, ``nan`` by default.
+            other: The number put where the condition is false, ``nan`` by
+                default.
             drop: Cut away what is not kept instead of filling it.
             zones: Zones to take, 0-based indices or titles. Defaults to all.
             cells: How a cell meets a nodal condition, ``"all"`` or ``"any"`` of
@@ -4517,6 +4518,7 @@ class Dataset:
             ValueError: As :meth:`Zone.where`, except that nothing meeting the
                 condition only leaves the zone out, or *cells* is not ``"all"`` or
                 ``"any"``.
+            TypeError: If *other* is not a real number.
             NotImplementedError: As :meth:`Zone.where`.
 
         Example:

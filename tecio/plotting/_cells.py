@@ -275,18 +275,22 @@ def polygon_loops(zone: Zone) -> Blocks:
         cells = np.flatnonzero((counts == k) & ~broken)
         at = first[cells]
         corners = np.empty((len(cells), k), dtype=np.int64)
+        early = np.zeros(len(cells), dtype=bool)
         for step in range(k):
             corners[:, step] = start[at]
             at = following[at]
-        closed = at == first[cells]  # back at the start after k edges: one loop
+            if step < k - 1:
+                early |= at == first[cells]  # a loop of fewer than k edges
+        # Back at the start after k edges, not before: one loop of them all
+        closed = (at == first[cells]) & ~early
         broken[cells[~closed]] = True
         if closed.any():
             blocks.append((corners[closed], cells[closed]))
     lost = int((broken & (counts > 0)).sum() + ((counts > 0) & (counts < 3)).sum())
     if lost:
         warnings.warn(
-            f"{lost} cells of polygonal zone {zone.title!r} are not one closed loop "
-            "of edges and are not drawn.",
+            f"{lost} cell{'s' if lost > 1 else ''} of polygonal zone {zone.title!r} "
+            "not one closed loop of edges, not drawn.",
             stacklevel=2,
         )
     return blocks
@@ -306,6 +310,7 @@ def triangles(
     """
     out, cells = [], []
     xy = points[:, :2]
+    failed = 0
     for corners, owner in blocks:
         k = corners.shape[1]
         convex = np.ones(len(corners), dtype=bool) if k == 3 else _convex(xy[corners])
@@ -315,8 +320,17 @@ def triangles(
             cells.append(owner[convex])
         for loop, cell in zip(corners[~convex], owner[~convex], strict=True):
             clipped = _ear_clip(xy[loop], loop)
+            if clipped is None:
+                failed += 1
+                continue
             out.append(clipped)
             cells.append(np.full(len(clipped), cell, dtype=np.int64))
+    if failed:
+        warnings.warn(
+            f"{failed} polygonal cell{'s' if failed > 1 else ''} not a simple "
+            "polygon, not drawn.",
+            stacklevel=2,
+        )
     if not out:
         return np.zeros((0, 3), np.int64), np.zeros(0, np.int64)
     tri = np.concatenate(out)
@@ -339,15 +353,21 @@ def _convex(xy: npt.NDArray[np.floating]) -> npt.NDArray[np.bool_]:
 
     Straight corners, as at a repeated node, count as either way.
     """
-    turns = _turns(xy)
+    turns = _turns(xy - xy[:, :1])  # relative to a corner: no large coordinates
     scale = np.abs(turns).max(axis=1, keepdims=True) * 1e-12
     return np.asarray(~((turns > scale).any(axis=1) & (turns < -scale).any(axis=1)))
 
 
 def _ear_clip(
     xy: npt.NDArray[np.floating], loop: npt.NDArray[np.int64]
-) -> npt.NDArray[np.int64]:
-    """Return a simple polygon *loop* with corners *xy* ``(k, 2)`` as triangles."""
+) -> npt.NDArray[np.int64] | None:
+    """Return a simple polygon *loop* with corners *xy* ``(k, 2)`` as triangles.
+
+    Coordinates are taken relative to the first corner, so cells far from the
+    origin lose no precision. ``None`` if the polygon is not simple, no ear is
+    left to cut.
+    """
+    xy = xy - xy[0]
     x, y = xy[:, 0], xy[:, 1]
     sense = np.sign(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)) or 1.0
     left = list(range(len(loop)))
@@ -366,12 +386,8 @@ def _ear_clip(
             out.append((loop[a], loop[b], loop[c]))
             del left[i]
             break
-        else:  # no ear: not a simple polygon, fan what is left
-            out.extend(
-                (loop[left[0]], loop[p], loop[q])
-                for p, q in zip(left[1:-1], left[2:], strict=True)
-            )
-            left = []
+        else:  # no ear: not a simple polygon
+            return None
     if len(left) == 3:
         out.append(tuple(loop[left]))
     return np.asarray(out, dtype=np.int64).reshape(-1, 3)

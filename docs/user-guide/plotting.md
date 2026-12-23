@@ -107,7 +107,9 @@ ds.plot.mesh(ax=ax, color="0.3", linewidth=0.2)  # the cells on top
 - A zone where the variable is passive shows its mesh.
 - `blank=` hides the cells where a criterion is true, at any node of the cell.
   In a line plot a hidden segment breaks the line even where both its ends
-  belong to segments shown.
+  belong to segments shown. Sorted or grouped, a line no longer follows the
+  cells, so `blank=` hides the points it is true at, and must be nodal for
+  nodal points.
 - `vmin` and `vmax` bound the colors exactly. Without them the color bands run
   between round values just outside the data shown.
 

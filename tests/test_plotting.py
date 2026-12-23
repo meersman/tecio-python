@@ -427,6 +427,38 @@ class TestLineBlanking:
         segments = line.get_xdata().reshape(-1, 3)  # start, end, gap
         np.testing.assert_allclose(segments[:, 0], np.cos(t[3:]))
 
+    def test_grouped_blank(self) -> None:
+        """Grouped or sorted, a nodal blank hides the points it is true at.
+
+        Demonstrates:
+        - The order of storage does not join the points of a group
+        - A cell-centered blank of a grouped nodal plot raises
+        - A zone whose groups are all NaN is skipped
+        """
+        ds = Dataset()
+        ds.create_ordered_zone(
+            title="a",
+            data={
+                "x": np.arange(5.0),
+                "y": np.arange(5.0) ** 2,
+                "g": np.array([0.0, 1, 0, 1, 0]),
+                "c": np.zeros(4),
+            },
+            locations={"c": "cell_centered"},
+        )
+        ax = ds.plot.line(x="x", y="y", group_by="g", blank=var("g") == 1)
+        np.testing.assert_array_equal(ax.lines[0].get_xdata(), [0, 2, 4])
+        ax = ds.plot.line(x="x", y="y", sort_by="g", blank=var("g") == 1)
+        assert np.isfinite(ax.lines[0].get_xdata()).sum() == 3
+        with pytest.raises(ValueError, match="cell-centered"):
+            ds.plot.line(x="x", y="y", group_by="g", blank=var("c") > 0)
+        ds.create_ordered_zone(
+            title="b",
+            data={"x": np.arange(3.0), "y": np.arange(3.0), "g": np.full(3, np.nan)},
+        )
+        ax = ds.plot.line(x="x", y="y", group_by="g")
+        assert len(ax.lines) == 2
+
     def test_femixed_bars(self) -> None:
         """A FEMIXED zone of bars is a line zone, drawn by its sections."""
         ds = Dataset()
@@ -831,6 +863,43 @@ class TestFields:
         area = 0.5 * np.abs(ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]).sum()
         assert area == pytest.approx(7.0) and len(tri) == 6 and (cell == 0).all()
         u.plot.contour("p")
+
+    def test_polygon_robustness(self) -> None:
+        """Far from the origin and either way round a cell triangulates the same.
+
+        Demonstrates:
+        - A cell of two separate loops is left out with a warning
+        """
+        from tecio.plotting._cells import polygon_loops, triangles
+
+        x = np.array([0.0, 3, 3, 2, 2, 1, 1, 0])[::-1] + 1e9
+        y = np.array([0.0, 0, 3, 3, 1, 1, 3, 3])[::-1] + 1e9
+        loop = np.column_stack([np.arange(8), (np.arange(8) + 1) % 8])
+        blocks = [(np.arange(8)[None, :], np.array([0]))]
+        points = np.column_stack([x, y])
+        tri, _ = triangles(blocks, points)
+        rel = points - points[0]
+        a, b, c = rel[tri[:, 0]], rel[tri[:, 1]], rel[tri[:, 2]]
+        ab, ac = b - a, c - a
+        area = 0.5 * np.abs(ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]).sum()
+        assert area == pytest.approx(7.0)
+        assert len(loop) == 8
+
+        two = Zone(
+            "two loops",
+            "FEPOLYGON",
+            data={
+                "x": np.array([0.0, 1, 0, 5, 6, 5]),
+                "y": np.array([0.0, 0, 1, 0, 0, 1]),
+            },
+            face_nodes=[0, 1, 1, 2, 2, 0, 3, 4, 4, 5, 5, 3],
+            face_left_elements=[0] * 6,
+            face_right_elements=[-1] * 6,
+        )
+        with pytest.warns(
+            UserWarning, match="1 cell of polygonal zone .* not one closed loop"
+        ):
+            assert polygon_loops(two) == []
 
     def test_blank_polygons(self) -> None:
         """A nodal blank hides polygonal cells, other variables are not touched.

@@ -277,6 +277,28 @@ def _blanked(
     return np.where(hidden, np.nan, values)
 
 
+def _sample_mask(
+    zone: Zone, blank: Blank, at: ValueLocation
+) -> npt.NDArray[np.bool_] | None:
+    """Return the points at *at* that *blank* hides, in storage order.
+
+    A nodal blank hides the cells of any node it is true at.
+
+    Raises:
+        ValueError: If *blank* is cell-centered and the points are nodes.
+    """
+    if blank is None:
+        return None
+    keep = _keep(zone, blank, "any")
+    if at is ValueLocation.NODAL and not keep.given(at):
+        raise ValueError(
+            f"A cell-centered blank has no value at the nodes of zone "
+            f"{zone.title!r}, which are sorted or grouped. Blank by nodal "
+            "variables, or plot cell-centered values."
+        )
+    return np.asarray(keep.full(at), dtype=bool).ravel(order="F")
+
+
 def _segments(
     zone: Zone, values: npt.NDArray[Any], cells: npt.NDArray[np.bool_] | None
 ) -> npt.NDArray[Any]:
@@ -377,7 +399,7 @@ def line_plot(
             coords = [values for values, _ in found if values is not None]
             hidden = (cells, nodes)
             for parts, group in _parts(
-                zone, coords, at, sort_by, group_by, meta, hidden
+                zone, coords, at, sort_by, group_by, meta, hidden, blank
             ):
                 lines.append(
                     Line(
@@ -426,16 +448,19 @@ def _parts(
     group_by: str | None,
     meta: Dataset | Zone | None,
     hidden: tuple[npt.NDArray[np.bool_] | None, npt.NDArray[np.bool_] | None],
+    blank: Blank,
 ) -> list[tuple[list[npt.NDArray[Any]], str]]:
     """Return the lines of one y of a zone: by group, points in order.
 
     *hidden* are the cells and the nodes blanked. In the order of the zone a
     hidden cell breaks the line even where its ends show. Sorted or grouped, the
-    hidden points are left out where they fall.
+    points are no longer joined by the cells, *blank* hides the points it is
+    true at.
 
     Raises:
-        ValueError: If a FE line zone is sorted or grouped, or the variable
-            sorted or grouped by is at another location.
+        ValueError: If a FE line zone is sorted or grouped, the variable sorted
+            or grouped by is at another location, or a cell-centered *blank*
+            would hide nodal points that are sorted or grouped.
     """
     cells, nodes = hidden
     if zone.zone_type is not ZoneType.ORDERED:
@@ -447,11 +472,15 @@ def _parts(
         if at is ValueLocation.CELL_CENTERED:
             return [([_blanked(v, at, cells, nodes) for v in coords], "")]
         return [([_segments(zone, v, cells) for v in coords], "")]
-    coords = [_blanked(values, at, cells, nodes) for values in coords]
     if sort_by is None and group_by is None:
+        coords = [_blanked(values, at, cells, nodes) for values in coords]
         if at is ValueLocation.NODAL:
             coords = [_broken(values, cells, nodes) for values in coords]
         return [(coords, "")]
+    # Sorted or grouped, the order of storage joins no points: blank the points
+    hidden_points = _sample_mask(zone, blank, at)
+    if hidden_points is not None:
+        coords = [np.where(hidden_points, np.nan, values) for values in coords]
     keys = {}
     for name in (sort_by, group_by):
         if name is not None:
@@ -487,6 +516,8 @@ def _groups(
     One sort splits them, so the cost follows the points, not points by groups.
     """
     finite = np.flatnonzero(~np.isnan(values))
+    if not len(finite):
+        return []  # no group in this zone
     distinct, inverse = np.unique(values[finite], return_inverse=True)
     if len(distinct) > MANY_GROUPS:
         warnings.warn(

@@ -650,3 +650,21 @@ class TestConditions:
             loop.where(np.asarray(loop["c"]) >= 3)
         out = loop.where(lambda z: z["c"] >= 3)
         np.testing.assert_array_equal(np.flatnonzero(np.isnan(out["c"])), [0, 1, 2])
+
+    def test_mask_shapes(self) -> None:
+        """A mask with a location must still fit the zone at that location."""
+        zone = Zone("five", data={"x": np.arange(5.0)})
+        other = Zone("one", data={"x": np.zeros(1)})
+        foreign = other["x"] > -1  # nodal, one node
+        for drop in (False, True):
+            with pytest.raises(ValueError, match="does not fit"):
+                zone.where(foreign, drop=drop)
+
+    def test_other_values(self) -> None:
+        """*other* is a number: text or arrays would make invalid arrays."""
+        zone = Zone("z", data={"x": np.arange(4.0), "p": np.arange(4.0)})
+        for other in ("missing", np.array([[1], [2]]), True, 1j):
+            with pytest.raises(TypeError, match="other"):
+                zone.where(var("p") > 1, other)
+        filled = zone.where(var("p") > 1, np.int64(-1))
+        np.testing.assert_array_equal(filled["p"], [-1, -1, 2, 3])

@@ -3592,7 +3592,7 @@ class Zone:
             condition: A :class:`~tecio.Criterion` such as
                 ``tecio.var("Mach") > 1``, a boolean array of the zone's nodes or
                 cells, or a function of the zone that returns one.
-            other: The value where the condition is false.
+            other: The number put where the condition is false.
             drop: Cut away what is not kept instead of filling it.
             cells: How a cell meets a nodal condition: ``"all"`` of its nodes
                 meet it, or ``"any"`` of them does. A node meets a cell-centered
@@ -3608,6 +3608,7 @@ class Zone:
                 data would lose its cells, *cells* is not ``"all"`` or ``"any"``,
                 or an array does not fit the zone, or fits both its nodes and its
                 cells and has no location.
+            TypeError: If *other* is not a real number.
             NotImplementedError: If cells of a polygonal or polyhedral zone are
                 dropped.
 

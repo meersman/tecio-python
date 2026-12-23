@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from numbers import Real
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 import numpy as np
@@ -79,6 +80,10 @@ class _Keep:
             self._masks[location] = found
         return found
 
+    def given(self, location: ValueLocation) -> bool:
+        """Return whether the condition has values of its own at *location*."""
+        return location in self._masks
+
     def __call__(self, location: ValueLocation) -> Mask:
         """Return the mask at *location* of the part kept."""
         values = self.full(location)
@@ -104,7 +109,16 @@ def _keep(zone: Zone, condition: Condition, cells: CellRule) -> _Keep:
     at = getattr(found, "location", None)
     values = np.asarray(found, dtype=bool)
     nodal, cell = tuple(zone.shape), tuple(zone.cell_shape)
-    if at is None:
+    if at is not None:
+        # The location tells nodes from cells, the shape must still fit them
+        expected = nodal if at is ValueLocation.NODAL else cell
+        if values.shape != expected:
+            raise ValueError(
+                f"A {at.name.lower()} mask of shape {values.shape} does not fit "
+                f"zone {zone.title!r}, whose {at.name.lower()} arrays are "
+                f"{expected}."
+            )
+    else:
         if values.shape == nodal == cell:
             raise ValueError(
                 f"A mask of shape {values.shape} fits both the nodes and the cells "
@@ -179,6 +193,7 @@ def where_zone(
         ValueError: If an ordered zone with cell-centered data is cut out of
             order, or the condition does not fit the zone.
     """
+    _check_other(other)
     keep = _keep(zone, condition, cells)
     if not drop:
         # Same cells and nodes: the same zone to cross-zone references
@@ -194,6 +209,19 @@ def where_zone(
     else:
         cut = _cut_fe(zone, keep)
     return None if cut is None else _filled(cut, zone, keep, other)
+
+
+def _check_other(other: Any) -> None:
+    """Check that *other* is a real number, the value of every array it fills.
+
+    Raises:
+        TypeError: If it is not.
+    """
+    value = other.item() if isinstance(other, np.ndarray) and other.ndim == 0 else other
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+        raise TypeError(
+            f"other is the number put where the condition is false, got {other!r}."
+        )
 
 
 def _filled(new: Zone, zone: Zone, keep: _Keep, other: Any) -> Zone:
