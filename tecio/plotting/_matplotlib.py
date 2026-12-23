@@ -189,7 +189,7 @@ def _face_values(patch: Patch, corners: Any, cells: Any) -> Any:
 def draw_field(
     spec: FieldPlot,
     ax: Any = None,
-    colorbar: bool | None = None,
+    colorbar: Any = None,
     cmap: Any = None,
     **kwargs: Any,
 ) -> Any:
@@ -198,7 +198,8 @@ def draw_field(
     Args:
         spec: The cells and labels.
         ax: Axes to draw into, 3-D for a grid of 3 variables. New by default.
-        colorbar: Add a color bar to a contour plot, by default yes.
+        colorbar: Add a color bar to a contour plot, by default yes. Axes, or
+            a list of them, put the color bar beside them instead of *ax*.
         cmap: Colormap of a contour plot, matplotlib's default by default.
         **kwargs: Passed to the matplotlib artists, such as ``alpha``, or
             ``color`` and ``linewidth`` of mesh lines.
@@ -223,6 +224,8 @@ def draw_field(
         ax = plt.figure().add_subplot(projection="3d" if three_d else None)
     elif three_d and ax.name != "3d":
         raise ValueError("A grid of 3 variables needs 3-D axes, projection='3d'.")
+    # Empty axes of the caller's own still hold the default box, not data
+    had_data = not new and ax.has_data()
     if three_d:
         from mpl_toolkits.mplot3d.art3d import Line3DCollection, Poly3DCollection
 
@@ -344,21 +347,24 @@ def draw_field(
                 )
                 ax.add_collection(artist)
 
-    _finish_field(ax, spec, new, three_d)
+    _finish_field(ax, spec, new, three_d, had_data)
     colored = any(patch.values is not None for patch in spec.patches)
     if norm is not None and colored and colorbar is not False:
         mappable = ScalarMappable(norm=norm, cmap=colormap)
-        ax.figure.colorbar(mappable, ax=ax, label=spec.color_label)
+        beside = ax if colorbar is None or colorbar is True else colorbar
+        ax.figure.colorbar(mappable, ax=beside, label=spec.color_label)
     return ax
 
 
-def _finish_field(ax: Any, spec: FieldPlot, new: bool, three_d: bool) -> None:
+def _finish_field(
+    ax: Any, spec: FieldPlot, new: bool, three_d: bool, had_data: bool
+) -> None:
     """Scale the axes to the data, label them and make their scales equal."""
     every = np.vstack([p.points for p in spec.patches])
     every = every[np.isfinite(every).all(axis=1)]
     if three_d:
         if every.size:
-            ax.auto_scale_xyz(*every.T, had_data=not new)
+            ax.auto_scale_xyz(*every.T, had_data=had_data)
         ax.set_zlabel(_append_label(ax.get_zlabel(), spec.labels[2]))
     else:
         if every.size:

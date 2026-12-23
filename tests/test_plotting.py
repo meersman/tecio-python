@@ -644,6 +644,42 @@ class TestFields:
         with pytest.raises(ValueError, match="shows no variable"):
             ds.plot("p", kind="mesh")
 
+    def test_own_3d_axes(self) -> None:
+        """Empty 3-D axes of the caller's own fit the data, not the default box.
+
+        Demonstrates:
+        - A second plot on the same axes widens the limits to hold both
+        """
+        ds = _block()
+        for zone in ds.zones:
+            zone["x"] = np.asarray(zone["x"]) * 0.01 + 5.0
+        ax = plt.figure().add_subplot(projection="3d")
+        ds.plot(ax=ax)
+        low, high = ax.get_xlim3d()
+        assert 4.9 < low < 5.0 and 5.03 < high < 5.2
+        assert ax.get_zlim3d()[1] < 2.5
+        _block().plot(ax=ax)
+        assert ax.get_xlim3d()[0] < 0.5 < 5.0 < ax.get_xlim3d()[1]
+
+    def test_shared_colorbar(self) -> None:
+        """``colorbar=axes`` puts one color bar beside several subplots.
+
+        Demonstrates:
+        - Plots with the same ``vmin`` and ``vmax`` share the bar of the last
+        """
+        ds = _annulus()
+        fig, axes = plt.subplots(2, 1)
+        for ax in axes:
+            last = ax is axes[-1]
+            ds.plot.contour(
+                "p", ax=ax, vmin=0, vmax=1, colorbar=axes if last else False
+            )
+        assert len(fig.axes) == 3
+        bar = fig.axes[2]
+        top, bottom = (ax.get_position() for ax in axes)
+        assert bar.get_position().x0 > max(top.x1, bottom.x1)
+        assert bar.get_position().height > top.height  # spans both rows
+
     def test_structured_and_unstructured(self) -> None:
         """Ordered zones contour on their grid, FE zones on triangles.
 
