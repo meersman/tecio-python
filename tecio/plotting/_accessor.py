@@ -115,7 +115,7 @@ class PlotAccessor:
         vmin: float | None = None,
         vmax: float | None = None,
         cmap: Any = None,
-        colorbar: bool | None = None,
+        colorbar: Any = None,
         ax: Any = None,
         backend: str | None = None,
         **kwargs: Any,
@@ -145,6 +145,8 @@ class PlotAccessor:
             vmax: High end of the colors, the largest value by default.
             cmap: Colormap, matplotlib's default by default.
             colorbar: Add a color bar labeled with the variable, by default yes.
+                Axes, or a list of them, put one color bar beside them all,
+                shared by plots with the same *levels*, *vmin* and *vmax*.
             ax: Axes to draw into, 3-D for a grid of 3 variables. New by default.
             backend: Plotting backend, see :func:`tecio.plotting.set_backend`.
             **kwargs: Passed to the matplotlib artists, such as ``alpha``.

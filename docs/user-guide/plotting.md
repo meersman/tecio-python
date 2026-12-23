@@ -122,6 +122,18 @@ ax = ds.plot.contour("p", zones=walls, cmap="viridis")
 ds.plot.contour("Mach", zones=["slice"], cmap="magma", ax=ax)
 ```
 
+One variable over several subplots, such as one per time, shares a color bar
+when the plots have the same `levels`, or `vmin` and `vmax`: leave it off all
+but the last and give that one the axes to stand beside.
+
+```python
+fig, axes = plt.subplots(len(times), 1, sharex=True)
+for ax, time in zip(axes, times):
+    last = ax is axes[-1]
+    ds.plot.contour("u", solution_time=time, ax=ax, vmin=-0.01, vmax=0.01,
+                    colorbar=axes if last else False)
+```
+
 matplotlib's 3-D axes sort the polygons but do not hide those behind others, so
 surfaces that cross can show through each other, and many polygons are slow. A
 plot of more than 200,000 polygons in 3-D warns.
