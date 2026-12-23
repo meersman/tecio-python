@@ -4635,9 +4635,12 @@ class Dataset:
         sizes, are a series instead. Each series becomes one static zone of the
         next cell dimension:
 
-        - An ordered zone takes time on its first index of one node, or *axis*: an
-          I line becomes an I x T surface, an I x J surface an I x J x T volume, an
-          I x K surface an I x T x K volume.
+        - An ordered zone takes time as its slowest index, after the indices of
+          more than one node, which keep their order: an I line becomes an I x T
+          surface, an I x J surface an I x J x T volume, and an I x 1 x K surface
+          an I x K x T volume, its K now J. A node of every zone, as a probe by
+          index, becomes a T line. With *axis*, the indices stay as they are and
+          time takes that index of one node instead.
         - A FELINESEG zone becomes FEQUADRILATERAL. FETRIANGLE and
           FEQUADRILATERAL zones, and FEMIXED zones of triangles and
           quadrilaterals, become FEBRICK, a triangle a prism with repeated nodes.
@@ -4653,7 +4656,8 @@ class Dataset:
                 transient zones.
             name: Name of the new time variable.
             axis: The index of ordered zones that takes time, ``"i"``, ``"j"`` or
-                ``"k"``, one of a single node.
+                ``"k"``, one of a single node, keeping the other indices. By
+                default time is the last index.
 
         Returns:
             A new dataset with the stacked zones, the variables, grid and metadata
@@ -4666,7 +4670,7 @@ class Dataset:
             NotImplementedError: For polygonal zones.
 
         Example:
-            >>> xt = ds.stack_time()  # 534 x 1 x 130 walls -> 534 x T x 130
+            >>> xt = ds.stack_time()  # 534 x 1 x 130 walls -> 534 x 130 x T
             >>> xt.set_grid(x="x", y="t")
             >>> xt.plot.contour("p", zones=[0])
         """

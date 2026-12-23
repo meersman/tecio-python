@@ -131,7 +131,7 @@ class TestSeries:
         """
         ds = _surfaces(times=(0.0, 1.0, 0.0, 1.0), strands=(1, 1, 2, 2))
         out = ds.stack_time()
-        assert [z.dimensions for z in out.zones] == [(4, 2, 3), (4, 2, 3)]
+        assert [z.dimensions for z in out.zones] == [(4, 3, 2), (4, 3, 2)]
         with pytest.raises(ValueError, match="2 time series"):
             ds.time_series("p")
         times, _ = ds.time_series("p", zones=[2, 3])
@@ -156,7 +156,7 @@ class TestSeries:
         plane = _surfaces((4, 2, 1), times=(0.0, 1.0), strands=(3, 4))
         ds.merge(plane)
         out = ds.stack_time()
-        assert [z.dimensions for z in out.zones] == [(4, 2, 3), (4, 2, 2)]
+        assert [z.dimensions for z in out.zones] == [(4, 3, 2), (4, 2, 2)]
 
     def test_static_zones_and_bad_series(self) -> None:
         """Static zones are left out, a strand with a repeated time is no series.
@@ -180,7 +180,7 @@ class TestSeries:
 
 
 class TestOrdered:
-    """Ordered zones take time on their first index of one node."""
+    """Ordered zones take time as their last, slowest index."""
 
     @pytest.mark.parametrize(
         ("dims", "stacked"),
@@ -188,40 +188,47 @@ class TestOrdered:
             ((4, 1, 1), (4, 3, 1)),
             ((4, 3, 1), (4, 3, 3)),
             ((4, 1, 3), (4, 3, 3)),
-            ((1, 4, 3), (3, 4, 3)),
+            ((1, 4, 3), (4, 3, 3)),
             ((1, 1, 1), (3, 1, 1)),
         ],
     )
     def test_free_index(self, dims: tuple[int, ...], stacked: tuple[int, ...]) -> None:
-        """Lines become surfaces and surfaces volumes, the indices keep their meaning.
+        """Lines become surfaces and surfaces volumes, time the slowest index.
 
         Demonstrates:
+        - Indices of one node are dropped, the others keep their order: an
+          I x 1 x K wall becomes I x K x T, its K now J
         - The new variable ``t`` holds the time of each node
-        - The nodal values of each time are one layer
+        - The nodal values of each time are one layer, the last index
         """
         ds = _surfaces(dims)
         out = ds.stack_time()
         zone = out.zones[0]
         assert zone.dimensions == stacked and zone.strand_id == 0
         assert out.variable_names == ["x", "z", "p", "c", "t"]
-        at = [a for a, n in enumerate(dims) if n == 1][0]
-        p = np.asarray(zone["p"]).reshape(stacked)
-        t = np.asarray(zone["t"]).reshape(stacked)
+        spatial = tuple(n for n in dims if n > 1)
+        p, t = np.asarray(zone["p"]), np.asarray(zone["t"])
+        assert p.shape == (*spatial, len(TIMES))
         for n, time in enumerate(TIMES):
-            layer = [slice(None)] * 3
-            layer[at] = slice(n, n + 1)
-            np.testing.assert_array_equal(t[tuple(layer)], time)
-            source = np.asarray(ds.zones[n]["p"]).reshape(dims)
-            np.testing.assert_array_equal(p[tuple(layer)], source)
+            np.testing.assert_array_equal(t[..., n], time)
+            source = np.asarray(ds.zones[n]["p"]).reshape(spatial)
+            np.testing.assert_array_equal(p[..., n], source)
 
     def test_axis(self) -> None:
-        """``axis=`` picks another free index, a volume has none.
+        """``axis=`` keeps the indices and puts time on one of one node.
 
         Demonstrates:
         - A line along I can take time on K
+        - An I x 1 x K wall can take time on J, I x T x K
+        - A volume has no index left
         """
         out = _surfaces((4, 1, 1)).stack_time(axis="k")
         assert out.zones[0].dimensions == (4, 1, 3)
+        wall = _surfaces((4, 1, 3)).stack_time(axis="j").zones[0]
+        assert wall.dimensions == (4, 3, 3)
+        np.testing.assert_array_equal(
+            np.asarray(wall["p"])[1, :, 2], [102.0, 102.5, 104.0]
+        )
         with pytest.raises(ValueError, match="one node"):
             _surfaces((4, 1, 3)).stack_time(axis="k")
         with pytest.raises(ValueError, match="Unknown axis"):
@@ -238,7 +245,7 @@ class TestOrdered:
         zone = _surfaces((4, 1, 3)).stack_time().zones[0]
         c = zone["c"]
         assert c.location is ValueLocation.CELL_CENTERED and c.shape == (3, 2, 2)
-        np.testing.assert_array_equal(np.asarray(c)[0, :, 0], [0.0, 0.5])
+        np.testing.assert_array_equal(np.asarray(c)[0, 0, :], [0.0, 0.5])
 
     def test_metadata(self) -> None:
         """The stacked zone keeps the aux data, grid, labels and passive variables.
@@ -260,8 +267,8 @@ class TestOrdered:
         assert type(zone["w"]).__name__ == "PassiveVariable"
         assert "p" in out.reference.nondimensional()
         assert out.redimensionalize("p") == ["p"]
-        p = np.asarray(out.zones[0]["p"])  # i, time, k
-        np.testing.assert_allclose(p[1, :, 2], [102.0, 102.5, 104.0])
+        p = np.asarray(out.zones[0]["p"])  # i, k, time
+        np.testing.assert_allclose(p[1, 2, :], [102.0, 102.5, 104.0])
         ds.zones[1]["w"] = np.zeros((4, 3))
         with pytest.raises(ValueError, match="passive in zone"):
             ds.stack_time()

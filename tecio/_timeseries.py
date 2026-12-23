@@ -123,7 +123,8 @@ def stack_zones(
         names: The variable names of the dataset, in the order of the zones' data.
         time_name: Name of the new variable holding the time of each node.
         axis: Index of an ordered zone that takes time, ``"i"``, ``"j"`` or
-            ``"k"``. Defaults to the first of one node.
+            ``"k"``, keeping the other indices. By default time follows the
+            indices of more than one node.
 
     Raises:
         ValueError: If there are fewer than two zones, the zones differ in type,
@@ -228,13 +229,18 @@ def _stack_ordered(
     time_name: str,
     axis: str | None,
 ) -> Zone:
-    """Stack ordered zones along their free index.
+    """Stack ordered zones with time as their slowest index.
+
+    By default the indices of one node are dropped and time follows the others,
+    so an I x 1 x K surface becomes I x K x T. With *axis*, the indices stay and
+    time takes that index of one node.
 
     Returns:
         The new zone, in no dataset.
 
     Raises:
-        ValueError: If the dimensions differ, or no index of one node is left.
+        ValueError: If the dimensions differ, the zone is a volume, or *axis* is
+            not an index of one node.
     """
     from ._zone import _cell_dims, _natural
 
@@ -245,31 +251,36 @@ def _stack_ordered(
             f"{sorted(dims_seen)}."
         )
     dims = series[0].dimensions
-    free = [a for a, n in zip(_AXES, dims, strict=True) if n == 1]
+    count = len(series)
     if axis is None:
-        if not free:
+        spatial = tuple(n for n in dims if n > 1)
+        if len(spatial) == 3:
             raise ValueError(
                 f"Zone {series[0].title!r} is a volume, {dims}, with no index left "
                 "for time. Slice it first, as with isel."
             )
-        axis = free[0]
-    elif str(axis).lower() not in _AXES:
-        raise ValueError(f"Unknown axis {axis!r}, use 'i', 'j' or 'k'.")
+        at = len(spatial)
+        new_dims = (*spatial, count, 1, 1)[:3]
+        node_shape = spatial
+        cell_shape = tuple(n - 1 for n in spatial)
     else:
-        axis = str(axis).lower()
-        if axis not in free:
+        index = str(axis).lower()
+        if index not in _AXES:
+            raise ValueError(f"Unknown axis {axis!r}, use 'i', 'j' or 'k'.")
+        at = _AXES.index(index)
+        if dims[at] != 1:
             raise ValueError(
-                f"Index {axis!r} of zone {series[0].title!r} has {dims[_AXES.index(axis)]} "
-                "nodes, time needs an index of one node."
+                f"Index {index!r} of zone {series[0].title!r} has {dims[at]} nodes, "
+                "time needs an index of one node."
             )
-    at = _AXES.index(axis)
-    count = len(series)
-    new_dims = cast(
-        "tuple[int, int, int]",
-        tuple(count if a == at else n for a, n in enumerate(dims)),
-    )
+        new_dims = cast(
+            "tuple[int, int, int]",
+            tuple(count if a == at else n for a, n in enumerate(dims)),
+        )
+        node_shape = dims
+        cell_shape = _cell_dims(dims)
     new_cells = _cell_dims(new_dims)
-    cell_shape = tuple(new_cells[a] for a in _active(new_dims))
+    new_cell_shape = tuple(new_cells[a] for a in _active(new_dims))
     columns = _variables(series, names)
     stacked: dict[str, npt.NDArray[Any]] = {}
     for column in columns:
@@ -277,18 +288,22 @@ def _stack_ordered(
             continue
         name, location, arrays = column
         if location is ValueLocation.NODAL:
-            parts = [a.reshape(dims) for a in arrays]
+            parts = [a.reshape(node_shape) for a in arrays]
             shape = _natural(new_dims)
         else:
             # The cell between two times holds the earlier value
-            parts = [a.reshape(_cell_dims(dims)) for a in arrays[:-1]]
-            shape = cell_shape
-        values = np.concatenate(parts, axis=at).reshape(shape)
+            parts = [a.reshape(cell_shape) for a in arrays[:-1]]
+            shape = new_cell_shape
+        values = (
+            np.stack(parts, axis=at) if axis is None else np.concatenate(parts, axis=at)
+        )
+        values = values.reshape(shape)
         carry_state(arrays[0], values)
         stacked[name] = values
-    expand = [1, 1, 1]
+    expand = [1] * len(node_shape) if axis is not None else [1] * (len(node_shape) + 1)
     expand[at] = count
-    time_values = np.broadcast_to(times.reshape(expand), new_dims).reshape(
+    full = (*node_shape[:at], count, *node_shape[at:]) if axis is None else new_dims
+    time_values = np.broadcast_to(times.reshape(expand), full).reshape(
         _natural(new_dims)
     )
     return _new_zone(

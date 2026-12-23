@@ -167,7 +167,7 @@ spectrum = np.fft.rfft(p - p.mean(axis=0), axis=0)
 dimension, to plot, slice and write like any other zone:
 
 ```python
-xt = ds.stack_time()               # 534 x 1 x 130 walls -> 534 x T x 130
+xt = ds.stack_time()               # 534 x 1 x 130 walls -> 534 x 130 x T
 xt.set_grid(x="x", y="t")
 xt.plot.contour("pres")
 xt.write("wall_time.szplt")
@@ -175,7 +175,7 @@ xt.write("wall_time.szplt")
 
 | Zones of the series | Stacked zone |
 | --- | --- |
-| Ordered, an index of one node | Time on that index: I becomes I x T, I x J becomes I x J x T, I x K becomes I x T x K |
+| Ordered lines and surfaces | Time as the last index: I becomes I x T, I x J becomes I x J x T, I x 1 x K becomes I x K x T |
 | FELINESEG | FEQUADRILATERAL |
 | FETRIANGLE, FEQUADRILATERAL, FEMIXED triangles and quadrilaterals | FEBRICK, a triangle making a prism with repeated nodes |
 | Ordered volumes, FE volumes | None: cut them first |
@@ -185,8 +185,13 @@ xt.write("wall_time.szplt")
   same mesh are a series instead, so a file of walls and planes stacks to one
   wall zone and one plane zone. By default the transient zones are stacked,
   `zones=` picks others.
-- The ordered zone keeps its indices: time takes the first index of one node,
-  or the one `axis=` names.
+- Time is the slowest index of an ordered zone: indices of one node are
+  dropped, the others keep their order, and time follows them, so every node
+  of one time comes before the next. Indices are not tied to coordinates, an
+  xz-plane may well be I x J, and an I x 1 x K wall becomes I x K x T, its K
+  now J. A surface whose I turns counterclockwise to J in its two
+  coordinates stacks to a right-handed volume in those coordinates and time. `axis=` instead keeps
+  the indices as they are and puts time on the index of one node it names.
 - A new nodal variable, `t` or `name=`, holds the time of each node. The zone
   is static, with the auxiliary data of the first zone of the series.
 - A cell between two times holds the cell-centered value of the earlier one.
