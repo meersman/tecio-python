@@ -13,6 +13,7 @@ from ._constants import ValueLocation, ZoneType
 from ._criteria import ANYWHERE, CellRule, Criterion, Mask, cell_mask, face_nodes
 from ._located import PassiveVariable
 from ._nondim import carry_state
+from ._variable import as_values
 
 if TYPE_CHECKING:
     from ._zone import Zone
@@ -218,7 +219,12 @@ def _check_other(other: Any) -> None:
         TypeError: If it is not.
     """
     value = other.item() if isinstance(other, np.ndarray) and other.ndim == 0 else other
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+    kind = np.asarray(other).dtype.kind
+    if (
+        isinstance(value, (bool, np.bool_))
+        or not isinstance(value, Real)
+        or kind not in "iuf"  # NumPy makes a Fraction, or an object, an object
+    ):
         raise TypeError(
             f"other is the number put where the condition is false, got {other!r}."
         )
@@ -238,7 +244,8 @@ def _filled(new: Zone, zone: Zone, keep: _Keep, other: Any) -> Zone:
         kept = keep(var.value_location)
         if kept.all():
             continue
-        filled = np.where(kept.reshape(values.shape), values, other)
+        # Checked as any array put in a zone, so the zone stays valid
+        filled = as_values(np.where(kept.reshape(values.shape), values, other))
         carry_state(values, filled)
         var._values = filled
     return new

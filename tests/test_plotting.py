@@ -452,6 +452,17 @@ class TestLineBlanking:
         assert np.isfinite(ax.lines[0].get_xdata()).sum() == 3
         with pytest.raises(ValueError, match="cell-centered"):
             ds.plot.line(x="x", y="y", group_by="g", blank=var("c") > 0)
+        # One evaluation per zone: every curve is blanked alike
+        calls = []
+
+        def stateful(zone):
+            calls.append(zone.title)
+            return zone["g"] == (len(calls) % 2)
+
+        ax = ds.plot.line(x="x", y=["y", "x"], group_by="g", blank=stateful)
+        assert calls == ["a"]
+        hidden = [np.isnan(line.get_ydata()) for line in ax.lines]
+        np.testing.assert_array_equal(hidden[0], hidden[2])
         ds.create_ordered_zone(
             title="b",
             data={"x": np.arange(3.0), "y": np.arange(3.0), "g": np.full(3, np.nan)},

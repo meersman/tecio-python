@@ -26,6 +26,7 @@ from ._prepare import (
     ZoneSelection,
     _cell_dimension,
     _values,
+    blanking,
     hidden_cells,
     select_zones,
     variable_label,
@@ -109,7 +110,7 @@ def _patch(
         raise ValueError(
             f"Volume zone {zone.title!r} needs a grid of 3 variables to be drawn."
         )
-    hidden = hidden_cells(zone, blank)
+    hidden = hidden_cells(blanking(zone, blank))
     polygonal = zone.zone_type is ZoneType.FEPOLYGON
     blocks = _without(
         outer_faces(zone) if dimension == 3 else cell_blocks(zone), hidden

@@ -663,7 +663,16 @@ class TestConditions:
     def test_other_values(self) -> None:
         """*other* is a number: text or arrays would make invalid arrays."""
         zone = Zone("z", data={"x": np.arange(4.0), "p": np.arange(4.0)})
-        for other in ("missing", np.array([[1], [2]]), True, 1j):
+        from fractions import Fraction
+
+        for other in (
+            "missing",
+            np.array([[1], [2]]),
+            True,
+            1j,
+            Fraction(1, 2),
+            np.array(1, dtype=object),
+        ):
             with pytest.raises(TypeError, match="other"):
                 zone.where(var("p") > 1, other)
         filled = zone.where(var("p") > 1, np.int64(-1))

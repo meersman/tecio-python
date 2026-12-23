@@ -16,7 +16,7 @@ import numpy.typing as npt
 
 from .._constants import ValueLocation, ZoneType
 from .._criteria import Criterion
-from .._subset import _keep, _node_mask
+from .._subset import _Keep, _keep, _node_mask
 from .._varmeta import LABEL_KEY, UNITS_KEY
 from ._cells import cell_blocks
 from ._spec import Line, LinePlot
@@ -243,17 +243,20 @@ def _values(zone: Zone, name: str) -> tuple[npt.NDArray[Any] | None, ValueLocati
     return np.asarray(values, dtype=float).ravel(order="F"), variable.value_location
 
 
-def hidden_cells(zone: Zone, blank: Blank) -> npt.NDArray[np.bool_] | None:
-    """Return the cells *blank* hides, in storage order, ``None`` without *blank*.
+def blanking(zone: Zone, blank: Blank) -> _Keep | None:
+    """Return where *blank* is true in *zone*, evaluated once, ``None`` without it.
 
-    A cell is hidden when *blank* is true at it, or at any of its nodes.
+    The result gives the hidden nodes or cells as asked, converting only when
+    needed and once: a cell is hidden when *blank* is true at any of its nodes.
     """
-    if blank is None:
+    return None if blank is None else _keep(zone, blank, "any")
+
+
+def hidden_cells(blanked: _Keep | None) -> npt.NDArray[np.bool_] | None:
+    """Return the hidden cells, in storage order, ``None`` without blanking."""
+    if blanked is None:
         return None
-    if isinstance(blank, Criterion):
-        hidden = blank.mask(zone, ValueLocation.CELL_CENTERED, cells="any")
-    else:
-        hidden = _keep(zone, blank, "any").full(ValueLocation.CELL_CENTERED)
+    hidden = blanked.full(ValueLocation.CELL_CENTERED)
     # Ordered zones give the natural shape, cells are stored in Fortran order
     return np.asarray(hidden, dtype=bool).ravel(order="F")
 
@@ -278,18 +281,18 @@ def _blanked(
 
 
 def _sample_mask(
-    zone: Zone, blank: Blank, at: ValueLocation
+    zone: Zone, blanked: _Keep | None, at: ValueLocation
 ) -> npt.NDArray[np.bool_] | None:
-    """Return the points at *at* that *blank* hides, in storage order.
+    """Return the points at *at* that are blanked, in storage order.
 
     A nodal blank hides the cells of any node it is true at.
 
     Raises:
-        ValueError: If *blank* is cell-centered and the points are nodes.
+        ValueError: If the blank is cell-centered and the points are nodes.
     """
-    if blank is None:
+    if blanked is None:
         return None
-    keep = _keep(zone, blank, "any")
+    keep = blanked
     if at is ValueLocation.NODAL and not keep.given(at):
         raise ValueError(
             f"A cell-centered blank has no value at the nodes of zone "
@@ -379,9 +382,14 @@ def line_plot(
     meta = source.meta
     lines: list[Line] = []
     plotted: list[str] = []
+    follows_cells = sort_by is None and group_by is None
     for zone in chosen:
-        cells = hidden_cells(zone, blank)
-        nodes = None if cells is None else hidden_nodes(zone, cells)
+        blanked = blanking(zone, blank)  # once per zone, for every curve
+        cells = nodes = None
+        if follows_cells or zone.zone_type is not ZoneType.ORDERED:
+            # Lines along the cells: blank by the hidden cells
+            cells = hidden_cells(blanked)
+            nodes = None if cells is None else hidden_nodes(zone, cells)
         drawn = False
         for index, yname in enumerate(ynames):
             names = [xname, yname] if zname is None else [xname, yname, zname]
@@ -399,7 +407,7 @@ def line_plot(
             coords = [values for values, _ in found if values is not None]
             hidden = (cells, nodes)
             for parts, group in _parts(
-                zone, coords, at, sort_by, group_by, meta, hidden, blank
+                zone, coords, at, sort_by, group_by, meta, hidden, blanked
             ):
                 lines.append(
                     Line(
@@ -448,18 +456,18 @@ def _parts(
     group_by: str | None,
     meta: Dataset | Zone | None,
     hidden: tuple[npt.NDArray[np.bool_] | None, npt.NDArray[np.bool_] | None],
-    blank: Blank,
+    blanked: _Keep | None,
 ) -> list[tuple[list[npt.NDArray[Any]], str]]:
     """Return the lines of one y of a zone: by group, points in order.
 
     *hidden* are the cells and the nodes blanked. In the order of the zone a
     hidden cell breaks the line even where its ends show. Sorted or grouped, the
-    points are no longer joined by the cells, *blank* hides the points it is
+    points are no longer joined by the cells, *blanked* hides the points it is
     true at.
 
     Raises:
         ValueError: If a FE line zone is sorted or grouped, the variable sorted
-            or grouped by is at another location, or a cell-centered *blank*
+            or grouped by is at another location, or a cell-centered blank
             would hide nodal points that are sorted or grouped.
     """
     cells, nodes = hidden
@@ -478,7 +486,7 @@ def _parts(
             coords = [_broken(values, cells, nodes) for values in coords]
         return [(coords, "")]
     # Sorted or grouped, the order of storage joins no points: blank the points
-    hidden_points = _sample_mask(zone, blank, at)
+    hidden_points = _sample_mask(zone, blanked, at)
     if hidden_points is not None:
         coords = [np.where(hidden_points, np.nan, values) for values in coords]
     keys = {}
