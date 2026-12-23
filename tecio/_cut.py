@@ -24,6 +24,7 @@ are dropped. Polyhedra and polygons are cut through their faces.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -93,6 +94,14 @@ class Source:
     dimension: int  # cell dimension
     dims: tuple[int, ...] | None = None  # natural dimensions of an ordered zone
     num_nodes: int = 0
+    _span: float | None = None
+
+    @property
+    def span(self) -> float:
+        """The largest extent of the nodes along a grid variable, 1 for a point."""
+        if self._span is None:
+            self._span = max(float(np.ptp(g)) for g in self.grid) or 1.0
+        return self._span
 
     @property
     def is_poly(self) -> bool:
@@ -280,6 +289,26 @@ class Piece:
     cells: list[tuple[IntArray, IntArray]] = field(default_factory=list)
     dims: tuple[int, ...] | None = None
     polygons: bool = False  # from polyhedra, kept as polygons
+    digest: str = ""  # which edges and cells the points and cells come from
+
+    def __post_init__(self) -> None:
+        self.weights = clean(self.weights)
+        if not self.digest:
+            parts: list[Any] = [
+                self.dimension,
+                self.weights.indptr,
+                self.weights.indices,
+            ]
+            for corners, owners in self.cells:
+                parts += [corners, owners]
+            self.digest = digest(*parts)
+
+    @property
+    def span(self) -> float:
+        """The largest extent of the points along a coordinate, 1 for one point."""
+        if not len(self.coords):
+            return 1.0
+        return float(np.ptp(self.coords, axis=0).max()) or 1.0
 
     @property
     def num_points(self) -> int:
@@ -295,6 +324,31 @@ class Piece:
             return [(ids[:, None], np.full(len(ids), -1, dtype=np.int64))]
         corners = ordered_cells(self.dims)
         return [(corners, np.full(len(corners), -1, dtype=np.int64))]
+
+
+def clean(weights: Any) -> sparse.csr_array:
+    """Return *weights* as a CSR array without explicit zeros.
+
+    A weight of zero must not take its node's value at all: ``0 * nan`` is NaN,
+    so a node on the plane would take the NaN of the node across the cell.
+    """
+    out = sparse.csr_array(weights)
+    out.sum_duplicates()
+    out.eliminate_zeros()
+    return out
+
+
+def digest(*parts: Any) -> str:
+    """Return a short hash of arrays and values, to tell cuts apart."""
+    h = hashlib.blake2b(digest_size=12)
+    for part in parts:
+        if isinstance(part, np.ndarray):
+            h.update(str((part.dtype.str, part.shape)).encode())
+            h.update(np.ascontiguousarray(part).tobytes())
+        else:
+            h.update(repr(part).encode())
+        h.update(b"|")
+    return h.hexdigest()
 
 
 def _edge_keys(u: IntArray, v: IntArray, f: FloatArray, n: int) -> IntArray:
@@ -382,39 +436,93 @@ def _drop_zero_length(
     return segments[keep], owners[keep]
 
 
+class Within:
+    """What a cut returns for a zone or piece that lies in the plane."""
+
+
+WITHIN = Within()
+_COINCIDENT = 1e-9  # of the extent, the distance from a plane that is on it
+
+
+def _within(f: FloatArray, normal: Sequence[float], span: float) -> bool:
+    """Return whether every node is on the plane, to a tolerance of the extent."""
+    scale = float(np.linalg.norm(np.asarray(normal, dtype=np.float64)))
+    return not len(f) or float(np.abs(f).max()) <= _COINCIDENT * span * scale
+
+
 def cut_source(
     src: Source, normal: Sequence[float], offset: float, ordered: bool = True
-) -> Piece | None:
+) -> Piece | Within | None:
     """Return what the plane leaves of a zone, ``None`` if it misses the zone.
 
     An ordered zone gives an ordered slice when *ordered* allows and one index
     crosses the plane once on every line, see :func:`ordered_cut`.
+
+    Returns:
+        The piece, ``None`` if the plane misses the zone, or :data:`WITHIN` if
+        the zone lies in the plane.
     """
-    f = _sided(src.plane(normal, offset))
+    f = src.plane(normal, offset)
+    if src.dimension < 3 and _within(f, normal, src.span):
+        return WITHIN
+    f = _sided(f)
     positive = f >= 0.0
     if positive.all() or not positive.any():
         return None
     if ordered and src.dims is not None and src.dimension > 0:
         fast = ordered_cut(src.dims, f)
         if fast is not None:
-            weights, dims = fast
-            return _ordered_piece(weights, _apply(weights, src, None), dims)
+            weights, dims, axis = fast
+            return _ordered_piece(
+                weights,
+                _apply(weights, src, None),
+                dims,
+                digest("ordered", src.dims, axis),
+            )
     return _cut(src, None, None, f, src.num_nodes)
 
 
-def cut_piece(piece: Piece, normal: Sequence[float], offset: float) -> Piece | None:
+def cut_piece(
+    piece: Piece, normal: Sequence[float], offset: float
+) -> Piece | Within | None:
     """Cut a piece again, a surface to lines or lines to points.
 
+    Points are kept where they are on the plane.
+
     Returns:
-        The new piece, ``None`` if the plane misses it.
+        The new piece, ``None`` if the plane misses it, or :data:`WITHIN` if the
+        piece lies in the plane.
     """
-    f = _sided(piece.coords @ np.asarray(normal, dtype=np.float64) + float(offset))
+    f = piece.coords @ np.asarray(normal, dtype=np.float64) + float(offset)
+    if _within(f, normal, piece.span):
+        return WITHIN
+    if piece.dimension == 0:
+        scale = float(np.linalg.norm(np.asarray(normal, dtype=np.float64)))
+        return _keep_points(piece, np.abs(f) <= _COINCIDENT * piece.span * scale)
+    f = _sided(f)
     if piece.dims is not None and piece.dimension > 0:
         fast = ordered_cut(piece.dims, f)
         if fast is not None:
-            weights, dims = fast
-            return _ordered_piece(weights @ piece.weights, weights @ piece.coords, dims)
+            weights, dims, axis = fast
+            return _ordered_piece(
+                weights @ piece.weights,
+                weights @ piece.coords,
+                dims,
+                digest(piece.digest, "ordered", piece.dims, axis),
+            )
     return _cut(None, piece, piece.fe_cells(), f, piece.num_points)
+
+
+def _keep_points(piece: Piece, keep: npt.NDArray[np.bool_]) -> Piece | None:
+    """Return the points of a piece of points where *keep*, ``None`` if none."""
+    kept = []
+    for corners, owners in piece.fe_cells():
+        mask = keep[corners[:, 0]]
+        if mask.any():
+            kept.append((corners[mask], owners[mask]))
+    if not kept:
+        return None
+    return Piece(piece.weights, piece.coords, 0, kept)
 
 
 def _sided(f: FloatArray) -> FloatArray:
@@ -435,10 +543,16 @@ def _sided(f: FloatArray) -> FloatArray:
 
 
 def _ordered_piece(
-    weights: sparse.csr_array, coords: FloatArray, dims: tuple[int, ...]
+    weights: sparse.csr_array, coords: FloatArray, dims: tuple[int, ...], key: str
 ) -> Piece:
+    """Return an ordered piece.
+
+    Its point ``(j, k)`` is where the grid line ``(j, k)`` meets the plane,
+    whichever cell of the line that is, so *key* names the grid and the index
+    cut rather than the cells.
+    """
     dimension = 0 if dims == (1,) else len(dims)
-    return Piece(sparse.csr_array(weights), coords, dimension, dims=dims)
+    return Piece(weights, coords, dimension, dims=dims, digest=key)
 
 
 def _cut(
@@ -465,7 +579,7 @@ def _cut(
     if src is not None and src.is_poly:
         offsets, nodes, left, right = src.faces()
         segments, owners = _cut_faces(
-            offsets, nodes, left, right, positive, f, n, dimension
+            offsets, nodes, left, right, positive, f, src.grid, dimension
         )
         polygons = dimension == 3
     else:
@@ -514,9 +628,13 @@ def _finish(
     piece: Piece | None,
 ) -> Piece:
     """Return the new piece, its weights taken back to the nodes of the zone."""
+    parts: list[Any] = [dimension, weights.indptr, weights.indices]
+    for corners, owners in cells:
+        parts += [corners, owners]
     if piece is not None:  # owners are the cells of the zone already
+        parts.insert(0, piece.digest)
         weights = sparse.csr_array(weights @ piece.weights)
-    return Piece(sparse.csr_array(weights), coords, dimension, cells)
+    return Piece(weights, coords, dimension, cells, digest=digest(*parts))
 
 
 def _cut_blocks(
@@ -566,61 +684,114 @@ def _cut_faces(
     right: IntArray,
     positive: npt.NDArray[np.bool_],
     f: FloatArray,
-    n: int,
+    grid: Sequence[npt.NDArray[Any]],
     dimension: int,
 ) -> tuple[IntArray, IntArray]:
-    """Cut the faces of a poly zone, the segments or points going to both cells.
+    """Cut the faces of a poly zone, the segments or points going to their cells.
+
+    A face goes to each of its cells, left and right, that exists: a boundary
+    face may have its cell on either side.
 
     Returns:
         The segments as point keys, and the cell of each.
     """
+    n = len(f)
     counts = np.diff(offsets)
     if dimension == 2:  # polygon edges: a crossing is a point of both cells
-        side = positive[nodes]
         u, v = nodes[offsets[:-1]], nodes[offsets[:-1] + 1]
-        cut = side[offsets[:-1]] != side[offsets[:-1] + 1]
-        keys = _edge_keys(u[cut], v[cut], f, n)
+        cut = positive[u] != positive[v]
+        u, v = u[cut], v[cut]
         faces = np.flatnonzero(cut)
-        return _pair_in_cells(keys, faces, left, right)
+        cells, take = _sides(faces, left, right)
+        u, v = u[take], v[take]
+        return pair_crossings(_edge_keys(u, v, f, n), cells, _crossing(u, v, f, grid))
     segments, owners = [], []
     for count in np.unique(counts):
         faces = np.flatnonzero(counts == count)
         rings = nodes[offsets[faces][:, None] + np.arange(count)]
-        seg, own = _cut_rings(rings, faces, positive, f, n)
+        side = positive[rings]
+        crossings = (side != np.roll(side, -1, axis=1)).sum(axis=1)
+        simple = crossings == 2
+        seg, own = _cut_rings(rings[simple], faces[simple], positive, f, n)
         segments.append(seg)
         owners.append(own)
+        many = crossings > 2  # a concave face: pair its crossings along the line
+        if many.any():
+            cross = side[many] != np.roll(side[many], -1, axis=1)
+            row, at = np.nonzero(cross)
+            u = rings[many][row, at]
+            v = rings[many][row, (at + 1) % count]
+            seg, own = pair_crossings(
+                _edge_keys(u, v, f, n), faces[many][row], _crossing(u, v, f, grid)
+            )
+            segments.append(seg)
+            owners.append(own)
     if not segments:
         return np.zeros((0, 2), dtype=np.int64), np.zeros(0, dtype=np.int64)
     seg, face = np.concatenate(segments), np.concatenate(owners)
-    both = right[face] >= 0
+    cells, take = _sides(face, left, right)
+    return seg[take], cells
+
+
+def _sides(
+    faces: IntArray, left: IntArray, right: IntArray
+) -> tuple[IntArray, IntArray]:
+    """Return the cells of *faces* that exist, and the face entry of each."""
+    entries = np.arange(len(faces))
+    lc, rc = left[faces], right[faces]
+    has_left, has_right = lc >= 0, rc >= 0
     return (
-        np.concatenate([seg, seg[both]]),
-        np.concatenate([left[face], right[face][both]]),
+        np.concatenate([lc[has_left], rc[has_right]]),
+        np.concatenate([entries[has_left], entries[has_right]]),
     )
 
 
-def _pair_in_cells(
-    keys: IntArray, faces: IntArray, left: IntArray, right: IntArray
-) -> tuple[IntArray, IntArray]:
-    """Pair the crossings of each polygon into segments.
+def _crossing(
+    u: IntArray, v: IntArray, f: FloatArray, grid: Sequence[npt.NDArray[Any]]
+) -> FloatArray:
+    """Return the points where the plane cuts the edges ``u``-``v``."""
+    fu, fv = f[u], f[v]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        w = np.where(fu == 0.0, 0.0, np.where(fv == 0.0, 1.0, fu / (fu - fv)))
+    return np.column_stack([
+        np.asarray(g[u], dtype=np.float64) * (1.0 - w)
+        + np.asarray(g[v], dtype=np.float64) * w
+        for g in grid
+    ])
 
-    A convex polygon is crossed twice. A concave one crossed more often pairs its
-    crossings in the order of their keys, which is only right for two; such
-    polygons are rare in surface meshes.
+
+def pair_crossings(
+    keys: IntArray, cells: IntArray, xyz: FloatArray
+) -> tuple[IntArray, IntArray]:
+    """Pair the crossings of each polygon into segments, along the cutting line.
+
+    A polygon, convex or not, is inside between its first and second crossing
+    along the line, its third and fourth, and so on. A node touching the plane
+    from one side is crossed twice at one point, and leaves no segment.
 
     Returns:
         The segments as point keys, and the cell of each.
     """
-    both = right[faces] >= 0
-    cell = np.concatenate([left[faces], right[faces][both]])
-    point = np.concatenate([keys, keys[both]])
-    order = np.lexsort((point, cell))
-    cell, point = cell[order], point[order]
-    starts = np.flatnonzero(np.r_[True, cell[1:] != cell[:-1]])
-    sizes = np.diff(np.r_[starts, len(cell)])
+    order = np.lexsort((keys, cells))
+    keys, cells, xyz = keys[order], cells[order], xyz[order]
+    twice = (keys[1:] == keys[:-1]) & (cells[1:] == cells[:-1])
+    drop = np.r_[twice, False] | np.r_[False, twice]
+    keys, cells, xyz = keys[~drop], cells[~drop], xyz[~drop]
+    if not len(keys):
+        return np.zeros((0, 2), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    # Position along the line: from the first crossing toward the farthest one
+    starts = np.flatnonzero(np.r_[True, cells[1:] != cells[:-1]])
+    sizes = np.diff(np.r_[starts, len(cells)])
+    group = np.repeat(np.arange(len(starts)), sizes)
+    offset = xyz - xyz[starts][group]
+    far = np.lexsort((-np.einsum("ij,ij->i", offset, offset), group))
+    farthest = far[starts]
+    t = np.einsum("ij,ij->i", offset, offset[farthest][group])
+    order = np.lexsort((t, group))
+    keys, cells, group = keys[order], cells[order], group[order]
     even = np.repeat(sizes % 2 == 0, sizes)
-    cell, point = cell[even], point[even]
-    return point.reshape(-1, 2), cell[::2]
+    keys, cells = keys[even], cells[even]
+    return keys.reshape(-1, 2), cells[::2]
 
 
 # ======================================================================================
@@ -777,7 +948,7 @@ def polylines(segments: IntArray, cells: IntArray, num_points: int) -> list[Poly
 
 def ordered_cut(
     dims: tuple[int, ...], f: FloatArray
-) -> tuple[sparse.csr_array, tuple[int, ...]] | None:
+) -> tuple[sparse.csr_array, tuple[int, ...], int] | None:
     """Return an ordered slice, if one index crosses the plane once on every line.
 
     Along that index, each line of the grid has one cell with nodes on both
@@ -785,7 +956,8 @@ def ordered_cut(
     JK zone. ``None`` when no index does, for an unstructured slice.
 
     Returns:
-        The weights of the slice points, in Fortran order, and their dimensions.
+        The weights of the slice points, in Fortran order, their dimensions, and
+        the index cut.
     """
     values = f.reshape(dims, order="F")
     side = values >= 0.0
@@ -813,7 +985,7 @@ def ordered_cut(
             shape=(len(p), len(f)),
         )
         out = tuple(dims[a] for a in others) or (1,)
-        return weights, out
+        return weights, out, axis
     return None
 
 
@@ -824,14 +996,7 @@ def clip_points(piece: Piece, normal: Sequence[float], offset: float) -> Piece |
         The points left, ``None`` if there are none.
     """
     f = piece.coords @ np.asarray(normal, dtype=np.float64) + float(offset)
-    kept = []
-    for corners, owners in piece.fe_cells():
-        keep = f[corners[:, 0]] >= 0.0
-        if keep.any():
-            kept.append((corners[keep], owners[keep]))
-    if not kept:
-        return None
-    return Piece(piece.weights, piece.coords, 0, kept)
+    return _keep_points(piece, f >= 0.0)
 
 
 def clip_lines(piece: Piece, normal: Sequence[float], offset: float) -> Piece | None:

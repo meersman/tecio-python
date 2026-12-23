@@ -6,8 +6,11 @@ The geometry is in :mod:`tecio._cut`. Here the pieces become zones:
   auxiliary data. An ordered zone gives an ordered slice where one index
   crosses the plane once on every line.
 - ``group="all"``: one zone per time, of every zone cut at that time, points
-  that coincide joined.
-- ``group="region"``: as ``"all"``, one zone per connected region.
+  that coincide joined. A joined point takes the first finite value of its zones,
+  taken in strand order, with a warning where those values differ.
+- ``group="region"``: as ``"all"``, one zone per connected region. A region is
+  known by the strands of the zones it is cut from, so it keeps its strand
+  whatever order the zones come in.
 
 Surfaces cut from volumes are FEQUADRILATERAL zones, triangles as quadrilaterals
 with a repeated node, and FEPOLYGON zones when cut from polyhedra. Lines cut from
@@ -15,11 +18,18 @@ surfaces are ordered when they chain into one line, FELINESEG zones otherwise.
 Points are an I-ordered zone.
 
 A cut depends on the grid only, so zones of a grid that does not move are cut
-once: the slices of every time share their grid and connectivity.
+once: the slices of every time share their grid and connectivity. A zone lying in
+a plane is kept whole for the next plane, so a line on a surface is found.
+
+Each slice records in its auxiliary data ``SliceCells``, a digest of the edges and
+cells its points and cells come from. On a moving mesh the cut may go through
+other cells at other times; such slices are still a series of slices, but their
+points do not correspond, and ``stack_time`` and ``time_series`` refuse them.
 """
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -38,6 +48,7 @@ if TYPE_CHECKING:
 
 GROUPS = ("zone", "all", "region")
 Plane = tuple[tuple[float, ...], float]
+CELLS_AUX = "SliceCells"  # the digest of where a slice's points and cells come from
 
 
 @dataclass
@@ -56,6 +67,13 @@ class Member:
 
     zone: Zone
     piece: Piece
+    index: int = 0  # of the zone in its dataset
+
+    @property
+    def identity(self) -> tuple[int, int]:
+        """What the zone is over time: its strand, or its index if static."""
+        strand = self.zone.strand_id
+        return (0, strand) if strand else (1, self.index)
 
 
 @dataclass
@@ -72,6 +90,10 @@ class Shape:
     node_map: IntArray | None = None
     faces: dict[str, IntArray] | None = None
     nodal_cells: bool = False  # cell values go to the nodes, for points
+    # Points and cells joined from several: (output, gathered) pairs, by priority
+    point_pairs: tuple[IntArray, IntArray] | None = None
+    cell_pairs: tuple[IntArray, IntArray] | None = None
+    region: tuple[Any, ...] = ()  # what the region is cut from, to order regions
 
 
 def pick_zones(ds: Dataset, zones: Any, grid: Sequence[str]) -> list[int]:
@@ -140,6 +162,7 @@ def slice_dataset(
     names = list(ds.variable_names)
     memo: dict[tuple[Any, ...], npt.NDArray[Any]] = {}
     shapes: dict[tuple[Any, ...], list[Shape]] = {}
+    differ: set[str] = set()
 
     def piece_of(index: int, number: int, cut: Cut) -> Piece | None:
         zone = ds.zones[index]
@@ -159,11 +182,13 @@ def slice_dataset(
                 if piece is None:
                     continue
                 zone = ds.zones[index]
-                members = [Member(zone, piece)]
-                for shape in _shapes(members, cut, (id(piece),), "zone", shapes):
+                members = [Member(zone, piece, index)]
+                found = _shapes(members, cut, (id(piece),), "zone", shapes)
+                for part, shape in enumerate(found):
                     strand = strands.of((number, zone.strand_id), zone.strand_id)
                     aux = dict(zone.auxdata.items())
                     aux["Slice"] = cut.label
+                    aux[CELLS_AUX] = _digest(members, "zone", part)
                     out.add_zone(
                         _zone(
                             f"{zone.title}: {cut.label}",
@@ -174,6 +199,7 @@ def slice_dataset(
                             strand,
                             aux,
                             memo,
+                            differ,
                         )
                     )
             continue
@@ -182,17 +208,24 @@ def slice_dataset(
             for index in indices:
                 piece = piece_of(index, number, cut)
                 if piece is not None:
-                    members.append(Member(ds.zones[index], piece))
+                    members.append(Member(ds.zones[index], piece, index))
             if not members:
                 continue
             key = tuple(id(m.piece) for m in members)
             found = _shapes(members, cut, key, group, shapes)
-            for region, shape in enumerate(found):
+            identities = [m.identity for m in members]
+            ranked = (
+                _rank_regions(found, identities)
+                if group == "region"
+                else [(shape, ("all", n)) for n, shape in enumerate(found)]
+            )
+            for region, (shape, name) in enumerate(ranked):
                 label = f"Slice: {cut.label}"
                 if group == "region" and len(found) > 1:
                     label += f", region {region + 1}"
                 static = time is None
-                strand = 0 if static else strands.of((number, region), 1)
+                strand = 0 if static else strands.of((number, name), 1)
+                aux = {"Slice": cut.label, CELLS_AUX: _digest(members, group, name)}
                 out.add_zone(
                     _zone(
                         label,
@@ -201,11 +234,51 @@ def slice_dataset(
                         names,
                         0.0 if static else time,
                         strand,
-                        {"Slice": cut.label},
+                        aux,
                         memo,
+                        differ,
                     )
                 )
+    if differ:
+        warnings.warn(
+            f"Zones cut by the plane meet at points where their values of "
+            f"{sorted(differ)} differ: a joined point keeps the first zone's value. "
+            "Use group='zone' to keep each zone's values.",
+            stacklevel=3,
+        )
     return out
+
+
+def _rank_regions(
+    found: Sequence[Shape], identities: Sequence[tuple[int, int]]
+) -> list[tuple[Shape, tuple[Any, ...]]]:
+    """Return the regions in a lasting order, each with a name for its strand.
+
+    A region is named by the zones it is cut from, and among regions of the same
+    zones by its rank in the order of its first source cell. The name stays the
+    same over time whatever order the zones come in.
+    """
+    named = []
+    for shape in found:
+        members, first = shape.region or ((), ())
+        sources = tuple(sorted({identities[m] for m in members}))
+        cell = (identities[first[0]], first[1]) if first else ()
+        named.append((sources, cell, shape))
+    named.sort(key=lambda item: (item[0], item[1]))
+    out, seen = [], {}
+    for sources, _, shape in named:
+        rank = seen.get(sources, 0)
+        seen[sources] = rank + 1
+        out.append((shape, (sources, rank)))
+    return out
+
+
+def _digest(members: Sequence[Member], group: str, name: Any) -> str:
+    """Return the digest of an output zone: its zones, their cuts, its region."""
+    parts: list[Any] = [group, name]
+    for member in members:
+        parts += [member.identity, member.piece.digest]
+    return _cut.digest(*parts)
 
 
 class _Strands:
@@ -229,8 +302,8 @@ def _by_time(
     """Return the zones by time, static zones in every time.
 
     Static zones hold at every time, so they join the transient zones of each
-    time, as Tecplot shows them. Without transient zones they are one group, of
-    no time.
+    time, as Tecplot shows them, after them. Without transient zones they are
+    one group, of no time. The zones of a time are in strand order.
     """
     static = [n for n in picked if ds.zones[n].strand_id == 0]
     times: dict[float, list[int]] = {}
@@ -240,21 +313,33 @@ def _by_time(
             times.setdefault(zone.solution_time, []).append(n)
     if not times:
         return [(None, static)] if static else []
-    return [(time, [*indices, *static]) for time, indices in sorted(times.items())]
+    # In strand order, the same at every time whatever the order of the zones
+    return [
+        (time, [*sorted(indices, key=lambda n: ds.zones[n].strand_id), *static])
+        for time, indices in sorted(times.items())
+    ]
 
 
 def _cut_all(src: Source, cut: Cut, ordered: bool) -> Piece | None:
     """Cut a zone by each plane of *cut* in turn, then clip it.
 
+    A zone or piece lying in a plane already meets it: it stays as it is for the
+    next plane, so a line on a surface is the surface cut by the other plane.
+
     Returns:
-        The piece left, ``None`` if a plane misses the zone.
+        The piece left, ``None`` if a plane misses the zone, or the zone lies in
+        every plane.
     """
-    normal, offset = cut.planes[0]
-    piece = _cut.cut_source(src, normal, offset, ordered)
-    for normal, offset in cut.planes[1:]:
-        if piece is None or piece.dimension == 0:
+    piece: Piece | None = None
+    for normal, offset in cut.planes:
+        if piece is None:
+            found = _cut.cut_source(src, normal, offset, ordered)
+        else:
+            found = _cut.cut_piece(piece, normal, offset)
+        if found is None:
             return None
-        piece = _cut.cut_piece(piece, normal, offset)
+        if not isinstance(found, _cut.Within):
+            piece = found
     for normal, offset in cut.clip:
         if piece is None:
             return None
@@ -288,11 +373,16 @@ def _make_shapes(members: Sequence[Member], cut: Cut, group: str) -> list[Shape]
     pieces = [m.piece for m in members]
     first = pieces[0]
     if len(pieces) == 1 and first.dims is not None and first.dimension > 0:
-        return [Shape(ZoneType.ORDERED, np.arange(first.num_points), dims=first.dims)]
+        shape = Shape(ZoneType.ORDERED, np.arange(first.num_points), dims=first.dims)
+        shape.region = ((0,), (0, 0))
+        return [shape]
     coords, cells, dimension = _gather(pieces)
+    member_of, source_cell = _cell_sources(pieces)
+    rep = None
+    duplicates = None
     if len(pieces) > 1:
         rep = _cut.merge_points(coords)
-        cells = _distinct([(rep[c], o) for c, o in cells])
+        cells, duplicates = _distinct([(rep[c], o) for c, o in cells])
     if dimension == 0:
         point_cells = np.concatenate([o for _, o in cells])
         points = np.concatenate([c[:, 0] for c, _ in cells])
@@ -300,7 +390,7 @@ def _make_shapes(members: Sequence[Member], cut: Cut, group: str) -> list[Shape]
         if cut.direction is not None:
             order = np.argsort(coords[keep] @ np.asarray(cut.direction), kind="stable")
             keep, where = keep[order], where[order]
-        return [
+        found = [
             Shape(
                 ZoneType.ORDERED,
                 keep,
@@ -309,36 +399,120 @@ def _make_shapes(members: Sequence[Member], cut: Cut, group: str) -> list[Shape]
                 nodal_cells=True,
             )
         ]
-    if dimension == 1:
-        return _line_shapes(coords, cells, cut, group, len(coords))
-    return _surface_shapes(coords, cells, cut, group, all(p.polygons for p in pieces))
+    elif dimension == 1:
+        found = _line_shapes(coords, cells, cut, group, len(coords))
+    else:
+        found = _surface_shapes(
+            coords, cells, cut, group, all(p.polygons for p in pieces)
+        )
+    for shape in found:
+        shape.region = _region_of(shape, member_of, source_cell)
+        if rep is not None:
+            shape.point_pairs = _joined(shape.take, rep)
+            if shape.cell_take is not None and duplicates is not None:
+                shape.cell_pairs = _joined_cells(shape.cell_take, duplicates)
+    return found
+
+
+def _cell_sources(pieces: Sequence[Piece]) -> tuple[IntArray, IntArray]:
+    """Return the member and the source cell of every gathered cell."""
+    members, cells = [], []
+    for number, piece in enumerate(pieces):
+        for _, owners in piece.fe_cells():
+            members.append(np.full(len(owners), number, dtype=np.int64))
+            cells.append(owners)
+    if not members:
+        return np.zeros(0, np.int64), np.zeros(0, np.int64)
+    return np.concatenate(members), np.concatenate(cells)
+
+
+def _region_of(
+    shape: Shape, member_of: IntArray, source_cell: IntArray
+) -> tuple[Any, ...]:
+    """Return the members a shape is cut from, and its first source cell."""
+    if shape.cell_take is None or not len(shape.cell_take):
+        return ((), ())
+    taken = shape.cell_take
+    members = tuple(int(m) for m in np.unique(member_of[taken]))
+    order = np.lexsort((source_cell[taken], member_of[taken]))
+    first = taken[order[0]]
+    return (members, (int(member_of[first]), int(source_cell[first])))
+
+
+def _joined(take: IntArray, rep: IntArray) -> tuple[IntArray, IntArray]:
+    """Return ``(output point, gathered point)`` for every point joined into one.
+
+    Pairs run by output point, then gathered point, the first zone first.
+    """
+    order = np.argsort(rep, kind="stable")
+    return _expand(take, rep[order], order)
+
+
+def _joined_cells(
+    take: IntArray, duplicates: tuple[IntArray, IntArray]
+) -> tuple[IntArray, IntArray]:
+    """Return ``(output cell, gathered cell)``, dropped repeats with their kept cell.
+
+    Pairs run by output cell, the cell kept first.
+    """
+    dropped, kept = duplicates
+    order = np.argsort(kept, kind="stable")
+    extra_out, extra_src = _expand(take, kept[order], dropped[order])
+    out = np.r_[np.arange(len(take)), extra_out]
+    src = np.r_[take, extra_src]
+    rank = np.r_[np.zeros(len(take)), np.ones(len(extra_out))]
+    order = np.lexsort((rank, out))
+    return out[order].astype(np.int64), src[order].astype(np.int64)
+
+
+def _expand(
+    take: IntArray, keys: IntArray, values: IntArray
+) -> tuple[IntArray, IntArray]:
+    """Return ``(k, value)`` for every value whose sorted *keys* entry is ``take[k]``."""
+    lo = np.searchsorted(keys, take, side="left")
+    hi = np.searchsorted(keys, take, side="right")
+    count = hi - lo
+    out = np.repeat(np.arange(len(take), dtype=np.int64), count)
+    within = np.arange(int(count.sum())) - np.repeat(np.cumsum(count) - count, count)
+    return out, values[np.repeat(lo, count) + within].astype(np.int64)
 
 
 def _distinct(
     cells: Sequence[tuple[IntArray, IntArray]],
-) -> list[tuple[IntArray, IntArray]]:
+) -> tuple[list[tuple[IntArray, IntArray]], tuple[IntArray, IntArray]]:
     """Drop the cells that repeat another's points, the first kept.
 
     A plane on the face between two zones cuts both, and their slices are the
     same cells once their points are merged.
 
     Returns:
-        The cells, in their groups.
+        The cells, in their groups, and the gathered ids of the dropped cells
+        with those of the cells kept in their place.
     """
     keep = [np.zeros(len(c), dtype=bool) for c, _ in cells]
+    dropped, kept = [], []
     widths = {c.shape[1] for c, _ in cells if len(c)}
     for width in widths:
         groups = [n for n, (c, _) in enumerate(cells) if len(c) and c.shape[1] == width]
         keys = np.concatenate([np.sort(cells[n][0], axis=1) for n in groups])
-        _, first = np.unique(keys, axis=0, return_index=True)
+        ids = np.concatenate([cells[n][1] for n in groups])
+        _, first, inverse = np.unique(
+            keys, axis=0, return_index=True, return_inverse=True
+        )
+        inverse = np.ravel(inverse)
         mask = np.zeros(len(keys), dtype=bool)
         mask[first] = True
+        dropped.append(ids[~mask])
+        kept.append(ids[first[inverse[~mask]]])
         start = 0
         for n in groups:
             size = len(cells[n][0])
             keep[n] = mask[start : start + size]
             start += size
-    return [(c[k], o[k]) for (c, o), k in zip(cells, keep, strict=True)]
+    out = [(c[k], o[k]) for (c, o), k in zip(cells, keep, strict=True)]
+    if not dropped:
+        return out, (np.zeros(0, np.int64), np.zeros(0, np.int64))
+    return out, (np.concatenate(dropped), np.concatenate(kept))
 
 
 def _gather(
@@ -512,6 +686,7 @@ def _zone(
     strand: int,
     aux: dict[str, Any],
     memo: dict[tuple[Any, ...], npt.NDArray[Any]],
+    differ: set[str],
 ) -> Zone:
     """Build an output zone, its values interpolated from the members.
 
@@ -547,7 +722,7 @@ def _zone(
         )
         values = memo.get(key)
         if values is None:
-            values = _values(members, variables, shape, nodal, name)
+            values = _values(members, variables, shape, nodal, name, differ)
         keys[name] = key
         data[name] = values
         locations[name] = "nodal" if nodal or shape.nodal_cells else "cell_centered"
@@ -590,11 +765,14 @@ def _values(
     shape: Shape,
     nodal: bool,
     name: str,
+    differ: set[str],
 ) -> npt.NDArray[Any]:
     """Return the values of one variable on the points or cells of *shape*.
 
     Each member is read at its own location. Nodal values of a member whose
-    values are cell-centered are the averages of its cells around each node.
+    values are cell-centered are the averages of its cells around each node. A
+    point or cell joined from several takes the first finite value of them, and
+    *name* goes to *differ* if their finite values differ.
     """
     parts = []
     dtypes = set()
@@ -626,12 +804,44 @@ def _values(
             parts.append(picked)
     values = np.concatenate(parts)
     take = shape.take if nodal else shape.cell_take
-    values = values[take]
+    pairs = shape.point_pairs if nodal else shape.cell_pairs
+    assert take is not None
+    if pairs is None:
+        values = values[take]
+    else:
+        values, disagree = _first_finite(values, pairs, len(take))
+        if disagree:
+            differ.add(name)
     if len(dtypes) == 1:
         dtype = dtypes.pop()
         if np.issubdtype(dtype, np.floating):
             values = values.astype(dtype)
     return values
+
+
+def _first_finite(
+    values: npt.NDArray[np.float64], pairs: tuple[IntArray, IntArray], count: int
+) -> tuple[npt.NDArray[np.float64], bool]:
+    """Return the first finite value of each output, and whether any differ.
+
+    Args:
+        values: The gathered values.
+        pairs: ``(output, gathered)``, by output then priority.
+        count: The number of outputs.
+    """
+    out_index, source = pairs
+    picked = values[source]
+    finite = np.isfinite(picked)
+    out_index, picked = out_index[finite], picked[finite]
+    result = np.full(count, np.nan)
+    if not len(out_index):
+        return result, False
+    starts = np.flatnonzero(np.r_[True, out_index[1:] != out_index[:-1]])
+    result[out_index[starts]] = picked[starts]
+    low = np.minimum.reduceat(picked, starts)
+    high = np.maximum.reduceat(picked, starts)
+    scale = np.maximum(np.abs(low), np.abs(high))
+    return result, bool(np.any(high - low > 1e-6 * scale))
 
 
 # ======================================================================================

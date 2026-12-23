@@ -399,7 +399,8 @@ class TestZoneTypes:
         ds = _three_blocks()
         ds.zones[0].add_variable("c", np.ones((4, 4, 4)), location="cell")
         ds.zones[1].add_variable("c", np.full((5, 5, 5), 2.0))
-        zone = ds.slice(z=0.3, group="all").zones[0]
+        with pytest.warns(UserWarning, match=r"values of \['c'\] differ"):
+            zone = ds.slice(z=0.3, group="all").zones[0]
         assert zone["c"].location is tecio.ValueLocation.NODAL
         c, x = np.asarray(zone["c"]), np.asarray(zone["x"])
         np.testing.assert_array_equal(c[x < 1.0], 1.0)
@@ -575,9 +576,213 @@ class TestTime:
         """``group="all"`` gives a slice per time, static zones in each."""
         ds = _transient()
         _block(ds, "static", shift=1.0)
-        out = ds.slice(z=0.3, group="all")
+        with pytest.warns(UserWarning, match="differ"):
+            out = ds.slice(z=0.3, group="all")
         assert [z.solution_time for z in out.zones] == [0.0, 1.0, 2.0]
         assert all(z.num_nodes == 2 * 25 - 5 for z in out.zones)
+
+
+def _flat_block(ds: Dataset, title: str, x0: float, p: float | None, **kwargs) -> None:
+    """Add a 3 x 3 ordered square at x ``x0`` to ``x0 + 1``, constant ``p`` or none."""
+    x, y = np.meshgrid(np.linspace(x0, x0 + 1, 3), np.linspace(0, 1, 3), indexing="ij")
+    data = {"x": x, "y": y}
+    if p is not None:  # without it, the variable is passive here
+        data["p"] = np.full(x.shape, p)
+    ds.create_ordered_zone(title=title, data=data, **kwargs)
+
+
+class TestCorrespondence:
+    """Slices over time stack only where their points are the same points."""
+
+    def test_regions_follow_strands(self) -> None:
+        """Regions keep their strands whatever order their zones come in.
+
+        Demonstrates:
+        - Two still blocks, listed A, B at one time and B, A at the next
+        - Each region's history is its own block's constant value
+        """
+        ds = Dataset()
+        for t, order in ((0.0, ("A", "B")), (1.0, ("B", "A"))):
+            for title in order:
+                x0, p, strand = (0.0, 100.0, 1) if title == "A" else (2.0, 200.0, 2)
+                _flat_block(ds, title, x0, p, solution_time=t, strand_id=strand)
+        ds.set_grid("x", "y")
+        out = ds.slice(y=0.5, group="region")
+        history = out.stack_time()
+        values = sorted(np.unique(np.asarray(z["p"])).tolist() for z in history.zones)
+        assert values == [[100.0], [200.0]]
+
+    def test_moving_cut_not_stacked(self) -> None:
+        """A cut through other cells at another time does not stack.
+
+        Demonstrates:
+        - An FE mesh moved by one cell: as many points and the same connectivity
+        - The slices are a series, but ``stack_time`` refuses them
+        - Slices through the same cells, the mesh moved within them, still stack
+        """
+        for shift, stacks in ((0.25, False), (0.01, True)):
+            ds = Dataset()
+            for n, t in enumerate((0.0, 1.0)):
+                x, y = np.meshgrid(
+                    np.linspace(0, 1, 5), np.linspace(0, 1, 3), indexing="ij"
+                )
+                ds.create_ordered_zone(
+                    data={"x": x + n * shift, "y": y, "p": x * 0 + t},
+                    solution_time=t,
+                    strand_id=1,
+                )
+            ds.set_grid("x", "y")
+            out = ds.to_fe().slice(x=0.6)
+            assert [z.num_nodes for z in out.zones] == [3, 3]
+            if stacks:
+                assert out.stack_time().zones[0].dimensions == (3, 2, 1)
+            else:
+                with pytest.raises(ValueError, match="cut other cells"):
+                    out.stack_time()
+                with pytest.raises(ValueError, match="cut other cells"):
+                    out.time_series("p")
+
+
+def _u_polygon(reverse: bool = False) -> Dataset:
+    """Return one U-shaped polygon, open at the top between x 1 and 2, ``p`` 7.
+
+    With *reverse*, its edges run the other way and the cell is on their right.
+    """
+    x = np.array([0.0, 3.0, 3.0, 2.0, 2.0, 1.0, 1.0, 0.0])
+    y = np.array([0.0, 0.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0])
+    ring = np.arange(8)
+    edges = np.column_stack([ring, np.roll(ring, -1)])
+    left, right = np.zeros(8, dtype=int), np.full(8, -1)
+    if reverse:
+        edges, left, right = edges[:, ::-1], right, left
+    ds = Dataset()
+    ds.create_poly_zone(
+        zone_type="FEPOLYGON",
+        data={"x": x, "y": y, "p": np.array([7.0])},
+        locations={"p": "cell"},
+        face_nodes=edges.ravel(),
+        face_left_elements=left,
+        face_right_elements=right,
+    )
+    ds.set_grid("x", "y")
+    return ds
+
+
+class TestPolygons:
+    """Polygons cut right, concave or not, their cell on either side of a face."""
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_concave(self, reverse: bool) -> None:
+        """A cut across both arms of a U gives the two pieces inside it.
+
+        Demonstrates:
+        - The crossings pair along the line: x 0 to 1 and 2 to 3, not 0-3 and 1-2
+        - Boundary faces with the cell on the right give the same, its value kept
+        """
+        (zone,) = _u_polygon(reverse).slice(y=1.5).zones
+        xy = np.column_stack([np.asarray(zone["x"]), np.asarray(zone["y"])])
+        pieces = sorted(sorted(xy[list(cell), 0].tolist()) for cell in zone.node_map)
+        assert pieces == [[0.0, 1.0], [2.0, 3.0]]
+        np.testing.assert_array_equal(zone["p"], 7.0)
+
+    def test_vertex_on_plane(self) -> None:
+        """A plane through the inner corners of the U cuts along its base."""
+        (zone,) = _u_polygon().slice(y=1.0).zones
+        x = np.sort(np.asarray(zone["x"]))
+        assert x.min() == 0.0 and x.max() == 3.0
+        np.testing.assert_array_equal(zone["p"], 7.0)
+
+
+class TestExactNodes:
+    """A point on a node takes that node's value, whatever its neighbors hold."""
+
+    @staticmethod
+    def _nan_left() -> Dataset:
+        x, y = np.meshgrid([0.0, 1.0], [0.0, 1.0], indexing="ij")
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={"x": x, "y": y, "f": np.where(x == 0.0, np.nan, 1.0)}
+        )
+        ds.set_grid("x", "y")
+        return ds
+
+    @pytest.mark.parametrize("fe", [False, True])
+    def test_slice_on_nodes(self, fe: bool) -> None:
+        """A plane through the nodes at x 1 gives 1, not the NaN at x 0."""
+        ds = self._nan_left()
+        ds = ds.to_fe() if fe else ds
+        (zone,) = ds.slice(x=1.0).zones
+        np.testing.assert_array_equal(zone["f"], 1.0)
+
+    def test_line_ending_on_node(self) -> None:
+        """A line ending on a node, clipped there, keeps that node's value."""
+        (zone,) = self._nan_left().slice_line((1.0, 0.0), (1.0, 1.0)).zones
+        np.testing.assert_array_equal(zone["f"], 1.0)
+
+
+class TestSurfaceLines:
+    """A line lying on a surface is found on it."""
+
+    def test_flat_wall(self) -> None:
+        """A line on a surface in z = 0, one of its planes the surface's own."""
+        x, y = np.meshgrid(np.linspace(0, 2, 9), np.linspace(0, 1, 5), indexing="ij")
+        z = np.zeros_like(x)
+        ds = Dataset()
+        ds.create_ordered_zone(data={"x": x, "y": y, "z": z, "f": _linear(x, y, z)})
+        ds.set_grid("x", "y", "z")
+        (zone,) = ds.slice_line((0.0, 0.5, 0.0), (2.0, 0.5, 0.0)).zones
+        np.testing.assert_allclose(zone["x"], np.linspace(0, 2, 9))
+        _assert_linear(ds.slice_line((0.0, 0.5, 0.0), (2.0, 0.5, 0.0)))
+
+    def test_tilted_wall(self) -> None:
+        """A line on a tilted surface, its planes holding it to rounding only."""
+        u, v = np.meshgrid(np.linspace(0, 1, 7), np.linspace(0, 1, 6), indexing="ij")
+        x, y, z = u, 0.6 * v, 0.8 * v + 0.3 * u
+        ds = Dataset()
+        ds.create_ordered_zone(data={"x": x, "y": y, "z": z, "f": _linear(x, y, z)})
+        ds.set_grid("x", "y", "z")
+        start, end = (0.0, 0.3, 0.4), (1.0, 0.3, 0.7)
+        out = ds.slice_line(start, end)
+        (zone,) = out.zones
+        assert zone.num_nodes >= 7
+        np.testing.assert_allclose(np.asarray(zone["x"])[[0, -1]], [0.0, 1.0])
+        _assert_linear(out)
+
+
+class TestJoinedPoints:
+    """Points joined from several zones: the first finite value, and a warning."""
+
+    @staticmethod
+    def _pair(a: float | None, b: float | None) -> Dataset:
+        ds = Dataset()
+        _flat_block(ds, "A", 0.0, a)
+        _flat_block(ds, "B", 1.0, b)
+        ds.set_grid("x", "y")
+        return ds
+
+    def test_values_differ(self) -> None:
+        """Blocks of 100 and 200 meet at x 1: a warning, and each zone apart."""
+        ds = self._pair(100.0, 200.0)
+        with pytest.warns(UserWarning, match=r"values of \['p'\] differ"):
+            (zone,) = ds.slice_line((0.0, 0.5), (2.0, 0.5)).zones
+        np.testing.assert_array_equal(zone["p"], [100.0, 100.0, 100.0, 200.0, 200.0])
+        by_zone = ds.slice_line((0.0, 0.5), (2.0, 0.5), group="zone")
+        assert [np.unique(z["p"]).tolist() for z in by_zone.zones] == [[100.0], [200.0]]
+
+    def test_passive_first(self) -> None:
+        """A zone without the variable leaves the joined point to the next zone."""
+        (zone,) = self._pair(None, 200.0).slice_line((0.0, 0.5), (2.0, 0.5)).zones
+        p = np.asarray(zone["p"])
+        assert np.isnan(p[:2]).all()
+        np.testing.assert_array_equal(p[2:], 200.0)
+
+    def test_values_agree(self) -> None:
+        """Zones agreeing where they meet give no warning."""
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            self._pair(5.0, 5.0).slice_line((0.0, 0.5), (2.0, 0.5))
 
 
 # ======================================================================================

@@ -397,6 +397,140 @@ class TestZones:
         assert g[1] == 1.0
 
 
+def _u_polygon() -> Dataset:
+    """Return one U-shaped polygon, open at the top between x 1 and 2.
+
+    The mean of its nodes, (1.5, 1.25), lies in the opening, outside the cell.
+    """
+    x = np.array([0.0, 3.0, 3.0, 2.0, 2.0, 1.0, 1.0, 0.0])
+    y = np.array([0.0, 0.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0])
+    ring = np.arange(8)
+    ds = Dataset()
+    ds.create_poly_zone(
+        zone_type="FEPOLYGON",
+        data={"x": x, "y": y, "f": _linear(x, y), "p": np.array([7.0])},
+        locations={"p": "cell"},
+        face_nodes=np.column_stack([ring, np.roll(ring, -1)]).ravel(),
+        face_left_elements=np.zeros(8, dtype=int),
+        face_right_elements=np.full(8, -1),
+    )
+    ds.set_grid("x", "y")
+    return ds
+
+
+def _u_prism() -> Dataset:
+    """Return the U of :func:`_u_polygon` as one polyhedron, z 0 to 1."""
+    x = np.array([0.0, 3.0, 3.0, 2.0, 2.0, 1.0, 1.0, 0.0] * 2)
+    y = np.array([0.0, 0.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0] * 2)
+    z = np.repeat([0.0, 1.0], 8)
+    ring = np.arange(8)
+    faces = [ring[::-1], ring + 8]  # bottom and top, normals outward
+    faces += [
+        np.array([a, b, b + 8, a + 8])
+        for a, b in zip(ring, np.roll(ring, -1), strict=True)
+    ]
+    ds = Dataset()
+    ds.create_poly_zone(
+        zone_type="FEPOLYHEDRON",
+        data={"x": x, "y": y, "z": z, "f": _linear(x, y, z)},
+        face_nodes=np.concatenate(faces),
+        face_node_counts=[len(f) for f in faces],
+        face_left_elements=np.full(len(faces), -1),
+        face_right_elements=np.zeros(len(faces), dtype=int),
+    )
+    ds.set_grid("x", "y", "z")
+    return ds
+
+
+class TestCells:
+    """Points are found in concave and long thin cells, and only in them."""
+
+    def test_concave_polygon(self) -> None:
+        """A point in the opening of a U is outside it, though its mean is there.
+
+        Demonstrates:
+        - Points in the arms and the base have values, of the cell's nodes
+        - The point in the opening has NaN
+        """
+        points = [
+            (0.5, 1.5),
+            (2.5, 1.5),
+            (1.5, 0.5),
+            (1.5, 1.5),
+            (1.5, 1.2),
+            (1.2, 1.3),
+        ]
+        probe = _u_polygon().probe(points)
+        p, f = _values(probe, "p"), _values(probe, "f")
+        np.testing.assert_array_equal(p[:3], 7.0)
+        assert np.isnan(p[3:]).all() and np.isnan(f[3:]).all()
+        assert (f[:3] >= -5.0).all() and (f[:3] <= 7.0).all()
+
+    def test_concave_polyhedron(self) -> None:
+        """The same U as a polyhedron: its opening holds no point."""
+        points = [
+            (0.5, 1.5, 0.5),
+            (2.5, 1.9, 0.2),
+            (1.5, 0.5, 0.8),
+            (1.5, 1.5, 0.5),
+            (1.2, 1.3, 0.5),  # in a simplex of the inner wall and the mean
+        ]
+        f = _values(_u_prism().probe(points))
+        assert np.isfinite(f[:3]).all()
+        assert np.isnan(f[3:]).all()
+
+    @pytest.mark.parametrize("fe", [False, True])
+    def test_on_node_beside_nan(self, fe: bool) -> None:
+        """A point on a node takes its value, not the NaN of the node across."""
+        x, y = np.meshgrid([0.0, 1.0], [0.0, 1.0], indexing="ij")
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={"x": x, "y": y, "f": np.where(x == 0.0, np.nan, 1.0)}
+        )
+        ds.set_grid("x", "y")
+        ds = ds.to_fe() if fe else ds
+        np.testing.assert_array_equal(_values(ds.probe([(1.0, 0.0), (1.0, 0.5)])), 1.0)
+
+    def test_long_thin_cell(self) -> None:
+        """A cell 1 long and 1e-7 across holds points, in each of its tetrahedra."""
+        x, y, z = np.meshgrid([0.0, 1.0], [0.0, 1e-7], [0.0, 1e-7], indexing="ij")
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={"x": x, "y": y, "z": z, "f": np.full(x.shape, 5.0)}
+        )
+        ds.set_grid("x", "y", "z")
+        rng = np.random.default_rng(5)
+        points = rng.uniform(0.05, 0.95, (40, 3)) * [1.0, 1e-7, 1e-7]
+        np.testing.assert_allclose(_values(ds.probe(points)), 5.0, rtol=1e-12)
+
+    @pytest.mark.parametrize("fe", [False, True])
+    def test_boundary_layer(self, fe: bool) -> None:
+        """A wall-resolved mesh, first cell 1e-8 high, cells up to 1e8 long per high."""
+        spacing = 1e-8 * 1.6 ** np.arange(30)
+        wall = np.r_[0.0, np.cumsum(spacing)]
+        i, j, k = np.meshgrid(
+            np.linspace(0, 1, 5), wall, np.linspace(0, 1, 3), indexing="ij"
+        )
+        x, y, z = i + 0.02 * k, j, k
+        ds = Dataset()
+        ds.create_ordered_zone(data={"x": x, "y": y, "z": z, "f": _linear(x, y, z)})
+        ds.set_grid("x", "y", "z")
+        ds = ds.to_fe() if fe else ds
+        rng = np.random.default_rng(6)
+        points = np.column_stack([
+            rng.uniform(0.1, 0.9, 60),
+            np.r_[
+                rng.uniform(0, 1e-8, 20),
+                rng.uniform(1e-8, 1e-6, 20),
+                rng.uniform(0, 0.02, 20),
+            ],
+            rng.uniform(0.1, 0.9, 60),
+        ])
+        f = _values(ds.probe(points))
+        assert np.isfinite(f).all()
+        np.testing.assert_allclose(f, _linear(*points.T), atol=1e-12)
+
+
 # ======================================================================================
 # Time
 # ======================================================================================

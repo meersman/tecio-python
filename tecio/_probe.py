@@ -11,8 +11,16 @@ for all the variables and times on it.
 
 A cell is split into simplices, tetrahedra in 3-D and triangles in 2-D, and the
 value at a point is the linear interpolation of the simplex holding it, exact for
-linear fields as the slices are. A polygon or polyhedron is split around the mean
-of its face nodes.
+linear fields as the slices are. Only simplices of repeated nodes, as a triangle
+stored as a quadrilateral has, hold no point: a long thin cell of a boundary
+layer is as good as any.
+
+A polygon or polyhedron is split around the mean of its face nodes, one simplex
+per face (per triangle of a face in 3-D), each counted with the sign of its
+orientation toward the cell. A point is in the cell where those signs add up to
+other than zero, which holds for concave cells too, whose mean may lie outside
+them: the simplices reaching outside the cell cancel there. The point takes the
+weights of a simplex of the cell's orientation holding it.
 """
 
 from __future__ import annotations
@@ -25,7 +33,7 @@ from scipy import sparse
 from scipy.spatial import KDTree
 
 from ._constants import ZoneType
-from ._cut import _AS_CORNERS, _CLASSIC, IntArray, Source, _ordered_corners
+from ._cut import _AS_CORNERS, _CLASSIC, IntArray, Source, _ordered_corners, clean
 
 FloatArray = npt.NDArray[np.float64]
 
@@ -60,6 +68,18 @@ class Locator:
         self._tree: KDTree | None = None
         self._incidence: tuple[IntArray, IntArray] | None = None
         self._faces: Any = None
+        self._maps: Any = None
+        self._extent: tuple[FloatArray, FloatArray, float] | None = None
+        self._face_cells: tuple[IntArray, IntArray, IntArray] | None = None
+
+    @property
+    def extent(self) -> tuple[FloatArray, FloatArray, float]:
+        """The low and high corners of the grid, and its largest extent."""
+        if self._extent is None:
+            low = np.array([float(np.min(g)) for g in self.src.grid])
+            high = np.array([float(np.max(g)) for g in self.src.grid])
+            self._extent = (low, high, float(np.max(high - low)) or 1.0)
+        return self._extent
 
     @property
     def coords(self) -> FloatArray:
@@ -85,12 +105,14 @@ class Locator:
             index = np.unravel_index(cells, tuple(n - 1 for n in dims), order="F")
             return _ordered_corners(dims, index)
         if kind in _CLASSIC:
-            return np.asarray(zone.node_map, dtype=np.int64)[cells][
-                :, list(_CLASSIC[kind])
-            ]
-        shapes = list(zone.section_shapes or ())
-        maps = [np.asarray(m, dtype=np.int64) for m in zone.node_maps or ()]
-        offsets = np.cumsum([0, *(len(m) for m in maps)])
+            if self._maps is None:
+                self._maps = np.asarray(zone.node_map, dtype=np.int64)
+            return self._maps[cells][:, list(_CLASSIC[kind])]
+        if self._maps is None:
+            maps = [np.asarray(m, dtype=np.int64) for m in zone.node_maps or ()]
+            offsets = np.cumsum([0, *(len(m) for m in maps)])
+            self._maps = (list(zone.section_shapes or ()), maps, offsets)
+        shapes, maps, offsets = self._maps
         section = np.searchsorted(offsets, cells, side="right") - 1
         width = {1: 2, 2: 4, 3: 8}[self.src.dimension]
         out = np.empty((len(cells), width), dtype=np.int64)
@@ -165,9 +187,7 @@ class Locator:
         rows: list[IntArray] = []
         cols: list[IntArray] = []
         vals: list[FloatArray] = []
-        low = np.array([float(np.min(g)) for g in self.src.grid])
-        high = np.array([float(np.max(g)) for g in self.src.grid])
-        span = float(np.max(high - low)) or 1.0
+        low, high, span = self.extent
         inside = np.all(
             (points >= low - 1e-9 * span) & (points <= high + 1e-9 * span), axis=1
         )
@@ -191,15 +211,17 @@ class Locator:
             todo = todo[~found[todo]]
         if len(todo):
             self._scan(points, todo, cell, rows, cols, vals)
-        weights = sparse.csr_array(
-            (
-                np.concatenate(vals) if vals else np.zeros(0),
+        weights = clean(
+            sparse.csr_array(
                 (
-                    np.concatenate(rows) if rows else np.zeros(0, dtype=np.int64),
-                    np.concatenate(cols) if cols else np.zeros(0, dtype=np.int64),
+                    np.concatenate(vals) if vals else np.zeros(0),
+                    (
+                        np.concatenate(rows) if rows else np.zeros(0, dtype=np.int64),
+                        np.concatenate(cols) if cols else np.zeros(0, dtype=np.int64),
+                    ),
                 ),
-            ),
-            shape=(count, self.src.num_nodes),
+                shape=(count, self.src.num_nodes),
+            )
         )
         return cell >= 0, weights, cell
 
@@ -240,23 +262,18 @@ class Locator:
             # Only cells whose own box holds the point go on to the exact test
             xyz = self._xyz(self.corners(cells))
             p = points[mine][:, None, :]
-            pad = 1e-9 * self._span()
+            pad = 1e-9 * self.extent[2]
             near = np.all(
                 (xyz.min(axis=1) - pad <= p[:, 0]) & (p[:, 0] <= xyz.max(axis=1) + pad),
                 axis=1,
             )
             self._test(points, mine[near], cells[near], cell, rows, cols, vals)
 
-    def _span(self) -> float:
-        """Return the largest extent of the grid, 1 for a point."""
-        return max(float(np.ptp(g)) for g in self.src.grid) or 1.0
-
     def _block_boxes(self) -> tuple[FloatArray, FloatArray]:
         """Return the low and high corners of the box of each block of cells."""
         if self._ordered_boxes is None:
             dims = self.src.dims or ()
-            span = max(float(np.ptp(g)) for g in self.src.grid) or 1.0
-            pad = 1e-9 * span
+            pad = 1e-9 * self.extent[2]
             lows, highs = [], []
             for g in self.src.grid:
                 values = np.asarray(g).reshape(dims, order="F")
@@ -279,7 +296,7 @@ class Locator:
     def _boxes(self) -> tuple[FloatArray, FloatArray, IntArray]:
         if not hasattr(self, "_box_cache"):
             lows, highs, all_ids = [], [], []
-            pad = 1e-9 * (float(np.ptp(self.coords, axis=0).max()) or 1.0)
+            pad = 1e-9 * self.extent[2]
             if self.src.is_poly:
                 offsets, nodes, left, right = self.faces()
                 face = np.repeat(np.arange(len(offsets) - 1), np.diff(offsets))
@@ -318,8 +335,9 @@ class Locator:
         owners, cells = owners[open_], cells[open_]
         if not len(owners):
             return cell >= 0
+        sides = None
         if self.src.is_poly:
-            simplices, nodes, weights_of = self._poly_simplices(cells)
+            simplices, nodes, sides, weights_of = self._poly_simplices(cells)
         else:
             corners = self.corners(cells)
             pattern = _SIMPLICES[corners.shape[1]]
@@ -333,7 +351,18 @@ class Locator:
             if simplices is not None
             else self._xyz(verts)
         )
-        lam, ok = _barycentric(corners_xyz, points[owners[pair_of]])
+        lam, ok, orientation = _barycentric(
+            corners_xyz, points[owners[pair_of]], _repeats(verts)
+        )
+        if sides is not None:
+            # In the cell where the signed simplices holding the point add up to
+            # other than zero; then take one of the cell's orientation
+            sign = orientation * sides.ravel()
+            winding = np.bincount(
+                pair_of, weights=np.where(ok, sign, 0), minlength=len(owners)
+            )
+            want = np.sign(winding)[pair_of]
+            ok &= (want != 0) & (sign == want)
         hit = np.flatnonzero(ok)
         # The first simplex holding each point
         point_of = owners[pair_of[hit]]
@@ -362,30 +391,41 @@ class Locator:
 
         Returns:
             Marker, the simplices as vertex ids (a vertex past the nodes is the
-            centroid of its pair's cell), and a function giving the weights.
+            centroid of its pair's cell), the side of the cell each simplex's face
+            has it on (1 left, -1 right, 0 for padding), and a function giving
+            the weights.
         """
         offsets, nodes, left, right = self.faces()
         dimension = self.src.dimension
-        face_of_cell_cell = np.r_[left, right]
-        face_ids = np.r_[np.arange(len(left)), np.arange(len(right))]
-        order = np.argsort(face_of_cell_cell, kind="stable")
-        sorted_cells = face_of_cell_cell[order]
-        sorted_faces = face_ids[order]
+        if self._face_cells is None:
+            face_cells = np.r_[left, right]
+            face_ids = np.r_[np.arange(len(left)), np.arange(len(right))]
+            face_side = np.r_[np.ones(len(left)), -np.ones(len(right))]
+            order = np.argsort(face_cells, kind="stable")
+            self._face_cells = (
+                face_cells[order],
+                face_ids[order],
+                face_side[order].astype(np.int64),
+            )
+        sorted_cells, sorted_faces, sorted_sides = self._face_cells
         starts = np.searchsorted(sorted_cells, cells)
         ends = np.searchsorted(sorted_cells, cells, side="right")
         counts = ends - starts
         pair = np.repeat(np.arange(len(cells)), counts)
         within = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
         faces = sorted_faces[np.repeat(starts, counts) + within]
+        face_sides = sorted_sides[np.repeat(starts, counts) + within]
         sizes = offsets[faces + 1] - offsets[faces]
         centroid = len(self.coords) + pair  # virtual vertex per pair
         simplices = []
         owner_pair = []
+        owner_side = []
         if dimension == 2:
             a = nodes[offsets[faces]]
             b = nodes[offsets[faces] + 1]
             simplices.append(np.column_stack([a, b, centroid]))
             owner_pair.append(pair)
+            owner_side.append(face_sides)
         else:
             max_size = int(sizes.max()) if len(sizes) else 0
             for k in range(1, max_size - 1):
@@ -400,8 +440,10 @@ class Locator:
                     ])
                 )
                 owner_pair.append(pair[use])
+                owner_side.append(face_sides[use])
         simplex_nodes = np.concatenate(simplices)
         simplex_pair = np.concatenate(owner_pair)
+        simplex_side = np.concatenate(owner_side)
         # Centroid of each pair's cell: mean over its face nodes
         node_lists = [nodes[offsets[f] : offsets[f + 1]] for f in faces]
         lengths = np.array([len(n) for n in node_lists], dtype=np.int64)
@@ -415,12 +457,15 @@ class Locator:
         # Reorder simplices by pair, as the caller expects (pairs, simplices, d+1)
         order = np.argsort(simplex_pair, kind="stable")
         simplex_nodes, simplex_pair = simplex_nodes[order], simplex_pair[order]
+        simplex_side = simplex_side[order]
         per = np.bincount(simplex_pair, minlength=len(cells))
         width = int(per.max()) if len(per) else 0
         table = np.full((len(cells), width, dimension + 1), -1, dtype=np.int64)
+        sides = np.zeros((len(cells), width), dtype=np.int64)
         slot = np.arange(len(simplex_pair)) - np.repeat(np.cumsum(per) - per, per)
         table[simplex_pair, slot] = simplex_nodes
-        # Missing simplices repeat the first of the pair, harmless duplicates
+        sides[simplex_pair, slot] = simplex_side
+        # Missing simplices repeat the first of the pair, of no side: not counted
         missing = table[:, :, 0] < 0
         table[missing] = np.repeat(table[:, :1], width, axis=1)[missing]
 
@@ -449,7 +494,7 @@ class Locator:
                     vals.append(share[member_pair] / hits_[member_pair])
             return np.concatenate(rows), np.concatenate(cols), np.concatenate(vals)
 
-        return True, table, weights_of
+        return True, table, sides, weights_of
 
     def _vertex_coords(self, verts: IntArray, _: Any) -> FloatArray:
         real = np.minimum(verts, len(self.coords) - 1)
@@ -562,19 +607,33 @@ def _reduce_blocks(values: npt.NDArray[Any], reduce: Any) -> npt.NDArray[Any]:
     return out
 
 
+def _repeats(verts: IntArray) -> npt.NDArray[np.bool_]:
+    """Return which simplices repeat a vertex, as cells of repeated nodes do."""
+    same = np.zeros(len(verts), dtype=bool)
+    for a in range(verts.shape[1]):
+        for b in range(a + 1, verts.shape[1]):
+            same |= verts[:, a] == verts[:, b]
+    return same
+
+
 def _barycentric(
-    corners: FloatArray, points: FloatArray
-) -> tuple[FloatArray, npt.NDArray[np.bool_]]:
+    corners: FloatArray, points: FloatArray, repeated: npt.NDArray[np.bool_]
+) -> tuple[FloatArray, npt.NDArray[np.bool_], npt.NDArray[np.int64]]:
     """Return the barycentric coordinates of points in simplices, and whether in.
 
-    Degenerate simplices, of repeated nodes, hold no point.
+    Simplices of *repeated* vertices, or of no volume at all, hold no point;
+    any other does, however long and thin. Coordinates within the tolerance of
+    zero are zero, so a point on a face or node takes nothing from the others.
+
+    Returns:
+        The coordinates, whether each point is in its simplex, and the sign of
+        the simplex's orientation.
     """
     d = corners.shape[2]
     base = corners[:, 0]
     edges = np.transpose(corners[:, 1:] - base[:, None], (0, 2, 1))  # (n, d, d)
     det = np.linalg.det(edges)
-    scale = np.abs(edges).max(axis=(1, 2)) ** d
-    good = np.abs(det) > 1e-12 * np.maximum(scale, 1e-300)
+    good = ~repeated & np.isfinite(det) & (det != 0.0)
     lam = np.full((len(corners), d + 1), -1.0)
     if good.any():
         solved = np.linalg.solve(edges[good], (points[good] - base[good])[:, :, None])[
@@ -583,7 +642,11 @@ def _barycentric(
         lam[good, 1:] = solved
         lam[good, 0] = 1.0 - solved.sum(axis=1)
     inside = good & (lam >= -_TOLERANCE).all(axis=1)
-    return lam, inside
+    near = np.abs(lam) <= _TOLERANCE
+    lam = np.where(near, 0.0, lam)
+    total = lam.sum(axis=1, keepdims=True)
+    lam = np.where(inside[:, None], lam / np.where(total > 0, total, 1.0), lam)
+    return lam, inside, np.sign(det).astype(np.int64)
 
 
 def as_points(points: Any, dimension: int) -> FloatArray:

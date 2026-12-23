@@ -232,10 +232,10 @@ variable, whatever their names, and `plane=(A, B, C, D)` is the plane
 `A x + B y + C z + D = 0`:
 
 ```python
-stations = ds.slice(x=np.linspace(0.2, 0.45, 11))   # 11 parallel planes
+stations = ds.slice(x=np.linspace(0.2, 0.45, 11))  # 11 parallel planes
 tilted = ds.slice(plane=(1.0, 0.0, 1.0, -0.3))
-line = ds.slice(y=0.5, z=0.0)                      # where two planes meet
-section = ds.slice(y=0.5, zones=["wing"])          # a surface cut to a line
+line = ds.slice(y=0.5, z=0.0)  # where two planes meet
+section = ds.slice(y=0.5, zones=["wing"])  # a surface cut to a line
 ```
 
 The slice interpolates linearly along the edges of the cells the plane crosses,
@@ -256,6 +256,13 @@ none. A volume cuts to a surface, a surface to a line and a line to points:
 - `group="zone"`, the default, gives a slice per zone cut, titled after it.
   `group="all"` joins the slices of each time, points that coincide merged,
   and `group="region"` makes one zone per connected piece of them.
+- A merged point has one value: the first finite value of the zones meeting
+  there, in strand order, so a zone where the variable is passive leaves it to
+  the next. Where those values differ, as across a discontinuity between
+  blocks, a warning names the variables; `group="zone"` keeps each zone's
+  values.
+- A region is known by the strands of the zones it is cut from, so its strand
+  and number stay the same over time whatever order the zones are listed in.
 - Nodal values are interpolated. A cut cell keeps the value of its cell, and
   cell-centered values make the slice unstructured.
 - A slice keeps the solution time of its zone. Transient zones give a strand
@@ -263,7 +270,14 @@ none. A volume cuts to a surface, a surface to a line and a line to points:
   with {meth}`~tecio.Dataset.stack_time`. A grid that does not move is cut
   once: the slices of every time share their grid and connectivity, in memory
   and in a file.
-- Each slice has an auxiliary item `Slice` describing the cut.
+- On a moving mesh, a plane can cut other cells at other times. Those slices
+  are a series of slices, but not the same points over time, so
+  {meth}`~tecio.Dataset.stack_time` and {meth}`~tecio.Dataset.time_series`
+  refuse them: probe fixed points instead. Ordered slices are the points where
+  each grid line meets the plane, and stack whichever cell of the line that is.
+- Each slice has an auxiliary item `Slice` describing the cut, and `SliceCells`,
+  a digest of the edges and cells it comes from that the time-series checks
+  compare.
 - `i=`, `j=` and `k=` cut ordered zones at a node index, as `isel` does.
 
 {meth}`~tecio.Dataset.slice_line` cuts the straight line between two points.
@@ -273,7 +287,13 @@ to the end and clipped to them, one zone per piece of line inside the zones:
 ```python
 profile = ds.slice_line((0.4, 0.069, 0.0), (0.4, 0.076, 0.0))
 profile.plot.line("uvel", "y")
+wall = ds.slice_line((0.0, 0.5, 0.0), (2.0, 0.5, 0.0), zones=["wall"])
 ```
+
+A line in 3-D is where two planes holding it meet. A zone lying in one of them,
+such as a wall surface under a line along it, is kept whole for the other, so
+the line is found on the surface. Name the surface zones with `zones=`, as the
+volumes are cut otherwise.
 
 ## Probing points
 
@@ -283,7 +303,7 @@ the points:
 ```python
 probe = ds.probe([(0.4, 0.0712, 0.0), (0.3, 0.059, 0.0005)])
 probe = ds.probe(x=np.linspace(0.2, 0.4, 50), y=0.07, z=0.0)
-history = ds.probe((0.4, 0.0712)).stack_time()   # a time history
+history = ds.probe((0.4, 0.0712)).stack_time()  # a time history
 ```
 
 - A k-d tree of the nodes finds the cells near each point, and the cell that
@@ -291,7 +311,13 @@ history = ds.probe((0.4, 0.0712)).stack_time()   # a time history
   through the boxes of blocks of its cells instead, which needs no tree of a
   large grid.
 - A point in no zone has NaN. A point in more than one zone takes the values of
-  the first, and a warning tells when the zones differ there.
+  the first in strand order, and a warning tells when the zones differ there.
+- Long thin cells, as in a boundary layer, hold points as well as any: only
+  simplices of repeated nodes are left out. A point on a node or face takes
+  nothing from the nodes off it, so a NaN there does not spread.
+- Polygons and polyhedra are split around the mean of their face nodes, the
+  pieces counted with the sign of their orientation, so a point in the opening
+  of a concave cell, where that mean may lie, is outside it.
 - As for slices, the zones whose cells have the dimension of the grid hold the
   points. Set a 2-D grid to probe surfaces.
 - Transient zones give a probe per time, static zones holding points at every
