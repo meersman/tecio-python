@@ -143,6 +143,8 @@ def _levels(spec: FieldPlot) -> Any:
     from matplotlib import ticker
 
     if not isinstance(spec.levels, np.ndarray):
+        if spec.fixed_limits:
+            return np.linspace(spec.vmin, spec.vmax, spec.levels + 1)
         return ticker.MaxNLocator(nbins=spec.levels).tick_values(spec.vmin, spec.vmax)
     return np.asarray(spec.levels, dtype=float)
 
@@ -314,7 +316,7 @@ def draw_field(
         elif patch.nodal:
             from ._cells import triangles
 
-            tri, _ = triangles(faces)
+            tri, _ = triangles(faces, points)
             values = patch.values
             assert values is not None
             bad = ~np.isfinite(values)

@@ -7,7 +7,14 @@ from typing import TYPE_CHECKING, Any
 
 from ._backends import get_backend
 from ._fields import field_plot
-from ._prepare import Blank, Source, ZoneSelection, line_plot, select_zones
+from ._prepare import (
+    Blank,
+    Source,
+    ZoneSelection,
+    _cell_dimension,
+    line_plot,
+    select_zones,
+)
 
 if TYPE_CHECKING:
     from .._dataset import Dataset
@@ -74,7 +81,7 @@ class PlotAccessor:
                 kwargs.get("strand_id"),
                 dimension=None,
             )
-            lines = bool(shown) and all(_dimension(z) == 1 for z in shown)
+            lines = bool(shown) and all(_cell_dimension(z) == 1 for z in shown)
             if lines and (variable is None or len(grid) < 2):
                 kind = "line"
             elif variable is not None:
@@ -340,13 +347,6 @@ class PlotAccessor:
             subplots=subplots,
         )
         return get_backend(backend).draw_lines(spec, ax=ax, legend=legend, **kwargs)
-
-
-def _dimension(zone: Zone) -> int | None:
-    try:
-        return zone.cell_dimension
-    except ValueError:
-        return None
 
 
 def plot(data: Dataset | Zone, *args: Any, **kwargs: Any) -> Any:

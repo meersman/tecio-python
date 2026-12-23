@@ -9,7 +9,8 @@ import numpy as np
 import numpy.typing as npt
 
 from ._constants import ValueLocation, ZoneType
-from ._criteria import CellRule, Criterion, Mask, cell_mask
+from ._criteria import ANYWHERE, CellRule, Criterion, Mask, cell_mask, face_nodes
+from ._located import PassiveVariable
 from ._nondim import carry_state
 
 if TYPE_CHECKING:
@@ -49,13 +50,22 @@ class _Keep:
     """
 
     def __init__(
-        self, zone: Zone, values: Mask, at: ValueLocation, cells: CellRule
+        self, zone: Zone, values: Mask, at: ValueLocation | None, cells: CellRule
     ) -> None:
         self._zone = zone
-        self._masks: dict[ValueLocation, Mask] = {at: values}
         self._cells = cells
-        self.at = at
         self.cut: dict[ValueLocation, Any] = {}
+        if at is ANYWHERE:
+            # The same everywhere, as for a passive variable: no conversion needed
+            same = bool(values)
+            self._masks: dict[ValueLocation, Mask] = {
+                ValueLocation.NODAL: np.full(zone.shape, same),
+                ValueLocation.CELL_CENTERED: np.full(zone.cell_shape, same),
+            }
+            at = ValueLocation.NODAL
+        else:
+            self._masks = {at: values}
+        self.at: ValueLocation = at
 
     def full(self, location: ValueLocation) -> Mask:
         """Return the mask of the whole zone at *location*."""
@@ -80,16 +90,27 @@ def _keep(zone: Zone, condition: Condition, cells: CellRule) -> _Keep:
     """Return what *condition* keeps of *zone*.
 
     Raises:
-        ValueError: If an array does not fit the zone.
+        ValueError: If an array does not fit the zone, or fits both locations and
+            has none.
     """
     if isinstance(condition, Criterion):
         values, at = condition._evaluate(zone, cells)
         return _Keep(zone, values, at, cells)
     found = condition(zone) if callable(condition) else condition
+    if isinstance(found, PassiveVariable):
+        # A function of a variable that is passive here: nothing meets it, as
+        # for a Criterion
+        return _Keep(zone, np.asarray(False), ANYWHERE, cells)
     at = getattr(found, "location", None)
     values = np.asarray(found, dtype=bool)
     nodal, cell = tuple(zone.shape), tuple(zone.cell_shape)
     if at is None:
+        if values.shape == nodal == cell:
+            raise ValueError(
+                f"A mask of shape {values.shape} fits both the nodes and the cells "
+                f"of zone {zone.title!r}. Give it a location: build it from "
+                "zone[name], or use a tecio.var() criterion."
+            )
         if values.shape == nodal:
             at = ValueLocation.NODAL
         elif values.shape == cell:
@@ -106,7 +127,6 @@ def _node_mask(zone: Zone, kept: Mask) -> Mask:
     """Return the nodes of the cells *kept* of *zone*.
 
     Raises:
-        NotImplementedError: For a polyhedral or polygonal zone.
         ValueError: If a classic FE zone has no node map yet.
     """
     zone_type = zone.zone_type
@@ -122,12 +142,17 @@ def _node_mask(zone: Zone, kept: Mask) -> Mask:
             )
             nodes[index] |= kept
         return nodes
-    if zone_type in (ZoneType.FEPOLYGON, ZoneType.FEPOLYHEDRON):
-        raise NotImplementedError(
-            f"The nodes of {zone_type.name} zone {zone.title!r} cannot be told from "
-            "a cell-centered condition yet, use nodal variables."
-        )
     nodes = np.zeros(zone.num_nodes, dtype=bool)
+    if zone_type in (ZoneType.FEPOLYGON, ZoneType.FEPOLYHEDRON):
+        # The nodes of every face of a kept cell
+        corners, counts = face_nodes(zone)
+        near = np.zeros(len(counts), dtype=bool)
+        for side in (zone.face_left_elements, zone.face_right_elements):
+            elements = np.asarray(side, dtype=np.int64)
+            valid = elements >= 0
+            near[valid] |= kept[elements[valid]]
+        nodes[corners[np.repeat(near, counts)]] = True
+        return nodes
     if zone_type is ZoneType.FEMIXED:
         maps = zone.node_maps or ()
         parts = np.split(kept, np.cumsum([len(m) for m in maps])[:-1])
@@ -150,14 +175,14 @@ def where_zone(
     ``None`` is returned if nothing is kept.
 
     Raises:
-        NotImplementedError: If a polygonal or polyhedral zone is cut, or its other
-            location is needed.
+        NotImplementedError: If a polygonal or polyhedral zone is cut.
         ValueError: If an ordered zone with cell-centered data is cut out of
             order, or the condition does not fit the zone.
     """
     keep = _keep(zone, condition, cells)
     if not drop:
-        return _filled(_detached(zone), zone, keep, other)
+        # Same cells and nodes: the same zone to cross-zone references
+        return _filled(zone._copy(None), zone, keep, other)
     zone_type = zone.zone_type
     if zone_type is ZoneType.ORDERED:
         cut = _cut_ordered(zone, keep)
@@ -325,7 +350,11 @@ def _taken(values: npt.NDArray[Any], index: Any) -> npt.NDArray[Any]:
 
 
 def _detached(zone: Zone) -> Zone:
-    """Return a copy of *zone* that is a new zone to cross-zone references."""
+    """Return a copy of *zone* that is a new zone to cross-zone references.
+
+    For a zone whose cells change: references to its cells by number no longer
+    hold.
+    """
     new = zone._copy(None)
     new._uid = object()
     return new
@@ -359,7 +388,8 @@ def ordered_to_fe(zone: Zone, memo: dict[Any, Any]) -> Zone:
     axes = [axis for axis, n in enumerate(dims) if n > 1]
     if not axes:
         raise ValueError(f"Zone {zone.title!r} is a single node, it has no cells.")
-    new = _detached(zone)
+    # Cells keep their numbers: the same zone to cross-zone references
+    new = zone._copy(None)
     new._zone_type = _FE_TYPE[len(axes)]
     new._dims = None
     new._sizes = None

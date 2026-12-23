@@ -6,6 +6,7 @@ strings that a backend draws.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -15,6 +16,9 @@ import numpy.typing as npt
 
 from .._constants import ValueLocation, ZoneType
 from .._criteria import Criterion
+from .._subset import _keep, _node_mask
+from .._varmeta import LABEL_KEY, UNITS_KEY
+from ._cells import cell_blocks
 from ._spec import Line, LinePlot
 
 if TYPE_CHECKING:
@@ -67,22 +71,46 @@ class Source:
         return tuple(_guess_grid(self.names)), False
 
     @property
+    def meta(self) -> Dataset | Zone | None:
+        """Holder of the labels and units: the dataset, else the zone alone."""
+        if self.dataset is not None:
+            return self.dataset
+        return self.zones[0] if self.zones else None
+
+    @property
+    def solution_times(self) -> tuple[float, ...]:
+        """Times of the transient zones, those of the dataset for a dataset."""
+        if self.dataset is not None and not self.single:
+            return self.dataset.solution_times
+        return tuple(sorted({z.solution_time for z in self.zones if z.strand_id > 0}))
+
+    @property
     def title(self) -> str:
         """Title of the dataset, empty for a zone alone."""
         return "" if self.dataset is None or self.single else self.dataset.title
 
 
-def variable_label(dataset: Dataset | None, name: str) -> str:
+def variable_label(meta: Dataset | Zone | None, name: str) -> str:
     """Return the label of variable *name*, with its units if they are not in it.
 
     The label is the variable auxiliary data ``Label``, else the name. The units
     are ``Units``, added as ``" [units]"`` unless the text holds them in brackets
-    or parentheses already, as ``"X [m]"`` does.
+    or parentheses already, as ``"X [m]"`` does. They are read from the dataset,
+    or from a zone that belongs to none, which keeps the auxiliary data of its
+    variables.
     """
-    if dataset is None:
+    from .._dataset import Dataset
+
+    if meta is None:
         return name
-    text = dataset.labels.get(name) or name
-    units = dataset.units.get(name)
+    if not isinstance(meta, Dataset) and meta.dataset is not None:
+        meta = meta.dataset
+    if isinstance(meta, Dataset):
+        label, units = meta.labels.get(name), meta.units.get(name)
+    else:
+        aux = meta._var_aux.get(name) or {}
+        label, units = aux.get(LABEL_KEY), aux.get(UNITS_KEY)
+    text = label or name
     if units and f"[{units}]" not in text and f"({units})" not in text:
         text = f"{text} [{units}]"
     return text
@@ -132,10 +160,10 @@ def select_zones(
         chosen = [z for z in candidates if zones(z)]
     else:
         assert source.dataset is not None
-        keys = [zones] if isinstance(zones, (int, str)) else list(zones)
-        chosen = [source.dataset.zones[key] for key in keys]
+        # As Dataset.select: a title names every zone of that title
+        chosen = [candidates[i] for i in source.dataset._zone_indices(zones)]
 
-    times = sorted({z.solution_time for z in candidates if z.strand_id > 0})
+    times = list(source.solution_times)
     if solution_time not in (None, "first", "last") and not times:
         raise ValueError(
             f"No zone has the solution time {solution_time!r}, no zone is transient."
@@ -215,20 +243,65 @@ def _values(zone: Zone, name: str) -> tuple[npt.NDArray[Any] | None, ValueLocati
     return np.asarray(values, dtype=float).ravel(order="F"), variable.value_location
 
 
-def _blanked(zone: Zone, blank: Blank) -> Zone:
-    """Return *zone* with NaN where *blank* is true."""
+def hidden_cells(zone: Zone, blank: Blank) -> npt.NDArray[np.bool_] | None:
+    """Return the cells *blank* hides, in storage order, ``None`` without *blank*.
+
+    A cell is hidden when *blank* is true at it, or at any of its nodes.
+    """
     if blank is None:
-        return zone
+        return None
     if isinstance(blank, Criterion):
-        return zone.where(~blank)
-    return zone.where(lambda z: ~np.asarray(blank(z), dtype=bool))
+        hidden = blank.mask(zone, ValueLocation.CELL_CENTERED, cells="any")
+    else:
+        hidden = _keep(zone, blank, "any").full(ValueLocation.CELL_CENTERED)
+    # Ordered zones give the natural shape, cells are stored in Fortran order
+    return np.asarray(hidden, dtype=bool).ravel(order="F")
 
 
-def _segments(zone: Zone, values: npt.NDArray[Any]) -> npt.NDArray[Any]:
-    """Return *values* at the cells of a FELINESEG zone, one line broken by NaN."""
-    node_map = np.asarray(zone.node_map)
-    gap = np.full((len(node_map), 1), np.nan)
-    return np.hstack([values[node_map], gap]).ravel()
+def hidden_nodes(zone: Zone, hidden: npt.NDArray[np.bool_]) -> npt.NDArray[np.bool_]:
+    """Return the nodes of no shown cell, in storage order."""
+    shown = (~hidden).reshape(zone.cell_shape, order="F")
+    return ~np.asarray(_node_mask(zone, shown)).ravel(order="F")
+
+
+def _blanked(
+    values: npt.NDArray[Any],
+    at: ValueLocation,
+    cells: npt.NDArray[np.bool_] | None,
+    nodes: npt.NDArray[np.bool_] | None,
+) -> npt.NDArray[Any]:
+    """Return *values* with NaN at the hidden *cells* or *nodes*, as at *at*."""
+    hidden = cells if at is ValueLocation.CELL_CENTERED else nodes
+    if hidden is None or not hidden.any():
+        return values
+    return np.where(hidden, np.nan, values)
+
+
+def _segments(
+    zone: Zone, values: npt.NDArray[Any], cells: npt.NDArray[np.bool_] | None
+) -> npt.NDArray[Any]:
+    """Return nodal *values* at the shown cells of a FE line zone, broken by NaN."""
+    pieces = []
+    for corners, owner in cell_blocks(zone):
+        if cells is not None:
+            corners = corners[~cells[owner]]
+        gap = np.full((len(corners), 1), np.nan)
+        pieces.append(np.hstack([values[corners], gap]).ravel())
+    return np.concatenate(pieces) if pieces else np.zeros(0)
+
+
+def _broken(
+    values: npt.NDArray[Any], cells: npt.NDArray[np.bool_] | None
+) -> npt.NDArray[Any]:
+    """Return nodal *values* of an ordered line, broken at each hidden cell.
+
+    A NaN goes between the ends of a hidden cell whose ends both show.
+    """
+    if cells is None:
+        return values
+    ends = np.isfinite(values)
+    gaps = np.flatnonzero(cells & ends[:-1] & ends[1:]) + 1
+    return np.insert(values, gaps, np.nan) if len(gaps) else values
 
 
 def line_plot(
@@ -278,15 +351,16 @@ def line_plot(
                 f"Zone {zone.title!r} is not a line zone, a line plot shows I-ordered "
                 "and FELINESEG zones."
             )
-    ds = source.dataset
+    meta = source.meta
     lines: list[Line] = []
     plotted: list[str] = []
     for zone in chosen:
-        shown = _blanked(zone, blank)
+        cells = hidden_cells(zone, blank)
+        nodes = None if cells is None else hidden_nodes(zone, cells)
         drawn = False
         for index, yname in enumerate(ynames):
             names = [xname, yname] if zname is None else [xname, yname, zname]
-            found = [_values(shown, name) for name in names]
+            found = [_values(zone, name) for name in names]
             if any(values is None for values, _ in found):
                 continue
             at = found[0][1]
@@ -298,14 +372,16 @@ def line_plot(
                         "other location first, with zone[name].as_nodal()."
                     )
             coords = [values for values, _ in found if values is not None]
-            # Keys from the zone before blanking, so blanked points stay in place
-            for parts, group in _parts(zone, coords, at, sort_by, group_by, ds):
+            hidden = (cells, nodes)
+            for parts, group in _parts(
+                zone, coords, at, sort_by, group_by, meta, hidden
+            ):
                 lines.append(
                     Line(
                         parts[0],
                         parts[1],
                         z=parts[2] if len(parts) > 2 else None,
-                        label=_line_label(zone, yname, group, ds),
+                        label=_line_label(zone, yname, group, meta),
                         panel=index if subplots else 0,
                         secondary=yname in secondary,
                     )
@@ -323,16 +399,16 @@ def line_plot(
     ylabels = []
     for panel in range(panels):
         names = [ynames[panel]] if subplots else ynames
-        left = [variable_label(ds, n) for n in names if n not in secondary]
-        right = [variable_label(ds, n) for n in names if n in secondary]
+        left = [variable_label(meta, n) for n in names if n not in secondary]
+        right = [variable_label(meta, n) for n in names if n in secondary]
         ylabels.append((", ".join(left), ", ".join(right)))
     grid, explicit = source.grid()
     axes = {xname, *ynames} | ({zname} if zname else set())
     return LinePlot(
         lines,
-        xlabel=variable_label(ds, xname),
+        xlabel=variable_label(meta, xname),
         ylabels=ylabels,
-        zlabel=None if zname is None else variable_label(ds, zname),
+        zlabel=None if zname is None else variable_label(meta, zname),
         title=source.title,
         equal_aspect=explicit and len(ynames) == 1 and axes <= set(grid),
         zones=plotted,
@@ -345,25 +421,34 @@ def _parts(
     at: ValueLocation,
     sort_by: str | None,
     group_by: str | None,
-    ds: Dataset | None,
+    meta: Dataset | Zone | None,
+    hidden: tuple[npt.NDArray[np.bool_] | None, npt.NDArray[np.bool_] | None],
 ) -> list[tuple[list[npt.NDArray[Any]], str]]:
     """Return the lines of one y of a zone: by group, points in order.
 
-    The sort and group keys are read from *zone*, *coords* may be blanked.
+    *hidden* are the cells and the nodes blanked. In the order of the zone a
+    hidden cell breaks the line even where its ends show. Sorted or grouped, the
+    hidden points are left out where they fall.
 
     Raises:
-        ValueError: If a FELINESEG zone is sorted or grouped, or the variable
+        ValueError: If a FE line zone is sorted or grouped, or the variable
             sorted or grouped by is at another location.
     """
+    cells, nodes = hidden
     if zone.zone_type is not ZoneType.ORDERED:
         if sort_by or group_by:
             raise ValueError(
-                f"FELINESEG zone {zone.title!r} is drawn by its cells, it is not "
+                f"FE line zone {zone.title!r} is drawn by its cells, it is not "
                 "sorted or grouped."
             )
         if at is ValueLocation.CELL_CENTERED:
-            return [(coords, "")]
-        return [([_segments(zone, values) for values in coords], "")]
+            return [([_blanked(v, at, cells, nodes) for v in coords], "")]
+        return [([_segments(zone, v, cells) for v in coords], "")]
+    coords = [_blanked(values, at, cells, nodes) for values in coords]
+    if sort_by is None and group_by is None:
+        if at is ValueLocation.NODAL:
+            coords = [_broken(values, cells) for values in coords]
+        return [(coords, "")]
     keys = {}
     for name in (sort_by, group_by):
         if name is not None:
@@ -376,28 +461,46 @@ def _parts(
                     f"the plotted values are {at.name.lower()}."
                 )
             keys[name] = values
-    count = len(coords[0])
-    groups: list[tuple[npt.NDArray[np.bool_], str]] = [(np.ones(count, bool), "")]
+    groups: list[tuple[npt.NDArray[np.int64], str]] = [(np.arange(len(coords[0])), "")]
     if group_by is not None:
-        values = keys[group_by]
-        label = variable_label(ds, group_by) if ds is not None else group_by
-        groups = [
-            (values == value, f"{label} = {value:g}")
-            for value in np.unique(values[~np.isnan(values)])
-        ]
+        groups = _groups(keys[group_by], variable_label(meta, group_by))
     parts = []
-    for selected, text in groups:
-        picked = [values[selected] for values in coords]
+    for index, text in groups:
         if sort_by is not None:
-            order = np.argsort(keys[sort_by][selected], kind="stable")
-            picked = [values[order] for values in picked]
-        parts.append((picked, text))
+            index = index[np.argsort(keys[sort_by][index], kind="stable")]
+        parts.append(([values[index] for values in coords], text))
     return parts
 
 
-def _line_label(zone: Zone, yname: str, group: str, ds: Dataset | None) -> str:
+# Above this many groups a line plot warns, a legend of them is no use
+MANY_GROUPS = 100
+
+
+def _groups(
+    values: npt.NDArray[Any], label: str
+) -> list[tuple[npt.NDArray[np.int64], str]]:
+    """Return the points of each distinct value of *values*, in their order.
+
+    One sort splits them, so the cost follows the points, not points by groups.
+    """
+    finite = np.flatnonzero(~np.isnan(values))
+    distinct, inverse = np.unique(values[finite], return_inverse=True)
+    if len(distinct) > MANY_GROUPS:
+        warnings.warn(
+            f"group_by {label!r} makes {len(distinct)} lines, one per value.",
+            stacklevel=5,
+        )
+    order = finite[np.argsort(inverse, kind="stable")]
+    pieces = np.split(order, np.cumsum(np.bincount(inverse))[:-1])
+    return [
+        (piece, f"{label} = {value:g}")
+        for piece, value in zip(pieces, distinct, strict=True)
+    ]
+
+
+def _line_label(zone: Zone, yname: str, group: str, meta: Dataset | Zone | None) -> str:
     """Return the pieces of a legend entry, joined later as the plot needs them."""
-    return "\x00".join((zone_label(zone), variable_label(ds, yname), group))
+    return "\x00".join((zone_label(zone), variable_label(meta, yname), group))
 
 
 def _finish_labels(

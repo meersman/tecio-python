@@ -106,6 +106,10 @@ ds.plot.mesh(ax=ax, color="0.3", linewidth=0.2)  # the cells on top
   faces. Name them with `zones=` to show them anyway.
 - A zone where the variable is passive shows its mesh.
 - `blank=` hides the cells where a criterion is true, at any node of the cell.
+  In a line plot a hidden segment breaks the line even where both its ends
+  belong to segments shown.
+- `vmin` and `vmax` bound the colors exactly. Without them the color bands run
+  between round values just outside the data shown.
 
 {meth}`~tecio.plotting.PlotAccessor.mesh` draws the edges of the cells and
 {meth}`~tecio.plotting.PlotAccessor.surface` fills them with one color, shaded

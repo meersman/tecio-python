@@ -3606,9 +3606,10 @@ class Zone:
         Raises:
             ValueError: If ``drop=True`` and nothing meets the condition, cell
                 data would lose its cells, *cells* is not ``"all"`` or ``"any"``,
-                or an array does not fit the zone.
+                or an array does not fit the zone, or fits both its nodes and its
+                cells and has no location.
             NotImplementedError: If cells of a polygonal or polyhedral zone are
-                dropped, or its nodes and cells must be told from one another.
+                dropped.
 
         Example:
             >>> fast = zone.where(tecio.var("Mach") > 1.0)

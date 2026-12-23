@@ -13,13 +13,10 @@ import numpy as np
 import numpy.typing as npt
 
 from .._constants import ValueLocation, ZoneType
-from .._criteria import Criterion
-from .._subset import _keep
 from ._cells import (
     Blocks,
     block_edges,
     cell_blocks,
-    centers,
     outer_faces,
     polygon_edges,
 )
@@ -27,9 +24,9 @@ from ._prepare import (
     Blank,
     Source,
     ZoneSelection,
-    _blanked,
     _cell_dimension,
     _values,
+    hidden_cells,
     select_zones,
     variable_label,
     zone_label,
@@ -59,18 +56,6 @@ def field_zones(
         if thin:
             chosen = thin
     return chosen
-
-
-def _hidden(zone: Zone, blank: Blank) -> npt.NDArray[np.bool_] | None:
-    """Return the cells *blank* hides: those with any node or the cell blanked."""
-    if blank is None:
-        return None
-    if isinstance(blank, Criterion):
-        hidden = blank.mask(zone, ValueLocation.CELL_CENTERED, cells="any")
-    else:
-        hidden = _keep(zone, blank, "any").full(ValueLocation.CELL_CENTERED)
-    # Ordered zones give the natural shape, cells are numbered in Fortran order
-    return np.asarray(hidden).ravel(order="F")
 
 
 def _points(zone: Zone, grid: Sequence[str]) -> npt.NDArray[np.floating] | None:
@@ -124,7 +109,7 @@ def _patch(
         raise ValueError(
             f"Volume zone {zone.title!r} needs a grid of 3 variables to be drawn."
         )
-    hidden = _hidden(zone, blank)
+    hidden = hidden_cells(zone, blank)
     polygonal = zone.zone_type is ZoneType.FEPOLYGON
     blocks = _without(
         outer_faces(zone) if dimension == 3 else cell_blocks(zone), hidden
@@ -139,20 +124,16 @@ def _patch(
         )
         return patch
 
-    if polygonal:
-        patch.points = np.vstack([points, centers(zone, points)])
     if kind == "mesh":
         return with_edges()
     if variable is None:
         return patch
 
-    shown = _blanked(zone, blank) if blank is not None else zone
-    values, at = _values(shown, variable)
+    # Hidden cells are left out of the blocks, so the values need no blanking
+    values, at = _values(zone, variable)
     if values is None:
         return with_edges()  # passive: drawn as a mesh
     patch.nodal = at is ValueLocation.NODAL
-    if polygonal and patch.nodal:
-        values = np.concatenate([values, centers(zone, values[:, None])[:, 0]])
     patch.values = values
     if (
         zone.zone_type is ZoneType.ORDERED
@@ -163,7 +144,7 @@ def _patch(
         patch.grid = tuple(
             np.asarray(zone.get_array(name), dtype=float) for name in grid
         )
-        natural = shown.get_array(variable)
+        natural = zone.get_array(variable)
         patch.grid_values = np.asarray(natural, dtype=float)
     return patch
 
@@ -207,29 +188,51 @@ def field_plot(
     ]
     if not patches:
         raise ValueError("There is nothing to plot: no zone holds the grid variables.")
-    ds = source.dataset
+    meta = source.meta
     plot = FieldPlot(
         kind,
         patches,
-        labels=tuple(variable_label(ds, name) for name in grid),
+        labels=tuple(variable_label(meta, name) for name in grid),
         title=source.title,
     )
     if variable is not None:
-        plot.color_label = variable_label(ds, variable)
-        found = [
-            p.values[np.isfinite(p.values)] for p in patches if p.values is not None
-        ]
+        plot.color_label = variable_label(meta, variable)
+        found = [_shown_values(p) for p in patches]
         found = [values for values in found if values.size]
         low = min((float(v.min()) for v in found), default=0.0)
         high = max((float(v.max()) for v in found), default=1.0)
-        low = low if vmin is None else float(vmin)
-        high = high if vmax is None else float(vmax)
-        if high <= low:
-            pad = abs(low) * 0.01 or 0.5
-            low, high = low - pad, high + pad
+        if vmin is None and vmax is None:
+            if high <= low:
+                pad = abs(low) * 0.01 or 0.5
+                low, high = low - pad, high + pad
+        else:
+            low = low if vmin is None else float(vmin)
+            high = high if vmax is None else float(vmax)
+            if not (np.isfinite(low) and np.isfinite(high) and low < high):
+                raise ValueError(
+                    f"The color limits run from vmin to vmax, finite and vmin < "
+                    f"vmax, got {low} to {high}."
+                )
+            plot.fixed_limits = True
         plot.vmin, plot.vmax = low, high
     if levels is not None:
         plot.levels = (
             int(levels) if isinstance(levels, Integral) else np.asarray(levels, float)
         )
     return plot
+
+
+def _shown_values(patch: Patch) -> npt.NDArray[np.floating]:
+    """Return the finite values of the cells *patch* draws, for the color range."""
+    if patch.values is None:
+        return np.zeros(0)
+    if patch.grid is not None:
+        values = patch.values
+    elif patch.nodal:
+        corners = [c.ravel() for c, _ in patch.polygons]
+        values = patch.values[np.unique(np.concatenate(corners))] if corners else []
+    else:
+        owners = [cells for _, cells in patch.polygons]
+        values = patch.values[np.concatenate(owners)] if owners else []
+    values = np.asarray(values, dtype=float)
+    return values[np.isfinite(values)]

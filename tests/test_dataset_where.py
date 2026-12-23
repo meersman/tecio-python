@@ -361,8 +361,9 @@ class TestWhere:
         out = poly.where(var("p") > 0)
         np.testing.assert_array_equal(np.isnan(out["p"]), [1, 0, 0])
         assert np.isnan(poly.where(var("p") > 9)["p"]).all()
-        with pytest.raises(NotImplementedError, match="cell-centered condition"):
-            poly.where(lambda z: np.array([True]))
+        # A cell-centered condition keeps the nodes of the cells kept
+        assert not np.isnan(poly.where(lambda z: np.array([True]))["p"]).any()
+        assert np.isnan(poly.where(lambda z: np.array([False]))["p"]).all()
         with pytest.raises(NotImplementedError, match="FEPOLYGON"):
             poly.where(var("p") > 0, drop=True)
 
@@ -509,3 +510,143 @@ class TestWhere:
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, *sys.argv[1:]]))
+
+
+class TestConditions:
+    """Passive variables, polygonal zones, zone identity and unlocated masks."""
+
+    def test_fill_keeps_cross_zone_connections(self, output_path: Callable) -> None:
+        """Filling keeps the cells, so global face neighbors still resolve.
+
+        Demonstrates:
+        - Connections read from a file survive ``where`` and a round trip
+        - ``drop=True`` changes the cells, references to them no longer hold
+        """
+        from tecio import FaceNeighborMode
+
+        ds = Dataset()
+        for title, offset in (("a", 0.0), ("b", 1.0)):
+            ds.create_fe_zone(
+                title=title,
+                zone_type="FEQUADRILATERAL",
+                data={
+                    "x": np.array([0.0, 1, 1, 0]) + offset,
+                    "y": np.array([0.0, 0, 1, 1]),
+                    "p": np.ones(4),
+                },
+                node_map=[[0, 1, 2, 3]],
+            )
+        ds.zones[0].set_face_neighbors(
+            [0, 1, 1, 0], face_neighbor_mode=FaceNeighborMode.GLOBAL_ONE_TO_ONE
+        )
+        path = output_path("neighbors.plt")
+        ds.write(path)
+        read = Dataset(path)
+        filled = read.where(var("p") > 0)
+        np.testing.assert_array_equal(
+            filled.zones[0].get_face_connections(), [0, 1, 1, 0]
+        )
+        again = output_path("again.plt")
+        filled.write(again)
+        # Keep the datasets: a zone alone cannot name the zones of its dataset
+        written = Dataset(again)
+        np.testing.assert_array_equal(
+            written.zones[0].get_face_connections(), [0, 1, 1, 0]
+        )
+        converted = read.to_fe()
+        assert len(converted.zones[0].get_face_connections()) == 4
+
+    def test_passive_variables(self) -> None:
+        """A passive variable meets no condition, whatever it is compared with.
+
+        Demonstrates:
+        - It takes the location of the other operand, so it never conflicts
+        - A function that reads it keeps nothing of that zone, as a criterion
+        """
+        ds = Dataset()
+        ds.create_ordered_zone(
+            title="a",
+            data={"x": np.arange(4.0), "u": np.arange(3.0), "v": np.ones(3)},
+            locations={"u": "cell_centered", "v": "cell_centered"},
+        )
+        ds.create_ordered_zone(
+            title="b",
+            data={"x": np.arange(4.0), "u": np.arange(3.0)},
+            locations={"u": "cell_centered"},
+        )
+        out = ds.where(var("u") > var("v"))
+        np.testing.assert_array_equal(np.isnan(out.zones[0]["u"]), [1, 1, 0])
+        assert np.isnan(out.zones[1]["u"]).all()
+        crit = var("v") > 0
+        assert crit.mask(ds.zones[1], "cell_centered").shape == (3,)
+        assert (~crit).mask(ds.zones[1]).shape == (4,)  # nodal by default
+        assert (~crit).mask(ds.zones[1], "nodal").all()
+        out = ds.where(lambda z: z["v"] > 0)
+        assert np.isnan(out.zones[1]["u"]).all()
+        assert not np.isnan(out.zones[0]["u"]).any()
+
+    def test_polygonal_zones(self) -> None:
+        """Nodal criteria pick polygonal and polyhedral cells by their nodes.
+
+        Demonstrates:
+        - A cell meets a nodal criterion when all (or any) of its nodes do
+        - Cell-centered values of a polygonal zone fill by a nodal criterion
+        """
+        two = Zone(
+            "two",
+            "FEPOLYGON",
+            data={
+                "x": np.array([0.0, 1, 2, 2, 1, 0]),
+                "y": np.array([0.0, 0, 0, 1, 1, 1]),
+                "c": np.array([1.0, 2.0]),
+            },
+            locations={"c": "cell_centered"},
+            face_nodes=[0, 1, 1, 4, 4, 5, 5, 0, 1, 2, 2, 3, 3, 4],
+            face_left_elements=[0, 0, 0, 0, 1, 1, 1],
+            face_right_elements=[-1, 1, -1, -1, -1, -1, -1],
+        )
+        np.testing.assert_array_equal(
+            (var("x") <= 1).mask(two, "cell_centered"), [True, False]
+        )
+        np.testing.assert_array_equal(
+            (var("x") <= 1).mask(two, "cell_centered", cells="any"), [True, True]
+        )
+        out = two.where(var("x") >= 1)
+        np.testing.assert_array_equal(np.isnan(out["c"]), [True, False])
+
+        tet = Zone(
+            "tet",
+            "FEPOLYHEDRON",
+            data={
+                "x": np.array([0.0, 1, 0, 0]),
+                "y": np.array([0.0, 0, 1, 0]),
+                "z": np.array([0.0, 0, 0, 1]),
+            },
+            face_nodes=[0, 1, 2, 0, 1, 3, 1, 2, 3, 0, 2, 3],
+            face_node_counts=[3, 3, 3, 3],
+            face_left_elements=[0, 0, 0, 0],
+            face_right_elements=[-1, -1, -1, -1],
+        )
+        assert (var("x") >= 0).mask(tet, "cell_centered").tolist() == [True]
+        assert (var("x") > 0).mask(tet, "cell_centered").tolist() == [False]
+
+    def test_ambiguous_mask(self) -> None:
+        """A plain array that fits both the nodes and the cells needs a location.
+
+        Demonstrates:
+        - A closed loop of segments has as many nodes as cells
+        - A mask built from ``zone[name]`` carries its location and works
+        """
+        n = 6
+        t = np.linspace(0, 2 * np.pi, n, endpoint=False)
+        loop = Zone(
+            "loop",
+            "FELINESEG",
+            data={"x": np.cos(t), "y": np.sin(t), "c": np.arange(float(n))},
+            locations={"x": "nodal", "y": "nodal", "c": "cell_centered"},
+            node_map=np.column_stack([np.arange(n), (np.arange(n) + 1) % n]),
+        )
+        with pytest.raises(ValueError, match="fits both"):
+            loop.where(np.asarray(loop["c"]) >= 3)
+        out = loop.where(lambda z: z["c"] >= 3)
+        np.testing.assert_array_equal(np.flatnonzero(np.isnan(out["c"])), [0, 1, 2])

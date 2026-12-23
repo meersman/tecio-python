@@ -378,6 +378,88 @@ class TestLine:
 # ======================================================================================
 
 
+class TestLineBlanking:
+    """Blanking and connectivity of line zones."""
+
+    def test_cell_blank_breaks_the_line(self) -> None:
+        """A hidden segment is not drawn though both its ends belong to shown ones.
+
+        Demonstrates:
+        - A nodal blank hides the segments at the node, and nodes of no shown
+          segment
+        """
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={
+                "x": np.arange(4.0),
+                "y": np.arange(4.0) ** 2,
+                "c": np.array([0.0, 1.0, 0.0]),
+            },
+            locations={"c": "cell_centered"},
+        )
+        line = ds.plot.line(blank=var("c") > 0).lines[0]
+        np.testing.assert_array_equal(line.get_xdata(), [0, 1, np.nan, 2, 3])
+        # Node 1 hides both its cells, so node 0 is in no cell shown
+        line = ds.plot.line(blank=var("x") == 1).lines[0]
+        np.testing.assert_array_equal(line.get_xdata(), [np.nan, np.nan, 2, 3])
+
+    def test_closed_loop(self) -> None:
+        """A function blank keeps its location in a loop of as many nodes as cells.
+
+        Demonstrates:
+        - FE line zones drop the segments of hidden cells
+        """
+        n = 6
+        t = np.linspace(0, 2 * np.pi, n, endpoint=False)
+        ds = Dataset()
+        ds.create_fe_zone(
+            title="loop",
+            zone_type="FELINESEG",
+            data={"x": np.cos(t), "y": np.sin(t), "c": np.arange(float(n))},
+            locations={"x": "nodal", "y": "nodal", "c": "cell_centered"},
+            node_map=np.column_stack([np.arange(n), (np.arange(n) + 1) % n]),
+        )
+        line = ds.plot.line(blank=lambda z: z["c"] < 3).lines[0]
+        segments = line.get_xdata().reshape(-1, 3)  # start, end, gap
+        np.testing.assert_allclose(segments[:, 0], np.cos(t[3:]))
+
+    def test_femixed_bars(self) -> None:
+        """A FEMIXED zone of bars is a line zone, drawn by its sections."""
+        ds = Dataset()
+        ds.create_femixed_zone(
+            title="bars",
+            data={"x": np.arange(3.0), "y": np.array([0.0, 1, 0])},
+            cell_shapes=["BAR"],
+            node_maps=[[[0, 1], [1, 2]]],
+        )
+        line = ds.plot().lines[0]
+        np.testing.assert_array_equal(line.get_xdata(), [0, 1, np.nan, 1, 2, np.nan])
+
+    def test_group_by_many(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Groups keep the order of their points, many of them warn."""
+        from tecio.plotting import _prepare
+
+        ds = _table()
+        zone = ds.zones["nosetip"]
+        monkeypatch.setattr(_prepare, "MANY_GROUPS", 1)
+        with pytest.warns(UserWarning, match="3 lines, one per value"):
+            ax = ds.plot.line("pb", "OPR", group_by="N", zones=["nosetip"])
+        speeds = np.asarray(zone["N"])
+        for line, speed in zip(ax.lines, (0.8, 0.9, 1.0), strict=True):
+            np.testing.assert_array_equal(
+                line.get_xdata(), np.asarray(zone["pb"])[speeds == speed]
+            )
+
+    def test_detached_zone_labels(self) -> None:
+        """A zone outside a dataset labels the axes from its own metadata."""
+        ds = _waves()
+        ds.labels["y"] = "Pressure"
+        ds.units["y"] = "Pa"
+        zone = ds.zones[0].copy()
+        assert zone.dataset is None
+        assert zone.plot.line().get_ylabel() == "Pressure [Pa]"
+
+
 class TestZones:
     """Boundaries, solution times, strands and given zones."""
 
@@ -425,6 +507,25 @@ class TestZones:
         for time in ds.solution_times:
             assert len(ds.plot(solution_time=time).get_lines()) == 3
         assert len(ds.plot.line(zones=[1, 2]).get_lines()) == 2
+
+    def test_zone_keys(self) -> None:
+        """A title names every zone of that title, as for ``select``.
+
+        Demonstrates:
+        - A NumPy integer is an index
+        """
+        ds = Dataset()
+        x = np.arange(3.0)
+        for time in (0.0, 1.0):
+            ds.create_ordered_zone(
+                title="wall",
+                data={"x": x, "y": x + time},
+                solution_time=time,
+                strand_id=1,
+            )
+        assert len(ds.plot.line(zones="wall").get_lines()) == 2
+        assert len(ds.plot.line(zones="wall", solution_time="last").get_lines()) == 1
+        assert len(ds.plot.line(zones=np.int64(1)).get_lines()) == 1
 
 
 def test_import_does_not_load_matplotlib() -> None:
@@ -643,6 +744,19 @@ class TestFields:
         poly.set_grid(x="x", y="y", z="z")
         assert faces(poly.plot()) == 4
 
+    def test_ordered_boundary(self) -> None:
+        """The planes of an ordered volume are the faces found by matching cells."""
+        from tecio.plotting._cells import outer_faces
+
+        def faces(zone) -> set:
+            (corners, cells), *_ = outer_faces(zone)
+            return {
+                (tuple(sorted(c)), int(o)) for c, o in zip(corners, cells, strict=True)
+            }
+
+        ds = _block((4, 5, 3))
+        assert faces(ds.zones[0]) == faces(ds.to_fe().zones[0])
+
     def test_lines_and_polygons(self) -> None:
         """Line zones color segment by segment, polygons fan from their center.
 
@@ -677,20 +791,90 @@ class TestFields:
         )
         square.set_grid(x="x", y="y")
         cells = _artists(square.plot("c"), PolyCollection)[0]
-        assert len(cells.get_array()) == 4  # one triangle per edge
-        # The center of a cell is the mean of its corners, whatever way edges run
-        from tecio.plotting._cells import centers
+        assert len(cells.get_array()) == 1  # the cell, drawn by its outline
 
-        mixed_ways = Zone(
-            "square",
-            "FEPOLYGON",
-            data={"x": np.array([0.0, 2, 1, 0]), "y": np.array([0.0, 0, 1, 1])},
-            face_nodes=[0, 1, 2, 1, 2, 3, 0, 3],
-            face_left_elements=[0, -1, 0, -1],
-            face_right_elements=[-1, 0, -1, 0],
+    def test_concave_polygons(self) -> None:
+        """A concave polygonal cell is covered exactly, never beyond its edges.
+
+        Demonstrates:
+        - Edges chain into the cell's outline whichever way each runs
+        - Nodal contours triangulate it by ear clipping
+        """
+        from tecio.plotting._cells import polygon_loops, triangles
+
+        x = np.array([0.0, 3, 3, 2, 2, 1, 1, 0])
+        y = np.array([0.0, 0, 3, 3, 1, 1, 3, 3])
+        edges = np.column_stack([np.arange(8), (np.arange(8) + 1) % 8])
+        edges[1::2] = edges[1::2, ::-1]  # every other edge stored backwards
+        left = np.where(np.arange(8) % 2, -1, 0)
+        u = Dataset()
+        u.create_poly_zone(
+            title="U",
+            zone_type="FEPOLYGON",
+            data={"x": x, "y": y, "p": x + y},
+            face_nodes=edges.ravel(),
+            face_left_elements=left,
+            face_right_elements=np.where(left < 0, 0, -1),
         )
-        points = np.column_stack([mixed_ways["x"], mixed_ways["y"]])
-        np.testing.assert_allclose(centers(mixed_ways, points), [[0.75, 0.5]])
+        u.set_grid(x="x", y="y")
+        zone = u.zones[0]
+        blocks = polygon_loops(zone)
+        assert len(blocks) == 1 and blocks[0][0].shape == (1, 8)
+        points = np.column_stack([x, y])
+        tri, cell = triangles(blocks, points)
+        a, b, c = points[tri[:, 0]], points[tri[:, 1]], points[tri[:, 2]]
+        ab, ac = b - a, c - a
+        area = 0.5 * np.abs(ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]).sum()
+        assert area == pytest.approx(7.0) and len(tri) == 6 and (cell == 0).all()
+        u.plot.contour("p")
+
+    def test_blank_polygons(self) -> None:
+        """A nodal blank hides polygonal cells, other variables are not touched.
+
+        Demonstrates:
+        - A cell-centered contour of a polygonal zone that also has nodal data
+        """
+        from matplotlib.collections import PolyCollection
+
+        two = Dataset()
+        two.create_poly_zone(
+            title="two",
+            zone_type="FEPOLYGON",
+            data={
+                "x": np.array([0.0, 1, 2, 2, 1, 0]),
+                "y": np.array([0.0, 0, 0, 1, 1, 1]),
+                "p": np.arange(6.0),
+                "c": np.array([1.0, 2.0]),
+            },
+            locations={"c": "cell_centered"},
+            face_nodes=[0, 1, 1, 4, 4, 5, 5, 0, 1, 2, 2, 3, 3, 4],
+            face_left_elements=[0, 0, 0, 0, 1, 1, 1],
+            face_right_elements=[-1, 1, -1, -1, -1, -1, -1],
+        )
+        two.set_grid(x="x", y="y")
+        for blank in (var("x") > 1.5, var("c") > 1.5):
+            ax = two.plot.contour("c", blank=blank)
+            shown = _artists(ax, PolyCollection)[0].get_array()
+            np.testing.assert_array_equal(shown, [1.0])
+        two.plot.contour("p", blank=var("x") > 1.5)
+
+    def test_color_limits(self) -> None:
+        """Given limits bound the colors exactly, wrong ones raise.
+
+        Demonstrates:
+        - Without limits the bands round outwards to nice values
+        - The color range follows the cells shown, not those blanked
+        """
+        ds = _annulus()
+        ax = ds.plot.contour("p", vmin=0.13, vmax=2.17, levels=4)
+        assert ax.figure.axes[1].get_ylim() == pytest.approx((0.13, 2.17))
+        for vmin, vmax in ((2.0, 1.0), (0.0, np.inf)):
+            with pytest.raises(ValueError, match="color limits"):
+                ds.plot.contour("p", vmin=vmin, vmax=vmax)
+        fe = ds.to_fe()
+        ax = fe.plot.contour("c", blank=var("x") < 0)
+        low, _ = ax.figure.axes[1].get_ylim()
+        assert low >= -0.5  # the cells at x < 0, down to -2, are hidden
 
     def test_mistakes_and_warnings(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A grid of one variable, a volume in 2-D, 2-D axes for a 3-D grid.

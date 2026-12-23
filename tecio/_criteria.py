@@ -21,10 +21,13 @@ from ._variable import as_value_location
 if TYPE_CHECKING:
     from ._zone import Zone
 
-__all__ = ["Criterion", "Var", "cell_mask", "var"]
+__all__ = ["ANYWHERE", "Criterion", "Var", "cell_mask", "face_nodes", "var"]
 
 Mask = npt.NDArray[np.bool_]
 CellRule = Literal["all", "any"]
+#: Location of a result that is the same everywhere, from a passive variable: a
+#: 0-d mask that fits either location
+ANYWHERE = None
 
 _COMPARISONS: dict[str, Callable[[Any, Any], Any]] = {
     "<": operator.lt,
@@ -173,8 +176,6 @@ class Criterion:
             ValueError: If two variables compared are at different locations, a
                 nodal result is asked of a cell-centered one, or *cells* is not
                 ``"all"`` or ``"any"``.
-            NotImplementedError: If a nodal result must become a cell result in a
-                polyhedral or polygonal zone.
 
         Example:
             >>> crit = tecio.var("Mach") > 1.2
@@ -184,6 +185,12 @@ class Criterion:
             raise ValueError(f"cells is 'all' or 'any', got {cells!r}.")
         values, at = self._evaluate(zone, cells)
         target = None if location is None else as_value_location(location)
+        if at is ANYWHERE:
+            # Passive everywhere it looks: the same value at every node or cell
+            shape = (
+                zone.cell_shape if target is ValueLocation.CELL_CENTERED else zone.shape
+            )
+            return np.full(shape, bool(values))
         if target is None or target is at:
             return values
         if target is ValueLocation.NODAL:
@@ -193,7 +200,14 @@ class Criterion:
             )
         return cell_mask(zone, values, cells)
 
-    def _evaluate(self, zone: Zone, cells: CellRule) -> tuple[Mask, ValueLocation]:
+    def _evaluate(
+        self, zone: Zone, cells: CellRule
+    ) -> tuple[Mask, ValueLocation | None]:
+        """Return the result in *zone* and its location.
+
+        The location is :data:`ANYWHERE` for a 0-d result that is the same at every
+        node and cell, as a comparison of a passive variable is.
+        """
         raise NotImplementedError  # pragma: no cover
 
 
@@ -209,12 +223,16 @@ class _Compare(Criterion):
         right = self.right.name if isinstance(self.right, Var) else repr(self.right)
         return f"({self.left.name} {self.op} {right})"
 
-    def _evaluate(self, zone: Zone, cells: CellRule) -> tuple[Mask, ValueLocation]:
+    def _evaluate(
+        self, zone: Zone, cells: CellRule
+    ) -> tuple[Mask, ValueLocation | None]:
         left, at = _values(zone, self.left.name)
         right: Any = self.right
         if isinstance(right, Var):
             right, right_at = _values(zone, right.name)
-            if right_at is not at:
+            if at is ANYWHERE:
+                at = right_at
+            elif right_at is not ANYWHERE and right_at is not at:
                 raise ValueError(
                     f"{self!r} compares a {at.name.lower()} variable with a "
                     f"{right_at.name.lower()} one in zone {zone.title!r}. Make a "
@@ -237,11 +255,15 @@ class _Combine(Criterion):
     def __repr__(self) -> str:
         return f"({self.left!r} {self.op} {self.right!r})"
 
-    def _evaluate(self, zone: Zone, cells: CellRule) -> tuple[Mask, ValueLocation]:
+    def _evaluate(
+        self, zone: Zone, cells: CellRule
+    ) -> tuple[Mask, ValueLocation | None]:
         left, left_at = self.left._evaluate(zone, cells)
         right, right_at = self.right._evaluate(zone, cells)
         at = left_at
-        if left_at is not right_at:
+        if ANYWHERE in (left_at, right_at):
+            at = right_at if left_at is ANYWHERE else left_at  # 0-d broadcasts
+        elif left_at is not right_at:
             at = ValueLocation.CELL_CENTERED
             if left_at is ValueLocation.NODAL:
                 left = cell_mask(zone, left, cells)
@@ -260,27 +282,29 @@ class _Not(Criterion):
     def __repr__(self) -> str:
         return f"~{self.inner!r}"
 
-    def _evaluate(self, zone: Zone, cells: CellRule) -> tuple[Mask, ValueLocation]:
+    def _evaluate(
+        self, zone: Zone, cells: CellRule
+    ) -> tuple[Mask, ValueLocation | None]:
         # A cell is not all true when any is false: the rule flips, as De Morgan
         values, at = self.inner._evaluate(zone, "any" if cells == "all" else "all")
         return ~values, at
 
 
-def _values(zone: Zone, name: str) -> tuple[npt.NDArray[Any], ValueLocation]:
-    """Return the values of variable *name* in *zone*, ``nan`` if it is passive.
+def _values(zone: Zone, name: str) -> tuple[npt.NDArray[Any], ValueLocation | None]:
+    """Return the values of variable *name* in *zone* and their location.
+
+    A passive variable is a 0-d ``nan`` at :data:`ANYWHERE`: it has no location of
+    its own, so it takes that of what it is compared or combined with.
 
     Raises:
         KeyError: If the zone has no variable *name*.
     """
     if name not in zone:
         raise KeyError(f"Zone {zone.title!r} has no variable {name!r}.")
-    variable = zone.variables[name]
-    at = variable.value_location
     values = zone.get_array(name)
     if values is None:
-        shape = zone.shape if at is ValueLocation.NODAL else zone.cell_shape
-        return np.full(shape, np.nan), at
-    return np.asarray(values), at
+        return np.asarray(np.nan), ANYWHERE
+    return np.asarray(values), zone.variables[name].value_location
 
 
 def cell_mask(zone: Zone, nodal: Mask, cells: CellRule = "all") -> Mask:
@@ -290,7 +314,6 @@ def cell_mask(zone: Zone, nodal: Mask, cells: CellRule = "all") -> Mask:
     (``"any"``).
 
     Raises:
-        NotImplementedError: For a polyhedral or polygonal zone.
         ValueError: If a classic FE zone has no node map yet.
     """
     reduce = np.logical_and if cells == "all" else np.logical_or
@@ -310,10 +333,7 @@ def cell_mask(zone: Zone, nodal: Mask, cells: CellRule = "all") -> Mask:
             return np.zeros(0, dtype=bool)
         return np.concatenate([_reduce_rows(nodal[m], cells) for m in maps])
     if zone_type in (ZoneType.FEPOLYGON, ZoneType.FEPOLYHEDRON):
-        raise NotImplementedError(
-            f"The cells of {zone_type.name} zone {zone.title!r} cannot be told from "
-            "a nodal criterion yet, use cell-centered variables."
-        )
+        return _poly_cell_mask(zone, np.asarray(nodal, dtype=bool), cells)
     node_map = zone.node_map
     if node_map is None:
         raise ValueError(f"Zone {zone.title!r} has no node map yet.")
@@ -323,3 +343,31 @@ def cell_mask(zone: Zone, nodal: Mask, cells: CellRule = "all") -> Mask:
 def _reduce_rows(corners: Mask, cells: CellRule) -> Mask:
     """Return whether all or any of the entries of each row of *corners* is true."""
     return np.asarray(corners.all(axis=1) if cells == "all" else corners.any(axis=1))
+
+
+def face_nodes(zone: Zone) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """Return the nodes of the faces of a polygonal or polyhedral zone.
+
+    Returns:
+        The nodes of all faces, one after the other, and the node count of each.
+    """
+    nodes = np.asarray(zone.face_nodes, dtype=np.int64)
+    counts = zone.face_node_counts
+    if counts is None:  # polygon edges have 2 nodes
+        return nodes, np.full(len(nodes) // 2, 2, dtype=np.int64)
+    return nodes, np.asarray(counts, dtype=np.int64)
+
+
+def _poly_cell_mask(zone: Zone, nodal: Mask, cells: CellRule) -> Mask:
+    """Return the cell mask of a polygonal or polyhedral zone, by its faces' nodes."""
+    nodes, counts = face_nodes(zone)
+    starts = np.concatenate([[0], np.cumsum(counts)[:-1]]).astype(np.int64)
+    every = cells == "all"
+    reduce = np.logical_and if every else np.logical_or
+    faces = reduce.reduceat(nodal[nodes], starts) if len(nodes) else np.zeros(0, bool)
+    result = np.full(zone.num_elements, every)
+    for side in (zone.face_left_elements, zone.face_right_elements):
+        elements = np.asarray(side, dtype=np.int64)
+        valid = elements >= 0  # negative: no cell, or a cell of another zone
+        reduce.at(result, elements[valid], faces[valid])
+    return result

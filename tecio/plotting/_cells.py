@@ -7,13 +7,13 @@ outer faces of volume zones. Corners index the nodes of the zone.
 
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import numpy.typing as npt
 
 from .._constants import FeCellShape, ZoneType
-from .._elements import faces_by_element
 
 if TYPE_CHECKING:
     from .._zone import Zone
@@ -22,9 +22,9 @@ __all__ = [
     "Blocks",
     "block_edges",
     "cell_blocks",
-    "centers",
     "outer_faces",
     "polygon_edges",
+    "polygon_loops",
     "triangles",
 ]
 
@@ -96,14 +96,14 @@ def _sections(zone: Zone) -> list[tuple[FeCellShape, npt.NDArray[np.int64], int]
 def cell_blocks(zone: Zone) -> Blocks:
     """Return the cells of a line or surface zone as polygons.
 
-    Line cells are segments, surface cells their corner loops. A polygonal zone
-    has no corner loops, see :func:`polygon_fans`.
+    Line cells are segments, surface cells their corner loops, see
+    :func:`polygon_loops` for a polygonal zone.
 
     Raises:
         ValueError: If the zone has no connectivity yet.
     """
     if zone.zone_type is ZoneType.FEPOLYGON:
-        return polygon_fans(zone)
+        return polygon_loops(zone)
     return [
         (node_map, np.arange(first, first + len(node_map), dtype=np.int64))
         for _, node_map, first in _sections(zone)
@@ -159,24 +159,35 @@ def outer_faces(zone: Zone) -> Blocks:
 def _ordered_outer_faces(zone: Zone) -> Blocks:
     """Return the six I, J, K boundary planes of an ordered volume as quadrilaterals.
 
-    Built from the planes alone, so the cost follows the surface, not the volume.
+    Node and cell numbers are computed for the planes alone, from the dimensions
+    and the strides of Fortran order, so the cost follows the surface.
     """
     dims = zone.dimensions
-    nodes = np.arange(int(np.prod(dims)), dtype=np.int64).reshape(dims, order="F")
     cell_dims = tuple(n - 1 for n in dims)
-    cells = np.arange(int(np.prod(cell_dims)), dtype=np.int64).reshape(
-        cell_dims, order="F"
-    )
+    stride = (1, dims[0], dims[0] * dims[1])
+    cell_stride = (1, cell_dims[0], cell_dims[0] * cell_dims[1])
     corners, owners = [], []
     for axis in range(3):
-        for side in (0, -1):
-            plane = np.take(nodes, side, axis=axis)
-            quads = np.stack(
-                [plane[:-1, :-1], plane[1:, :-1], plane[1:, 1:], plane[:-1, 1:]],
-                axis=-1,
+        u, v = (b for b in range(3) if b != axis)
+        iu, iv = np.meshgrid(
+            np.arange(cell_dims[u], dtype=np.int64),
+            np.arange(cell_dims[v], dtype=np.int64),
+            indexing="ij",
+        )
+        iu, iv = iu.ravel(order="F"), iv.ravel(order="F")
+        for node, cell in ((0, 0), (dims[axis] - 1, cell_dims[axis] - 1)):
+            base = node * stride[axis] + iu * stride[u] + iv * stride[v]
+            corners.append(
+                np.column_stack([
+                    base,
+                    base + stride[u],
+                    base + stride[u] + stride[v],
+                    base + stride[v],
+                ])
             )
-            corners.append(quads.reshape(-1, 4))
-            owners.append(np.take(cells, side, axis=axis).reshape(-1))
+            owners.append(
+                cell * cell_stride[axis] + iu * cell_stride[u] + iv * cell_stride[v]
+            )
     return [(np.concatenate(corners), np.concatenate(owners))]
 
 
@@ -230,52 +241,82 @@ def polygon_edges(
     return nodes[near]
 
 
-def polygon_fans(zone: Zone) -> Blocks:
-    """Return a polygonal zone's cells as triangles to a node at each cell center.
+def polygon_loops(zone: Zone) -> Blocks:
+    """Return the cells of a polygonal zone as loops of corners, by corner count.
 
-    The third corner of each triangle, ``num_nodes + cell``, is the center of its
-    cell, see :func:`centers`.
+    Each cell's edges are chained into one loop: an edge of the cell on its left
+    runs as stored, one with the cell on its right runs backwards. Cells whose
+    edges do not make one closed loop are left out with a warning.
     """
-    nodes = np.asarray(zone.face_nodes, dtype=np.int64).reshape(-1, 2)
+    pairs = np.asarray(zone.face_nodes, dtype=np.int64).reshape(-1, 2)
     left = np.asarray(zone.face_left_elements, dtype=np.int64)
     right = np.asarray(zone.face_right_elements, dtype=np.int64)
-    fans, cells = [], []
-    for element in (left, right):
-        valid = element >= 0
-        fans.append(np.column_stack([nodes[valid], zone.num_nodes + element[valid]]))
-        cells.append(element[valid])
-    return [(np.concatenate(fans), np.concatenate(cells))]
+    on_left, on_right = left >= 0, right >= 0
+    cell = np.concatenate([left[on_left], right[on_right]])
+    start = np.concatenate([pairs[on_left, 0], pairs[on_right, 1]])
+    end = np.concatenate([pairs[on_left, 1], pairs[on_right, 0]])
+    if not len(cell):
+        return []
+    order = np.lexsort((start, cell))
+    cell, start, end = cell[order], start[order], end[order]
+    span = np.int64(max(zone.num_nodes, 1))
+    key = cell * span + start
+    # The edge that goes on from where each edge ends, in the same cell
+    wanted = cell * span + end
+    following = np.minimum(np.searchsorted(key, wanted), len(key) - 1)
+    chained = key[following] == wanted
+    counts = np.bincount(cell, minlength=zone.num_elements)
+    first = np.concatenate([[0], np.cumsum(counts)[:-1]])
+    broken = np.zeros(zone.num_elements, dtype=bool)
+    broken[cell[~chained]] = True
+    broken[cell[1:][np.diff(key) == 0]] = True  # a corner where two edges start
+    blocks: Blocks = []
+    for k in np.unique(counts[counts >= 3]):
+        cells = np.flatnonzero((counts == k) & ~broken)
+        at = first[cells]
+        corners = np.empty((len(cells), k), dtype=np.int64)
+        for step in range(k):
+            corners[:, step] = start[at]
+            at = following[at]
+        closed = at == first[cells]  # back at the start after k edges: one loop
+        broken[cells[~closed]] = True
+        if closed.any():
+            blocks.append((corners[closed], cells[closed]))
+    lost = int((broken & (counts > 0)).sum() + ((counts > 0) & (counts < 3)).sum())
+    if lost:
+        warnings.warn(
+            f"{lost} cells of polygonal zone {zone.title!r} are not one closed loop "
+            "of edges and are not drawn.",
+            stacklevel=2,
+        )
+    return blocks
 
 
-def centers(zone: Zone, values: npt.NDArray[Any]) -> npt.NDArray[Any]:
-    """Return the mean of the nodal *values* ``(n, d)`` over each polygonal cell."""
-    offsets, faces = faces_by_element(
-        np.asarray(zone.face_left_elements),
-        np.asarray(zone.face_right_elements),
-        zone.num_elements,
-    )
-    # Both ends of every edge: each corner counts twice, whichever way edges run
-    ends = np.asarray(zone.face_nodes, dtype=np.int64).reshape(-1, 2)[faces]
-    cell = np.repeat(np.arange(zone.num_elements), np.diff(offsets))
-    total = np.zeros((zone.num_elements, values.shape[1]))
-    np.add.at(total, cell, values[ends[:, 0]] + values[ends[:, 1]])
-    return total / np.maximum(2 * np.diff(offsets), 1)[:, None]
+def triangles(
+    blocks: Blocks, points: npt.NDArray[np.floating]
+) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """Return the polygons of *blocks* as triangles inside them, in the x-y plane.
 
-
-def triangles(blocks: Blocks) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
-    """Return the polygons of *blocks* as triangles, fanned from their first corner.
-
-    Triangles with a repeated corner, from cells that repeat nodes, are left out.
+    Convex polygons are fanned from their first corner, others are cut by ear
+    clipping, so a concave cell is covered exactly. Triangles with a repeated
+    corner, from cells that repeat nodes, are left out.
 
     Returns:
         The triangles ``(t, 3)`` and the cell of each.
     """
     out, cells = [], []
+    xy = points[:, :2]
     for corners, owner in blocks:
         k = corners.shape[1]
+        convex = np.ones(len(corners), dtype=bool) if k == 3 else _convex(xy[corners])
+        fan = corners[convex]
         for a in range(1, k - 1):
-            out.append(corners[:, (0, a, a + 1)])
-            cells.append(owner)
+            out.append(fan[:, (0, a, a + 1)])
+            cells.append(owner[convex])
+        for loop, cell in zip(corners[~convex], owner[~convex], strict=True):
+            clipped = _ear_clip(xy[loop], loop)
+            out.append(clipped)
+            cells.append(np.full(len(clipped), cell, dtype=np.int64))
     if not out:
         return np.zeros((0, 3), np.int64), np.zeros(0, np.int64)
     tri = np.concatenate(out)
@@ -284,3 +325,70 @@ def triangles(blocks: Blocks) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int
         (tri[:, 0] != tri[:, 1]) & (tri[:, 1] != tri[:, 2]) & (tri[:, 0] != tri[:, 2])
     )
     return tri[real], cell[real]
+
+
+def _turns(xy: npt.NDArray[np.floating]) -> npt.NDArray[np.floating]:
+    """Return the turn at each corner of polygons ``(m, k, 2)``, positive one way."""
+    before = xy - np.roll(xy, 1, axis=1)
+    after = np.roll(xy, -1, axis=1) - xy
+    return before[..., 0] * after[..., 1] - before[..., 1] * after[..., 0]
+
+
+def _convex(xy: npt.NDArray[np.floating]) -> npt.NDArray[np.bool_]:
+    """Return whether each polygon of ``(m, k, 2)`` turns one way at every corner.
+
+    Straight corners, as at a repeated node, count as either way.
+    """
+    turns = _turns(xy)
+    scale = np.abs(turns).max(axis=1, keepdims=True) * 1e-12
+    return np.asarray(~((turns > scale).any(axis=1) & (turns < -scale).any(axis=1)))
+
+
+def _ear_clip(
+    xy: npt.NDArray[np.floating], loop: npt.NDArray[np.int64]
+) -> npt.NDArray[np.int64]:
+    """Return a simple polygon *loop* with corners *xy* ``(k, 2)`` as triangles."""
+    x, y = xy[:, 0], xy[:, 1]
+    sense = np.sign(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)) or 1.0
+    left = list(range(len(loop)))
+    out = []
+    while len(left) > 3:
+        for i in range(len(left)):
+            a, b, c = left[i - 1], left[i], left[(i + 1) % len(left)]
+            turn = (xy[b, 0] - xy[a, 0]) * (xy[c, 1] - xy[b, 1]) - (
+                xy[b, 1] - xy[a, 1]
+            ) * (xy[c, 0] - xy[b, 0])
+            if turn * sense <= 0:
+                continue  # a reflex corner is no ear
+            others = [j for j in left if j not in (a, b, c)]
+            if others and _inside(xy[others], xy[a], xy[b], xy[c]).any():
+                continue
+            out.append((loop[a], loop[b], loop[c]))
+            del left[i]
+            break
+        else:  # no ear: not a simple polygon, fan what is left
+            out.extend(
+                (loop[left[0]], loop[p], loop[q])
+                for p, q in zip(left[1:-1], left[2:], strict=True)
+            )
+            left = []
+    if len(left) == 3:
+        out.append(tuple(loop[left]))
+    return np.asarray(out, dtype=np.int64).reshape(-1, 3)
+
+
+def _inside(
+    p: npt.NDArray[np.floating],
+    a: npt.NDArray[np.floating],
+    b: npt.NDArray[np.floating],
+    c: npt.NDArray[np.floating],
+) -> npt.NDArray[np.bool_]:
+    """Return whether points *p* ``(n, 2)`` are in triangle *a*, *b*, *c* or on it."""
+
+    def side(u: Any, v: Any) -> Any:
+        return (v[0] - u[0]) * (p[:, 1] - u[1]) - (v[1] - u[1]) * (p[:, 0] - u[0])
+
+    d1, d2, d3 = side(a, b), side(b, c), side(c, a)
+    negative = (d1 < 0) | (d2 < 0) | (d3 < 0)
+    positive = (d1 > 0) | (d2 > 0) | (d3 > 0)
+    return ~(negative & positive)
