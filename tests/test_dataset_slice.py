@@ -612,6 +612,27 @@ class TestCorrespondence:
         values = sorted(np.unique(np.asarray(z["p"])).tolist() for z in history.zones)
         assert values == [[100.0], [200.0]]
 
+    @pytest.mark.parametrize("group", ["zone", "all", "region"])
+    def test_strand_per_sample(self, group: str) -> None:
+        """Samples written each as their own strand stack with ``group="mesh"``.
+
+        The strand numbers differ, but the cuts are the same: the slices stack.
+        """
+        ds = Dataset()
+        for n, t in enumerate((0.0, 1.0, 2.0)):
+            x, y = np.meshgrid(
+                np.linspace(0, 1, 5), np.linspace(0, 1, 3), indexing="ij"
+            )
+            ds.create_ordered_zone(
+                data={"x": x, "y": y, "p": x + t}, solution_time=t, strand_id=n + 1
+            )
+        ds.set_grid("x", "y")
+        out = ds.to_fe().slice(x=0.6, group=group)
+        history = out.stack_time(group="mesh")
+        assert history.zones[0].dimensions == (3, 3, 1)
+        _, p = out.time_series("p", group="mesh")
+        np.testing.assert_allclose(p[0], [0.6, 1.6, 2.6])
+
     def test_moving_cut_not_stacked(self) -> None:
         """A cut through other cells at another time does not stack.
 
@@ -733,6 +754,27 @@ class TestSurfaceLines:
         (zone,) = ds.slice_line((0.0, 0.5, 0.0), (2.0, 0.5, 0.0)).zones
         np.testing.assert_allclose(zone["x"], np.linspace(0, 2, 9))
         _assert_linear(ds.slice_line((0.0, 0.5, 0.0), (2.0, 0.5, 0.0)))
+
+    def test_single_precision_wall(self) -> None:
+        """A float32 wall at y 0.07, which float32 holds only to 3e-10, is found."""
+        x, z = np.meshgrid(
+            np.linspace(0.2, 0.47, 28), np.linspace(0, 0.003, 7), indexing="ij"
+        )
+        y = np.full_like(x, 0.07)
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={
+                "x": x.astype(np.float32),
+                "y": y.astype(np.float32),
+                "z": z.astype(np.float32),
+                "f": _linear(x, y, z).astype(np.float32),
+            }
+        )
+        ds.set_grid("x", "y", "z")
+        (zone,) = ds.slice_line((0.25, 0.07, 0.001), (0.45, 0.07, 0.001)).zones
+        np.testing.assert_allclose(
+            np.asarray(zone["x"])[[0, -1]], [0.25, 0.45], rtol=1e-6
+        )
 
     def test_tilted_wall(self) -> None:
         """A line on a tilted surface, its planes holding it to rounding only."""

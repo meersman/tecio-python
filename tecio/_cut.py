@@ -94,14 +94,36 @@ class Source:
     dimension: int  # cell dimension
     dims: tuple[int, ...] | None = None  # natural dimensions of an ordered zone
     num_nodes: int = 0
-    _span: float | None = None
+    _extent: tuple[float, float] | None = None
+
+    def _measure(self) -> tuple[float, float]:
+        """Return the largest extent of the nodes, and how far from a plane is on it.
+
+        The tolerance is a little of the extent, or the rounding of the grid's
+        precision at its coordinates, whichever is larger: a float32 wall at
+        y = 0.07 is 3e-10 off that plane.
+        """
+        if self._extent is None:
+            span, tolerance = 0.0, 0.0
+            for g in self.grid:
+                low, high = float(np.min(g)), float(np.max(g))
+                span = max(span, high - low)
+                if np.issubdtype(g.dtype, np.floating):
+                    rounding = 4.0 * float(np.finfo(g.dtype).eps)
+                    tolerance = max(tolerance, rounding * max(abs(low), abs(high)))
+            span = span or 1.0
+            self._extent = (span, max(_COINCIDENT * span, tolerance))
+        return self._extent
 
     @property
     def span(self) -> float:
         """The largest extent of the nodes along a grid variable, 1 for a point."""
-        if self._span is None:
-            self._span = max(float(np.ptp(g)) for g in self.grid) or 1.0
-        return self._span
+        return self._measure()[0]
+
+    @property
+    def tolerance(self) -> float:
+        """How far from a plane a node may be and still be on it."""
+        return self._measure()[1]
 
     @property
     def is_poly(self) -> bool:
@@ -290,6 +312,7 @@ class Piece:
     dims: tuple[int, ...] | None = None
     polygons: bool = False  # from polyhedra, kept as polygons
     digest: str = ""  # which edges and cells the points and cells come from
+    tolerance: float = 0.0  # how far from a plane a point may be and be on it
 
     def __post_init__(self) -> None:
         self.weights = clean(self.weights)
@@ -303,12 +326,13 @@ class Piece:
                 parts += [corners, owners]
             self.digest = digest(*parts)
 
-    @property
-    def span(self) -> float:
-        """The largest extent of the points along a coordinate, 1 for one point."""
-        if not len(self.coords):
-            return 1.0
-        return float(np.ptp(self.coords, axis=0).max()) or 1.0
+    def on_plane(self) -> float:
+        """Return how far from a plane a point may be and be on it.
+
+        That of the zone it is cut from, at least a little of its own extent.
+        """
+        span = float(np.ptp(self.coords, axis=0).max()) if len(self.coords) else 0.0
+        return max(self.tolerance, _COINCIDENT * (span or 1.0))
 
     @property
     def num_points(self) -> int:
@@ -444,10 +468,10 @@ WITHIN = Within()
 _COINCIDENT = 1e-9  # of the extent, the distance from a plane that is on it
 
 
-def _within(f: FloatArray, normal: Sequence[float], span: float) -> bool:
-    """Return whether every node is on the plane, to a tolerance of the extent."""
+def _within(f: FloatArray, normal: Sequence[float], tolerance: float) -> bool:
+    """Return whether every node is within *tolerance* of the plane."""
     scale = float(np.linalg.norm(np.asarray(normal, dtype=np.float64)))
-    return not len(f) or float(np.abs(f).max()) <= _COINCIDENT * span * scale
+    return not len(f) or float(np.abs(f).max()) <= tolerance * scale
 
 
 def cut_source(
@@ -463,7 +487,7 @@ def cut_source(
         the zone lies in the plane.
     """
     f = src.plane(normal, offset)
-    if src.dimension < 3 and _within(f, normal, src.span):
+    if src.dimension < 3 and _within(f, normal, src.tolerance):
         return WITHIN
     f = _sided(f)
     positive = f >= 0.0
@@ -473,13 +497,16 @@ def cut_source(
         fast = ordered_cut(src.dims, f)
         if fast is not None:
             weights, dims, axis = fast
-            return _ordered_piece(
-                weights,
-                _apply(weights, src, None),
-                dims,
-                digest("ordered", src.dims, axis),
+            return _carry(
+                _ordered_piece(
+                    weights,
+                    _apply(weights, src, None),
+                    dims,
+                    digest("ordered", src.dims, axis),
+                ),
+                src.tolerance,
             )
-    return _cut(src, None, None, f, src.num_nodes)
+    return _carry(_cut(src, None, None, f, src.num_nodes), src.tolerance)
 
 
 def cut_piece(
@@ -494,23 +521,36 @@ def cut_piece(
         piece lies in the plane.
     """
     f = piece.coords @ np.asarray(normal, dtype=np.float64) + float(offset)
-    if _within(f, normal, piece.span):
+    tolerance = piece.on_plane()
+    if _within(f, normal, tolerance):
         return WITHIN
     if piece.dimension == 0:
         scale = float(np.linalg.norm(np.asarray(normal, dtype=np.float64)))
-        return _keep_points(piece, np.abs(f) <= _COINCIDENT * piece.span * scale)
+        return _keep_points(piece, np.abs(f) <= tolerance * scale)
     f = _sided(f)
     if piece.dims is not None and piece.dimension > 0:
         fast = ordered_cut(piece.dims, f)
         if fast is not None:
             weights, dims, axis = fast
-            return _ordered_piece(
-                weights @ piece.weights,
-                weights @ piece.coords,
-                dims,
-                digest(piece.digest, "ordered", piece.dims, axis),
+            return _carry(
+                _ordered_piece(
+                    weights @ piece.weights,
+                    weights @ piece.coords,
+                    dims,
+                    digest(piece.digest, "ordered", piece.dims, axis),
+                ),
+                piece.tolerance,
             )
-    return _cut(None, piece, piece.fe_cells(), f, piece.num_points)
+    return _carry(
+        _cut(None, piece, piece.fe_cells(), f, piece.num_points), piece.tolerance
+    )
+
+
+def _carry(piece: Piece | None, tolerance: float) -> Piece | None:
+    """Return *piece* holding the tolerance of what it was cut from."""
+    if piece is not None:
+        piece.tolerance = tolerance
+    return piece
 
 
 def _keep_points(piece: Piece, keep: npt.NDArray[np.bool_]) -> Piece | None:
@@ -522,7 +562,7 @@ def _keep_points(piece: Piece, keep: npt.NDArray[np.bool_]) -> Piece | None:
             kept.append((corners[mask], owners[mask]))
     if not kept:
         return None
-    return Piece(piece.weights, piece.coords, 0, kept)
+    return Piece(piece.weights, piece.coords, 0, kept, tolerance=piece.tolerance)
 
 
 def _sided(f: FloatArray) -> FloatArray:
@@ -1033,7 +1073,7 @@ def clip_lines(piece: Piece, normal: Sequence[float], offset: float) -> Piece | 
     segments, owners = _drop_zero_length(segments, owners)
     if not len(segments):
         return None
-    return Piece(weights, coords, 1, [(segments, owners)])
+    return Piece(weights, coords, 1, [(segments, owners)], tolerance=piece.tolerance)
 
 
 # ======================================================================================

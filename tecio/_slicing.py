@@ -225,7 +225,7 @@ def slice_dataset(
                     label += f", region {region + 1}"
                 static = time is None
                 strand = 0 if static else strands.of((number, name), 1)
-                aux = {"Slice": cut.label, CELLS_AUX: _digest(members, group, name)}
+                aux = {"Slice": cut.label, CELLS_AUX: _digest(members, group, region)}
                 out.add_zone(
                     _zone(
                         label,
@@ -273,11 +273,16 @@ def _rank_regions(
     return out
 
 
-def _digest(members: Sequence[Member], group: str, name: Any) -> str:
-    """Return the digest of an output zone: its zones, their cuts, its region."""
-    parts: list[Any] = [group, name]
+def _digest(members: Sequence[Member], group: str, rank: int) -> str:
+    """Return the digest of an output zone: the cuts of its zones, and its rank.
+
+    The members are in strand order, so their positions say which zone is
+    which. Their strand numbers stay out: a file writing each sample as its own
+    strand has the same cuts under other numbers.
+    """
+    parts: list[Any] = [group, rank, len(members)]
     for member in members:
-        parts += [member.identity, member.piece.digest]
+        parts.append(member.piece.digest)
     return _cut.digest(*parts)
 
 
