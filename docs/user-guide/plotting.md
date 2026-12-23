@@ -130,8 +130,14 @@ but the last and give that one the axes to stand beside.
 fig, axes = plt.subplots(len(times), 1, sharex=True)
 for ax, time in zip(axes, times):
     last = ax is axes[-1]
-    ds.plot.contour("u", solution_time=time, ax=ax, vmin=-0.01, vmax=0.01,
-                    colorbar=axes if last else False)
+    ds.plot.contour(
+        "u",
+        solution_time=time,
+        ax=ax,
+        vmin=-0.01,
+        vmax=0.01,
+        colorbar=axes if last else False,
+    )
 ```
 
 matplotlib's 3-D axes sort the polygons but do not hide those behind others, so
