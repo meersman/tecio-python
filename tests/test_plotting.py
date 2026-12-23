@@ -680,6 +680,32 @@ class TestFields:
         assert bar.get_position().x0 > max(top.x1, bottom.x1)
         assert bar.get_position().height > top.height  # spans both rows
 
+    def test_shared_colors(self) -> None:
+        """Plots with the same levels color a value alike, whatever else they show.
+
+        Demonstrates:
+        - Values past ``vmin`` and ``vmax`` in one plot only change the arrows of
+          its color bar, not the colors of the values inside the limits
+        """
+
+        def plot(values: np.ndarray, ax: object) -> object:
+            i, j = np.meshgrid(np.arange(4.0), np.arange(3.0), indexing="ij")
+            ds = Dataset()
+            ds.create_ordered_zone(data={"x": i, "y": j, "f": values})
+            ds.set_grid("x", "y")
+            ds.plot.contour("f", ax=ax, vmin=0.0, vmax=1.0, levels=4)
+            return next(c for c in ax.collections if c.norm is not None)
+
+        inside = np.full((4, 3), 0.25)
+        inside[0, 0], inside[-1, -1] = 0.0, 1.0
+        outside = inside.copy()
+        outside[0, 0], outside[-1, -1] = -1.0, 2.0
+        fig, (left, right) = plt.subplots(1, 2)
+        a, b = plot(inside, left), plot(outside, right)
+        assert a.cmap(a.norm(0.25)) == b.cmap(b.norm(0.25))  # type: ignore[attr-defined]
+        bars = [ax for ax in fig.axes if ax not in (left, right)]
+        assert [ax._colorbar.extend for ax in bars] == ["neither", "both"]
+
     def test_structured_and_unstructured(self) -> None:
         """Ordered zones contour on their grid, FE zones on triangles.
 

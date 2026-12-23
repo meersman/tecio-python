@@ -4585,13 +4585,27 @@ class Dataset:
         return picked
 
     def time_series(
-        self, variable: str | int, zones: ZoneKeys = None
+        self, variable: str | int, zones: ZoneKeys = None, *, group: str = "strand"
     ) -> tuple[npt.NDArray[np.float64], npt.NDArray[Any]]:
         """Return the values of *variable* in a time series of zones, time last.
 
-        The zones are sorted by solution time and must have the same shape. They
-        must be one series: one strand, or, when every strand holds one zone, as in
-        files that write each sample as its own strand, zones of one mesh.
+        A time series is a list of zones with the same cells at different times. By
+        default each strand is a series. Files that write each sample as its own
+        strand are combined with *group*: ``"mesh"`` makes a series of the zones of
+        one type and size, ``"all"`` a series of all the zones given. Zones of other
+        strands are never combined unless *group* says so, since zones of the same
+        size need not be the same region.
+
+        However they are grouped, the zones of a series must match: one zone type,
+        the same dimensions or numbers of nodes and cells, the same connectivity in
+        the same order, and each variable passive in all or none of them, in one
+        value location, shape and nondimensional state. Coordinates may change, as
+        on a moving mesh: what matters is that a node or cell index is the same node
+        or cell at every time. Solution times must be finite and distinct. The
+        zones must be one series, sorted by solution time here.
+
+        The times need not be evenly spaced, and are not resampled: a discrete
+        Fourier transform of the values assumes they are.
 
         Time is the last axis, as in :meth:`stack_time` and as NumPy's and SciPy's
         FFT and spectral functions take it by default, so ``values[..., n]`` is the
@@ -4601,43 +4615,69 @@ class Dataset:
             variable: Name or 0-based index of the variable.
             zones: The zones of the series, 0-based indices or titles. Defaults to
                 the transient zones.
+            group: ``"strand"``, ``"mesh"`` or ``"all"``, how zones form series.
 
         Returns:
             The times ``(T,)``, and the values ``(*shape, T)`` with the shape of the
             variable in one zone.
 
         Raises:
-            ValueError: If the zones are not one series, the variable is passive in
-                a zone, or its shape changes.
+            ValueError: If the zones are not one series or do not match, or the
+                variable is passive in them.
 
         Example:
             >>> t, p = ds.time_series("p")  # 534 x 1 x 130 walls: (534, 130, T)
             >>> spectrum = np.fft.rfft(p - p.mean(axis=-1, keepdims=True))
         """
-        from ._timeseries import time_series, values_over_time
+        from ._timeseries import check_series, time_series, values_over_time
 
         name = self._resolve_names([variable])[0]
-        series = time_series(self._transient(zones))
+        series = time_series(self._transient(zones), group)
         if len(series) > 1:
-            strands = sorted({s[0].strand_id for s in series})
+            strands = sorted({z.strand_id for s in series for z in s})
+            hint = (
+                " When each sample is its own strand, combine them with "
+                "group='mesh' or group='all'."
+                if all(len(s) == 1 for s in series)
+                else ""
+            )
             raise ValueError(
                 f"The zones are {len(series)} time series, strands {strands}. Pick "
-                "one with zones=."
+                f"one with zones=.{hint}"
             )
         steps = series[0]
+        position = self._var_pos[name]
+        check_series(steps, self.variable_names, [position])
         times = np.array([z.solution_time for z in steps], dtype=np.float64)
-        return times, values_over_time(steps, self._var_pos[name], name)
+        return times, values_over_time(steps, position, name)
 
     def stack_time(
-        self, zones: ZoneKeys = None, *, name: str = "t", axis: str | None = None
+        self,
+        zones: ZoneKeys = None,
+        *,
+        name: str = "t",
+        axis: str | None = None,
+        group: str = "strand",
     ) -> Dataset:
         """Return a dataset of one zone per time series, with time as a dimension.
 
-        A time series is a list of zones with the same cells at different times.
-        Each strand is a series. When every strand holds one zone, as in files that
-        write each sample as its own strand, the zones of the same mesh, type and
-        sizes, are a series instead. Each series becomes one static zone of the
-        next cell dimension:
+        A time series is a list of zones with the same cells at different times. By
+        default each strand is a series. Files that write each sample as its own
+        strand are combined with *group*: ``"mesh"`` makes a series of the zones of
+        one type and size, ``"all"`` a series of all the zones given. Zones of other
+        strands are never combined unless *group* says so, since zones of the same
+        size need not be the same region.
+
+        However they are grouped, the zones of a series must match: one zone type,
+        the same dimensions or numbers of nodes and cells, the same connectivity in
+        the same order, and each variable passive in all or none of them, in one
+        value location, shape and nondimensional state. Coordinates may change, as
+        on a moving mesh: what matters is that a node or cell index is the same node
+        or cell at every time. Solution times must be finite and distinct. Every
+        series is checked before any is built, so a series that does not match
+        leaves nothing half made.
+
+        Each series becomes one static zone of the next cell dimension:
 
         - An ordered zone takes time as its slowest index, after the indices of
           more than one node, which keep their order: an I line becomes an I x T
@@ -4662,15 +4702,15 @@ class Dataset:
             axis: The index of ordered zones that takes time, ``"i"``, ``"j"`` or
                 ``"k"``, one of a single node, keeping the other indices. By
                 default time is the last index.
+            group: ``"strand"``, ``"mesh"`` or ``"all"``, how zones form series.
 
         Returns:
             A new dataset with the stacked zones, the variables, grid and metadata
             of this one, and the time variable.
 
         Raises:
-            ValueError: If *name* is a variable already, a series has one zone, its
-                zones differ in type, dimensions or cells, a variable is passive in
-                some of them only, or a zone is a volume.
+            ValueError: If *name* is a variable already, a series has one zone or
+                its zones do not match, or a zone is a volume.
             NotImplementedError: For polygonal zones.
 
         Example:
@@ -4678,15 +4718,15 @@ class Dataset:
             >>> xt.set_grid(x="x", y="t")
             >>> xt.plot.contour("p", zones=[0])
         """
-        from ._timeseries import stack_zones, time_series
+        from ._timeseries import check_stack, stack_zones, time_series
 
         if name in self._var_pos:
             raise ValueError(f"Variable {name!r} exists, pick another name= for time.")
         names = list(self.variable_names)
-        stacked = [
-            stack_zones(series, names, name, axis)
-            for series in time_series(self._transient(zones))
-        ]
+        every = time_series(self._transient(zones), group)
+        for series in every:  # all checked before any array is made
+            check_stack(series, names, axis)
+        stacked = [stack_zones(series, names, name, axis) for series in every]
         out = self.select(zones=[])
         for zone in stacked:
             out.add_zone(zone)

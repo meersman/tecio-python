@@ -52,7 +52,7 @@ def _surfaces(
     """Return ordered zones of *dims*, one per time, with nodal ``p`` and cell ``c``.
 
     ``p`` is ``100 i + 10 j + k + t`` and ``c`` the time, so a value says where
-    and when it came from. Each zone is its own strand unless *strands* is given.
+    and when it came from. The zones are strand 1 unless *strands* is given.
 
     Returns:
         The dataset, grid ``x``, ``z``.
@@ -72,7 +72,7 @@ def _surfaces(
             },
             locations={"x": "nodal", "z": "nodal", "p": "nodal", "c": "cell"},
             solution_time=t,
-            strand_id=n + 1 if strands is None else strands[n],
+            strand_id=1 if strands is None else strands[n],
             aux={"Run": "fresh_start3"},
         )
     ds.set_grid(x="x", y="z")
@@ -108,8 +108,8 @@ def _fe(zone_type: str, node_map: list[list[int]], times=TIMES) -> Dataset:
 class TestSeries:
     """Which zones form a time series, and ``time_series`` arrays."""
 
-    def test_own_strand_per_zone(self) -> None:
-        """Zones that each have a time of their own are one series.
+    def test_one_strand(self) -> None:
+        """The zones of one strand are a series, sorted by time.
 
         Demonstrates:
         - ``time_series`` returns the times and the values, time last, sorted
@@ -149,16 +149,36 @@ class TestSeries:
         np.testing.assert_array_equal(out.zones[1]["t"][0], [0.5, 1.5])
 
     def test_one_strand_per_sample(self) -> None:
-        """Zones of one strand each make a series per mesh, a wall and a plane.
+        """Strands are never combined unless ``group=`` says so.
 
         Demonstrates:
-        - A file of walls and planes, each sample its own strand, stacks to two zones
+        - A file of walls and planes, each sample its own strand, does not stack
+          by default, the message says how to combine them
+        - ``group="mesh"`` makes a series per zone type and size: two zones
+        - ``group="all"`` makes the zones given one series
         """
         ds = _surfaces((4, 1, 3), times=(0.0, 1.0), strands=(1, 2))
         plane = _surfaces((4, 2, 1), times=(0.0, 1.0), strands=(3, 4))
         ds.merge(plane)
-        out = ds.stack_time()
+        with pytest.raises(ValueError, match="group='mesh'"):
+            ds.stack_time()
+        with pytest.raises(ValueError, match="group='mesh'"):
+            ds.time_series("p")
+        out = ds.stack_time(group="mesh")
         assert [z.dimensions for z in out.zones] == [(4, 3, 2), (4, 2, 2)]
+        times, values = ds.time_series("p", zones=[0, 1], group="all")
+        assert values.shape == (4, 3, 2)
+        with pytest.raises(ValueError, match="group must be"):
+            ds.stack_time(group="time")
+
+    def test_same_size_other_region(self) -> None:
+        """Zones of the same size in other strands are not taken for one region."""
+        ds = _surfaces(times=(0.0,), strands=(1,))
+        other = _surfaces(times=(1.0,), strands=(2,))
+        other.zones[0]["x"] = np.asarray(other.zones[0]["x"]) + 50.0
+        ds.merge(other)
+        with pytest.raises(ValueError, match="only zone"):
+            ds.stack_time()
 
     def test_static_zones_and_bad_series(self) -> None:
         """Static zones are left out, a strand with a repeated time is no series.
@@ -281,8 +301,10 @@ class TestOrdered:
         ds.create_ordered_zone(
             data={"x": np.arange(5.0)}, solution_time=2.0, strand_id=1
         )
-        with pytest.raises(ValueError, match="same dimensions"):
+        with pytest.raises(ValueError, match="other dimensions"):
             ds.stack_time()
+        with pytest.raises(ValueError, match="other dimensions"):
+            ds.time_series("x")
 
 
 class TestFiniteElement:
@@ -353,7 +375,7 @@ class TestFiniteElement:
             solution_time=2.0,
             strand_id=1,
         )
-        with pytest.raises(ValueError, match="other cells"):
+        with pytest.raises(ValueError, match="other connectivity"):
             ds.stack_time()
         with pytest.raises(ValueError, match="Slice it first"):
             _fe("FETETRAHEDRON", [[0, 1, 2, 3]]).stack_time()
@@ -373,6 +395,129 @@ class TestFiniteElement:
             )
         with pytest.raises(NotImplementedError, match="FEPOLYGON"):
             poly.stack_time()
+
+
+class TestCompatibility:
+    """The zones of a series must hold the same nodes and cells, in any grouping."""
+
+    def test_moving_mesh(self) -> None:
+        """Coordinates may change over time, as on a moving or deforming mesh."""
+        ds = _surfaces()
+        for n, zone in enumerate(ds.zones):
+            zone["x"] = np.asarray(zone["x"]) + 0.1 * n
+        out = ds.stack_time()
+        np.testing.assert_allclose(
+            np.asarray(out.zones[0]["x"])[0, 0, :], [0, 0.1, 0.2]
+        )
+        times, x = ds.time_series("x")
+        np.testing.assert_allclose(x[0, 0, :], [0.0, 0.1, 0.2])
+
+    def test_cells_reordered(self) -> None:
+        """The same cells in another order are no series, for either method.
+
+        Demonstrates:
+        - A cell index must be the same cell at every time
+        - The check runs however the zones are grouped
+        """
+        ds = _fe("FEQUADRILATERAL", [[0, 1, 4, 3], [1, 2, 5, 4]], times=(0.0, 1.0))
+        ds.create_fe_zone(
+            zone_type="FEQUADRILATERAL",
+            node_map=[[1, 2, 5, 4], [0, 1, 4, 3]],
+            data={
+                "x": np.arange(6.0),
+                "y": np.arange(6.0) ** 2,
+                "q": np.full(6, 2.0),
+                "e": np.full(2, 2.0),
+            },
+            locations={"e": "cell_centered"},
+            solution_time=2.0,
+            strand_id=1,
+        )
+        for call in (
+            lambda: ds.stack_time(),
+            lambda: ds.time_series("q"),
+            lambda: ds.time_series("q", group="all"),
+        ):
+            with pytest.raises(ValueError, match="other connectivity"):
+                call()
+
+    def test_femixed_sections(self) -> None:
+        """FEMIXED zones must have the same sections, in the same order."""
+        x, y, shapes, maps = create_femixed_surface()
+        ds = Dataset()
+        for t, order in ((0.0, slice(None)), (1.0, slice(None, None, -1))):
+            ds.create_femixed_zone(
+                data={"x": x, "y": y},
+                cell_shapes=list(shapes)[order],
+                node_maps=list(maps)[order],
+                solution_time=t,
+                strand_id=1,
+            )
+        with pytest.raises(ValueError, match="other connectivity"):
+            ds.stack_time()
+
+    def test_location_changes(self) -> None:
+        """A variable that changes value location is no series in time_series too."""
+        ds = _surfaces()
+        ds.zones[2]["p"] = ds.zones[2]["p"].as_cell_centered()
+        with pytest.raises(ValueError, match="value location"):
+            ds.time_series("p")
+        with pytest.raises(ValueError, match="value location"):
+            ds.stack_time()
+
+    def test_nondimensional_state(self) -> None:
+        """Values in other nondimensional states are not combined.
+
+        Demonstrates:
+        - Pressure 100 at both times, one scaled by 10, would come back as 100
+          and 1000 once stacked: both methods raise instead
+        """
+        ds = _surfaces(times=(0.0, 1.0))
+        for zone in ds.zones:
+            zone["p"] = np.full((4, 3), 100.0)
+        part = ds.select(zones=[1])
+        part.nondimensionalize("p", by=10.0, inplace=True)
+        with pytest.raises(ValueError, match="nondimensional"):
+            ds.time_series("p")
+        with pytest.raises(ValueError, match="nondimensional"):
+            ds.stack_time()
+
+    def test_nonfinite_times(self) -> None:
+        """NaN and infinite solution times have no place in a series."""
+        for bad in (np.nan, np.inf):
+            ds = _surfaces(times=(0.0, 1.0))
+            ds.zones[1].solution_time = bad
+            with pytest.raises(ValueError, match="not finite"):
+                ds.time_series("p")
+            with pytest.raises(ValueError, match="not finite"):
+                ds.stack_time()
+
+    def test_all_checked_first(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A later series that does not match stops the stack before any is built.
+
+        Demonstrates:
+        - The first series is valid, the second has a passive variable in one zone
+        - No stacked zone is made, and the dataset is unchanged
+        """
+        from tecio import _timeseries
+
+        ds = _surfaces(times=(0.0, 1.0, 0.0, 1.0), strands=(1, 1, 2, 2))
+        ds.set_passive("p", zones=[3])
+        before = [np.asarray(z["x"]).copy() for z in ds.zones]
+        built: list[object] = []
+        original = _timeseries.stack_zones
+        monkeypatch.setattr(
+            _timeseries,
+            "stack_zones",
+            lambda *a, **k: built.append(a) or original(*a, **k),
+        )
+        with pytest.raises(ValueError, match="passive"):
+            ds.stack_time()
+        assert built == []
+        assert len(ds.zones) == 4
+        assert ds.variable_names == ["x", "z", "p", "c"]
+        for zone, x in zip(ds.zones, before, strict=True):
+            np.testing.assert_array_equal(zone["x"], x)
 
 
 class TestProbe:
