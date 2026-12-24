@@ -16,11 +16,12 @@ stored as a quadrilateral has, hold no point: a long thin cell of a boundary
 layer is as good as any.
 
 A polygon or polyhedron is split around the mean of its face nodes, one simplex
-per face (per triangle of a face in 3-D), each counted with the sign of its
-orientation toward the cell. A point is in the cell where those signs add up to
-other than zero, which holds for concave cells too, whose mean may lie outside
-them: the simplices reaching outside the cell cancel there. The point takes the
-weights of a simplex of the cell's orientation holding it.
+per face (per triangle of a face in 3-D). In a concave cell that mean may lie
+outside it, and the simplices overlap, so they do not say whether a point is in
+the cell: it is when on a face of the cell, or when the faces wind around it,
+the angles (solid angles in 3-D) they are seen at from the point adding up to a
+turn. The point then takes the weights of a simplex holding it, of the face it
+is on first: weights of nodes of the cell and of their mean, none negative.
 """
 
 from __future__ import annotations
@@ -351,22 +352,28 @@ class Locator:
             if simplices is not None
             else self._xyz(verts)
         )
-        lam, ok, orientation = _barycentric(
-            corners_xyz, points[owners[pair_of]], _repeats(verts)
-        )
+        at = points[owners[pair_of]]
+        lam, ok = _barycentric(corners_xyz, at, _repeats(verts))
+        rank = np.zeros(len(ok), dtype=np.int64)
         if sides is not None:
-            # In the cell where the signed simplices holding the point add up to
-            # other than zero; then take one of the cell's orientation
-            sign = orientation * sides.ravel()
+            # Whether the point is in the cell does not come from the pieces of
+            # the split, which overlap in a concave cell: it is on the cell's
+            # boundary, in a piece with nothing of the mean of the face nodes,
+            # or else the boundary winds around it. Its weights are those of any
+            # piece holding it, the boundary's own first.
+            side = sides.ravel()
+            on_face = ok & (side != 0) & (lam[:, -1] == 0.0)
+            boundary = np.bincount(pair_of[on_face], minlength=len(owners)) > 0
             winding = np.bincount(
-                pair_of, weights=np.where(ok, sign, 0), minlength=len(owners)
+                pair_of, weights=side * _winding(corners_xyz, at), minlength=len(owners)
             )
-            want = np.sign(winding)[pair_of]
-            ok &= (want != 0) & (sign == want)
+            inside = boundary | (np.abs(winding) > 0.5)
+            ok &= inside[pair_of]
+            rank = (~on_face).astype(np.int64)
         hit = np.flatnonzero(ok)
         # The first simplex holding each point
         point_of = owners[pair_of[hit]]
-        order = np.argsort(point_of, kind="stable")
+        order = np.lexsort((rank[hit], point_of))
         hit = hit[order]
         _, first = np.unique(point_of[order], return_index=True)
         hit = hit[first]
@@ -616,9 +623,36 @@ def _repeats(verts: IntArray) -> npt.NDArray[np.bool_]:
     return same
 
 
+def _winding(corners: FloatArray, points: FloatArray) -> FloatArray:
+    """Return how many times the first faces of simplices wind around points.
+
+    The face of a simplex is all its vertices but the last: an edge in 2-D,
+    seen from the point at an angle, a triangle in 3-D, at a solid angle. Over
+    the faces of a closed boundary the sum is 1 for a point inside, 0 outside,
+    up to the sign of the boundary's orientation, and in between only on it.
+    """
+    d = corners.shape[2]
+    rel = corners[:, :d] - points[:, None, :]
+    if d == 2:
+        a, b = rel[:, 0], rel[:, 1]
+        cross = a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]
+        return np.arctan2(cross, np.einsum("ij,ij->i", a, b)) / (2.0 * np.pi)
+    a, b, c = rel[:, 0], rel[:, 1], rel[:, 2]
+    la, lb, lc = (np.linalg.norm(v, axis=1) for v in (a, b, c))
+    triple = np.einsum("ij,ij->i", a, np.cross(b, c))
+    dot = np.einsum
+    under = (
+        la * lb * lc
+        + dot("ij,ij->i", a, b) * lc
+        + dot("ij,ij->i", a, c) * lb
+        + dot("ij,ij->i", b, c) * la
+    )
+    return np.arctan2(triple, under) / (2.0 * np.pi)
+
+
 def _barycentric(
     corners: FloatArray, points: FloatArray, repeated: npt.NDArray[np.bool_]
-) -> tuple[FloatArray, npt.NDArray[np.bool_], npt.NDArray[np.int64]]:
+) -> tuple[FloatArray, npt.NDArray[np.bool_]]:
     """Return the barycentric coordinates of points in simplices, and whether in.
 
     Simplices of *repeated* vertices, or of no volume at all, hold no point;
@@ -626,8 +660,7 @@ def _barycentric(
     zero are zero, so a point on a face or node takes nothing from the others.
 
     Returns:
-        The coordinates, whether each point is in its simplex, and the sign of
-        the simplex's orientation.
+        The coordinates, and whether each point is in its simplex.
     """
     d = corners.shape[2]
     base = corners[:, 0]
@@ -646,7 +679,7 @@ def _barycentric(
     lam = np.where(near, 0.0, lam)
     total = lam.sum(axis=1, keepdims=True)
     lam = np.where(inside[:, None], lam / np.where(total > 0, total, 1.0), lam)
-    return lam, inside, np.sign(det).astype(np.int64)
+    return lam, inside
 
 
 def as_points(points: Any, dimension: int) -> FloatArray:

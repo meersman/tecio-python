@@ -7,7 +7,8 @@ The geometry is in :mod:`tecio._cut`. Here the pieces become zones:
   crosses the plane once on every line.
 - ``group="all"``: one zone per time, of every zone cut at that time, points
   that coincide joined. A joined point takes the first finite value of its zones,
-  taken in strand order, with a warning where those values differ.
+  taken in strand order, with a warning where those values differ. Its strand is
+  that of the zones it is cut from: a time cutting other zones gives another.
 - ``group="region"``: as ``"all"``, one zone per connected region. A region is
   known by the strands of the zones it is cut from, so it keeps its strand
   whatever order the zones come in.
@@ -217,7 +218,10 @@ def slice_dataset(
             ranked = (
                 _rank_regions(found, identities)
                 if group == "region"
-                else [(shape, ("all", n)) for n, shape in enumerate(found)]
+                else [
+                    (shape, ("all", tuple(sorted(set(identities))), n))
+                    for n, shape in enumerate(found)
+                ]
             )
             for region, (shape, name) in enumerate(ranked):
                 label = f"Slice: {cut.label}"
@@ -302,25 +306,33 @@ class _Strands:
 
 
 def _by_time(
-    ds: Dataset, picked: Sequence[int]
+    ds: Dataset, picked: Sequence[int], picked_order: bool = False
 ) -> list[tuple[float | None, list[int]]]:
     """Return the zones by time, static zones in every time.
 
     Static zones hold at every time, so they join the transient zones of each
     time, as Tecplot shows them, after them. Without transient zones they are
-    one group, of no time. The zones of a time are in strand order.
+    one group, of no time. The zones of a time are in strand order, or with
+    *picked_order* in the order their strands first come in *picked*: the same
+    at every time whatever the order of the zones.
     """
     static = [n for n in picked if ds.zones[n].strand_id == 0]
     times: dict[float, list[int]] = {}
+    rank: dict[int, int] = {}
     for n in picked:
         zone = ds.zones[n]
         if zone.strand_id != 0:
             times.setdefault(zone.solution_time, []).append(n)
+            rank.setdefault(zone.strand_id, len(rank))
     if not times:
         return [(None, static)] if static else []
-    # In strand order, the same at every time whatever the order of the zones
+
+    def key(n: int) -> int:
+        strand = ds.zones[n].strand_id
+        return rank[strand] if picked_order else strand
+
     return [
-        (time, [*sorted(indices, key=lambda n: ds.zones[n].strand_id), *static])
+        (time, [*sorted(indices, key=key), *static])
         for time, indices in sorted(times.items())
     ]
 
@@ -859,8 +871,9 @@ def probe_dataset(
 ) -> Dataset:
     """Return a dataset of the values at *points*, one I-ordered zone per time.
 
-    Each point takes the values of the first zone holding it, in zone order, the
-    transient zones of a time before the static ones. A point in no zone has NaN.
+    Each point takes the values of the first zone holding it, in the order of
+    *zones*, or of the dataset, by where each strand first comes: the transient
+    zones of a time before the static ones. A point in no zone has NaN.
 
     Raises:
         ValueError: If the grid is not set, or no zone has cells of its dimension.
@@ -892,7 +905,7 @@ def probe_dataset(
             f"No zone has cells of the grid's dimension, {len(grid)}, to hold a point. "
             "Probe surfaces with a 2-D grid, set_grid(x=..., y=...)."
         )
-    groups = _by_time(ds, picked)
+    groups = _by_time(ds, picked, picked_order=True)
     locators: dict[tuple[Any, ...], tuple[Any, ...]] = {}
     names = list(ds.variable_names)
     out = ds.select(zones=[])

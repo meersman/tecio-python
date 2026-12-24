@@ -479,6 +479,66 @@ class TestCells:
         assert np.isfinite(f[:3]).all()
         assert np.isnan(f[3:]).all()
 
+    # Outside in the opening, on the rays from the mean of the face nodes to
+    # the inner corners, where the pieces of the split overlap
+    _OPENING = [(1.2, 1.1), (1.2, 1.4), (1.5, 1.25), (1.9, 1.05)]
+    # On the cell's faces and corners, concave ones included
+    _EDGES = [
+        (1.5, 1.0),
+        (1.0, 1.3),
+        (1.0, 1.0),
+        (2.0, 1.0),
+        (2.0, 1.5),
+        (0.0, 1.0),
+        (3.0, 2.0),
+        (1.5, 0.0),
+    ]
+
+    def test_concave_polygon_edges(self) -> None:
+        """Points on the split's inner edges are outside, on the cell's are in.
+
+        Demonstrates:
+        - Points in the opening on the edges between pieces have NaN
+        - Points on the cell's edges and corners, concave or not, have the
+          values of the edge's nodes
+        """
+        probe = _u_polygon().probe(self._OPENING + self._EDGES)
+        f = _values(probe)
+        n = len(self._OPENING)
+        assert np.isnan(f[:n]).all()
+        x, y = np.array(self._EDGES).T
+        np.testing.assert_allclose(f[n:], _linear(x, y), rtol=1e-12, atol=1e-12)
+
+    def test_concave_polyhedron_edges(self) -> None:
+        """The same in the U polyhedron, its faces at the bottom and top too."""
+        opening = [(x, y, 0.5) for x, y in self._OPENING]
+        faces = [(x, y, z) for x, y in self._EDGES for z in (0.5, 0.0, 1.0)]
+        faces += [(0.5, 0.5, 0.0), (2.5, 1.5, 1.0)]
+        f = _values(_u_prism().probe(opening + faces))
+        assert np.isnan(f[: len(opening)]).all()
+        x, y, z = np.array(faces).T
+        np.testing.assert_allclose(
+            f[len(opening) :], _linear(x, y, z), rtol=1e-12, atol=1e-12
+        )
+
+    def test_convex_polygon_rays(self) -> None:
+        """A convex polygon holds the points on the rays of its split, and its mean."""
+        ds = Dataset()
+        x, y = np.array([0.0, 1.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0, 1.0])
+        ring = np.arange(4)
+        ds.create_poly_zone(
+            zone_type="FEPOLYGON",
+            data={"x": x, "y": y, "f": _linear(x, y)},
+            face_nodes=np.column_stack([ring, np.roll(ring, -1)]).ravel(),
+            face_left_elements=np.zeros(4, dtype=int),
+            face_right_elements=np.full(4, -1),
+        )
+        ds.set_grid("x", "y")
+        points = np.array([(0.25, 0.25), (0.75, 0.25), (0.5, 0.5), (0.2, 0.8), (1, 1)])
+        np.testing.assert_allclose(
+            _values(ds.probe(points)), _linear(*points.T), rtol=1e-12, atol=1e-12
+        )
+
     @pytest.mark.parametrize("fe", [False, True])
     def test_on_node_beside_nan(self, fe: bool) -> None:
         """A point on a node takes its value, not the NaN of the node across."""
@@ -534,6 +594,50 @@ class TestCells:
 # ======================================================================================
 # Time
 # ======================================================================================
+
+
+class TestPrecedence:
+    """A point in several zones takes the first, in the order of the zones given."""
+
+    @staticmethod
+    def _overlapping() -> Dataset:
+        """Two transient zones over the same square: strand 2, then strand 1."""
+        ds = Dataset()
+        for strand, p in ((2, 200.0), (1, 100.0)):
+            x, y = np.meshgrid([0.0, 1.0], [0.0, 1.0], indexing="ij")
+            ds.create_ordered_zone(
+                data={"x": x, "y": y, "p": np.full(x.shape, p)},
+                solution_time=0.0,
+                strand_id=strand,
+            )
+        ds.set_grid("x", "y")
+        return ds
+
+    @pytest.mark.parametrize(
+        ("zones", "expected"), [(None, 200.0), ([0, 1], 200.0), ([1, 0], 100.0)]
+    )
+    def test_zones_order(self, zones: list[int] | None, expected: float) -> None:
+        """The first zone given, or of the dataset, wins, whatever its strand."""
+        with pytest.warns(UserWarning):
+            probe = self._overlapping().probe((0.5, 0.5), zones=zones)
+        np.testing.assert_array_equal(_values(probe, "p"), expected)
+
+    def test_same_zone_every_time(self) -> None:
+        """A strand keeps its place at every time, the zones listed in any order."""
+        ds = Dataset()
+        for t, order in ((0.0, (2, 1)), (1.0, (1, 2))):
+            for strand in order:
+                x, y = np.meshgrid([0.0, 1.0], [0.0, 1.0], indexing="ij")
+                ds.create_ordered_zone(
+                    data={"x": x, "y": y, "p": np.full(x.shape, 100.0 * strand + t)},
+                    solution_time=t,
+                    strand_id=strand,
+                )
+        ds.set_grid("x", "y")
+        with pytest.warns(UserWarning):
+            probe = ds.probe((0.5, 0.5))
+        values = [float(np.asarray(z["p"])[0]) for z in probe.zones]
+        assert values == [200.0, 201.0]
 
 
 def _transient() -> Dataset:

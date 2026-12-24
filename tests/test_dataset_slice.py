@@ -633,6 +633,32 @@ class TestCorrespondence:
         _, p = out.time_series("p", group="mesh")
         np.testing.assert_allclose(p[0], [0.6, 1.6, 2.6])
 
+    def test_other_block_not_stacked(self) -> None:
+        """A plane cutting one block, then another, makes no time series of them.
+
+        Demonstrates:
+        - Block A is cut at time 0, block B at time 1, both of the same shape
+        - With ``group="all"`` the slices take the strands of their blocks
+        - The default ``stack_time`` refuses to join them into one history
+        """
+        ds = Dataset()
+        for t in (0.0, 1.0):
+            for strand, (x0, p) in enumerate(((0.0, 100.0), (5.0, 200.0)), start=1):
+                cut = (t == 0.0) == (strand == 1)
+                x, y = np.meshgrid(
+                    [x0, x0 + 1.0], [0.0, 1.0] if cut else [2.0, 3.0], indexing="ij"
+                )
+                ds.create_ordered_zone(
+                    data={"x": x, "y": y, "p": np.full(x.shape, p)},
+                    solution_time=t,
+                    strand_id=strand,
+                )
+        ds.set_grid("x", "y")
+        out = ds.slice(y=0.5, group="all")
+        assert [z.strand_id for z in out.zones] == [1, 2]
+        with pytest.raises(ValueError, match="only zone of its time series"):
+            out.stack_time()
+
     def test_moving_cut_not_stacked(self) -> None:
         """A cut through other cells at another time does not stack.
 
@@ -789,6 +815,41 @@ class TestSurfaceLines:
         assert zone.num_nodes >= 7
         np.testing.assert_allclose(np.asarray(zone["x"])[[0, -1]], [0.0, 1.0])
         _assert_linear(out)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_translated_wall(self, dtype: type) -> None:
+        """A wall far along x is no nearer the plane z = 0.1 for it.
+
+        Demonstrates:
+        - A line above a float32 surface at x 1e6 misses it, though the
+          rounding of x there is 0.06
+        - The line on the surface is found
+        """
+        x, y = np.meshgrid(1e6 + np.linspace(0, 2, 5), [0.0, 1.0], indexing="ij")
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={
+                "x": x.astype(dtype),
+                "y": y.astype(dtype),
+                "z": np.zeros(x.shape, dtype),
+                "f": np.ones(x.shape),
+            }
+        )
+        ds.set_grid("x", "y", "z")
+        assert not ds.slice_line((1e6, 0.5, 0.1), (1e6 + 2, 0.5, 0.1)).zones
+        (zone,) = ds.slice_line((1e6, 0.5, 0.0), (1e6 + 2, 0.5, 0.0)).zones
+        np.testing.assert_allclose(zone["y"], 0.5)
+
+    def test_long_wall(self) -> None:
+        """A wall 1e6 long is not in a plane 1e-4 above it."""
+        x, y = np.meshgrid(np.linspace(0, 1e6, 5), [0.0, 1.0], indexing="ij")
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={"x": x, "y": y, "z": np.zeros_like(x), "f": np.ones_like(x)}
+        )
+        ds.set_grid("x", "y", "z")
+        assert not ds.slice_line((0.0, 0.5, 1e-4), (1e6, 0.5, 1e-4)).zones
+        assert len(ds.slice_line((0.0, 0.5, 0.0), (1e6, 0.5, 0.0)).zones) == 1
 
 
 class TestJoinedPoints:

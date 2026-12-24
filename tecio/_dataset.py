@@ -4874,8 +4874,8 @@ class Dataset:
             zones: Zones to cut, 0-based indices or titles.
             group: ``"zone"``, one slice per zone cut, with its title, time, strand
                 and auxiliary data. ``"all"``, one slice per time of all the zones
-                cut, points that coincide joined. ``"region"``, as ``"all"`` with
-                one zone per connected region.
+                cut, points that coincide joined, a strand per set of zones cut.
+                ``"region"``, as ``"all"`` with one zone per connected region.
             strand_id: First strand of the transient slices. A transient zone's
                 slices take a new strand per plane, numbered from 1 by default.
 
@@ -5028,8 +5028,9 @@ class Dataset:
         The cell holding each point is found with a k-d tree of the nodes, and its
         values interpolated linearly, as a slice does. A cell-centered value is that
         of the cell, at the point. A point in no zone has NaN. A point in more than
-        one zone takes the values of the first, transient zones before static ones,
-        and a warning tells when they differ.
+        one zone takes the values of the first, in the order of *zones* (or of the
+        dataset) where each strand first comes, transient zones before static
+        ones, and a warning tells when they differ.
 
         Without *zones*, the zones whose cells have the dimension of the grid hold
         the points: volumes in 3-D. To probe surfaces, set a 2-D grid. Static zones

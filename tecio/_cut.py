@@ -94,36 +94,22 @@ class Source:
     dimension: int  # cell dimension
     dims: tuple[int, ...] | None = None  # natural dimensions of an ordered zone
     num_nodes: int = 0
-    _extent: tuple[float, float] | None = None
+    _precision: FloatArray | None = None
 
-    def _measure(self) -> tuple[float, float]:
-        """Return the largest extent of the nodes, and how far from a plane is on it.
+    @property
+    def precision(self) -> FloatArray:
+        """The rounding of each grid variable at its largest magnitude.
 
-        The tolerance is a little of the extent, or the rounding of the grid's
-        precision at its coordinates, whichever is larger: a float32 wall at
-        y = 0.07 is 3e-10 off that plane.
+        A float32 wall at y = 0.07 is 3e-10 off that plane, a float32 wall at
+        x = 1e6 is that far off in x only.
         """
-        if self._extent is None:
-            span, tolerance = 0.0, 0.0
-            for g in self.grid:
-                low, high = float(np.min(g)), float(np.max(g))
-                span = max(span, high - low)
-                if np.issubdtype(g.dtype, np.floating):
-                    rounding = 4.0 * float(np.finfo(g.dtype).eps)
-                    tolerance = max(tolerance, rounding * max(abs(low), abs(high)))
-            span = span or 1.0
-            self._extent = (span, max(_COINCIDENT * span, tolerance))
-        return self._extent
+        if self._precision is None:
+            self._precision = np.array([_rounding(g) for g in self.grid])
+        return self._precision
 
-    @property
-    def span(self) -> float:
-        """The largest extent of the nodes along a grid variable, 1 for a point."""
-        return self._measure()[0]
-
-    @property
-    def tolerance(self) -> float:
-        """How far from a plane a node may be and still be on it."""
-        return self._measure()[1]
+    def on_plane(self, normal: Sequence[float], offset: float) -> float:
+        """Return how far from a plane a node may be and still be on it."""
+        return _on_plane(self.precision, normal, offset)
 
     @property
     def is_poly(self) -> bool:
@@ -312,7 +298,7 @@ class Piece:
     dims: tuple[int, ...] | None = None
     polygons: bool = False  # from polyhedra, kept as polygons
     digest: str = ""  # which edges and cells the points and cells come from
-    tolerance: float = 0.0  # how far from a plane a point may be and be on it
+    precision: FloatArray | None = None  # rounding of each grid variable
 
     def __post_init__(self) -> None:
         self.weights = clean(self.weights)
@@ -326,13 +312,16 @@ class Piece:
                 parts += [corners, owners]
             self.digest = digest(*parts)
 
-    def on_plane(self) -> float:
+    def on_plane(self, normal: Sequence[float], offset: float) -> float:
         """Return how far from a plane a point may be and be on it.
 
-        That of the zone it is cut from, at least a little of its own extent.
+        By the rounding of the zone it is cut from, or of its own coordinates,
+        along the normal.
         """
-        span = float(np.ptp(self.coords, axis=0).max()) if len(self.coords) else 0.0
-        return max(self.tolerance, _COINCIDENT * (span or 1.0))
+        own = np.array([_rounding(c) for c in self.coords.T])
+        if self.precision is not None and len(self.precision) == len(own):
+            own = np.maximum(own, self.precision)
+        return _on_plane(own, normal, offset)
 
     @property
     def num_points(self) -> int:
@@ -465,7 +454,27 @@ class Within:
 
 
 WITHIN = Within()
-_COINCIDENT = 1e-9  # of the extent, the distance from a plane that is on it
+_ROUNDINGS = 4.0  # roundings of a coordinate a point may be off a plane on it
+
+
+def _rounding(values: npt.NDArray[Any]) -> float:
+    """Return a few roundings of *values* at their largest magnitude, 0 if exact."""
+    if not len(values) or not np.issubdtype(values.dtype, np.floating):
+        return 0.0
+    eps = float(np.finfo(values.dtype).eps)
+    return _ROUNDINGS * eps * float(np.max(np.abs(values)))
+
+
+def _on_plane(precision: FloatArray, normal: Sequence[float], offset: float) -> float:
+    """Return how far from a plane is on it, for coordinates of *precision*.
+
+    Only the coordinates along the normal count: a surface moved along the plane
+    is as far from it as before, however large its coordinates.
+    """
+    n = np.abs(np.asarray(normal, dtype=np.float64))
+    scale = float(np.linalg.norm(n)) or 1.0
+    eps = float(np.finfo(np.float64).eps)
+    return (float(n @ precision) + _ROUNDINGS * eps * abs(float(offset))) / scale
 
 
 def _within(f: FloatArray, normal: Sequence[float], tolerance: float) -> bool:
@@ -487,7 +496,7 @@ def cut_source(
         the zone lies in the plane.
     """
     f = src.plane(normal, offset)
-    if src.dimension < 3 and _within(f, normal, src.tolerance):
+    if src.dimension < 3 and _within(f, normal, src.on_plane(normal, offset)):
         return WITHIN
     f = _sided(f)
     positive = f >= 0.0
@@ -504,9 +513,9 @@ def cut_source(
                     dims,
                     digest("ordered", src.dims, axis),
                 ),
-                src.tolerance,
+                src.precision,
             )
-    return _carry(_cut(src, None, None, f, src.num_nodes), src.tolerance)
+    return _carry(_cut(src, None, None, f, src.num_nodes), src.precision)
 
 
 def cut_piece(
@@ -521,7 +530,7 @@ def cut_piece(
         piece lies in the plane.
     """
     f = piece.coords @ np.asarray(normal, dtype=np.float64) + float(offset)
-    tolerance = piece.on_plane()
+    tolerance = piece.on_plane(normal, offset)
     if _within(f, normal, tolerance):
         return WITHIN
     if piece.dimension == 0:
@@ -539,17 +548,17 @@ def cut_piece(
                     dims,
                     digest(piece.digest, "ordered", piece.dims, axis),
                 ),
-                piece.tolerance,
+                piece.precision,
             )
     return _carry(
-        _cut(None, piece, piece.fe_cells(), f, piece.num_points), piece.tolerance
+        _cut(None, piece, piece.fe_cells(), f, piece.num_points), piece.precision
     )
 
 
-def _carry(piece: Piece | None, tolerance: float) -> Piece | None:
-    """Return *piece* holding the tolerance of what it was cut from."""
+def _carry(piece: Piece | None, precision: FloatArray | None) -> Piece | None:
+    """Return *piece* holding the precision of what it was cut from."""
     if piece is not None:
-        piece.tolerance = tolerance
+        piece.precision = precision
     return piece
 
 
@@ -562,7 +571,7 @@ def _keep_points(piece: Piece, keep: npt.NDArray[np.bool_]) -> Piece | None:
             kept.append((corners[mask], owners[mask]))
     if not kept:
         return None
-    return Piece(piece.weights, piece.coords, 0, kept, tolerance=piece.tolerance)
+    return Piece(piece.weights, piece.coords, 0, kept, precision=piece.precision)
 
 
 def _sided(f: FloatArray) -> FloatArray:
@@ -1073,7 +1082,7 @@ def clip_lines(piece: Piece, normal: Sequence[float], offset: float) -> Piece | 
     segments, owners = _drop_zero_length(segments, owners)
     if not len(segments):
         return None
-    return Piece(weights, coords, 1, [(segments, owners)], tolerance=piece.tolerance)
+    return Piece(weights, coords, 1, [(segments, owners)], precision=piece.precision)
 
 
 # ======================================================================================

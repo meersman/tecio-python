@@ -263,6 +263,10 @@ none. A volume cuts to a surface, a surface to a line and a line to points:
   values.
 - A region is known by the strands of the zones it is cut from, so its strand
   and number stay the same over time whatever order the zones are listed in.
+  A `group="all"` slice takes its strand the same way: when a plane cuts other
+  zones at other times, as a block moving across it, the slices are other
+  strands, not one series. Where each sample is its own strand, combine them
+  with `stack_time(group="mesh")`.
 - Nodal values are interpolated. A cut cell keeps the value of its cell, and
   cell-centered values make the slice unstructured.
 - A slice keeps the solution time of its zone. Transient zones give a strand
@@ -311,13 +315,16 @@ history = ds.probe((0.4, 0.0712)).stack_time()  # a time history
   through the boxes of blocks of its cells instead, which needs no tree of a
   large grid.
 - A point in no zone has NaN. A point in more than one zone takes the values of
-  the first in strand order, and a warning tells when the zones differ there.
+  the first, in the order of `zones=` or of the dataset, and a warning tells
+  when the zones differ there. A strand keeps the place where it first comes,
+  so the same zone wins at every time.
 - Long thin cells, as in a boundary layer, hold points as well as any: only
   simplices of repeated nodes are left out. A point on a node or face takes
   nothing from the nodes off it, so a NaN there does not spread.
-- Polygons and polyhedra are split around the mean of their face nodes, the
-  pieces counted with the sign of their orientation, so a point in the opening
-  of a concave cell, where that mean may lie, is outside it.
+- Polygons and polyhedra are split around the mean of their face nodes,
+  but whether a point is in one is told by its faces: on one of them, or wound
+  around by them. A point in the opening of a concave cell, where that mean may
+  lie, is outside it, and a point on its faces or corners inside.
 - As for slices, the zones whose cells have the dimension of the grid hold the
   points. Set a 2-D grid to probe surfaces.
 - Transient zones give a probe per time, static zones holding points at every
