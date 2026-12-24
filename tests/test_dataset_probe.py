@@ -433,12 +433,13 @@ def _u_polygon() -> Dataset:
     return _polygon(_U_X, _U_Y)
 
 
-def _u_prism(split: bool = False, shift: float = 0.0) -> Dataset:
+def _u_prism(split: bool = False, shift: float = 0.0, second: bool = False) -> Dataset:
     """Return the U of :func:`_u_polygon` as one polyhedron, z 0 to 1.
 
     With *split*, a node at (0, 1, 0) splits the bottom edge x = 0 in two, the
     shape the same: the bottom face and the side face x = 0 have a node in line
-    with two others. *shift* moves it along every axis, its values not.
+    with two others, first in the bottom face's nodes, or with *second* second
+    in both. *shift* moves it along every axis, its values not.
     """
     extra = 1 if split else 0
     x = np.array(_U_X + [0.0] * extra + _U_X)
@@ -446,7 +447,7 @@ def _u_prism(split: bool = False, shift: float = 0.0) -> Dataset:
     z = np.r_[np.zeros(8 + extra), np.ones(8)]
     bottom = np.arange(8 + extra)
     top = np.arange(8) + 8 + extra
-    faces = [bottom[::-1], top]  # normals outward
+    faces = [np.roll(bottom[::-1], int(second)), top]  # normals outward
     for a in range(8):
         b = (a + 1) % 8
         side = [a, *([8] if split and a == 7 else []), b, top[b], top[a]]
@@ -464,6 +465,32 @@ def _u_prism(split: bool = False, shift: float = 0.0) -> Dataset:
         face_node_counts=[len(f) for f in faces],
         face_left_elements=np.full(len(faces), -1),
         face_right_elements=np.zeros(len(faces), dtype=int),
+    )
+    ds.set_grid("x", "y", "z")
+    return ds
+
+
+def _box(dx: float, dy: float, dz: float, field: Callable) -> Dataset:
+    """Return one box polyhedron, *dx* by *dy* by *dz*, of the nodal *field*."""
+    x = np.array([0.0, dx, dx, 0.0] * 2)
+    y = np.array([0.0, 0.0, dy, dy] * 2)
+    z = np.repeat([0.0, dz], 4)
+    faces = [
+        [0, 3, 2, 1],
+        [4, 5, 6, 7],
+        [0, 1, 5, 4],
+        [1, 2, 6, 5],
+        [2, 3, 7, 6],
+        [3, 0, 4, 7],
+    ]
+    ds = Dataset()
+    ds.create_poly_zone(
+        zone_type="FEPOLYHEDRON",
+        data={"x": x, "y": y, "z": z, "f": field(x, y, z)},
+        face_nodes=np.concatenate(faces),
+        face_node_counts=[4] * 6,
+        face_left_elements=np.full(6, -1),
+        face_right_elements=np.zeros(6, dtype=int),
     )
     ds.set_grid("x", "y", "z")
     return ds
@@ -623,6 +650,59 @@ class TestCells:
         points = np.array([(0.0, 0.0, 0.0), (0.1, 0.2, 1.0), (0.0, 0.0, 0.5)])
         np.testing.assert_allclose(
             _values(ds.probe(points)), _linear(*points.T), atol=1e-9
+        )
+
+    @pytest.mark.parametrize("second", [False, True])
+    def test_node_in_line(self, second: bool) -> None:
+        """A node in line with its neighbors keeps its value on its edges.
+
+        Demonstrates:
+        - The node splitting the edge x = 0 of the U's bottom has its value,
+          the points between it and its neighbors half of it
+        - So whichever node the faces' lists start with
+        """
+        prism = _u_prism(split=True, second=second)
+        f = np.zeros(17)
+        f[8] = 10.0
+        prism.zones[0]["f"] = f
+        points = [(0.0, 1.0, 0.0), (0.0, 0.5, 0.0), (0.0, 1.5, 0.0), (0.0, 1.0, 0.5)]
+        values = _values(prism.probe(points))
+        np.testing.assert_allclose(values[:3], [10.0, 5.0, 5.0], atol=1e-12)
+        assert 0.0 <= values[3] <= 10.0
+
+    @pytest.mark.parametrize("h", [1e-4, 1e-6, 1e-7, 1e-8, 1e-10])
+    def test_thin_box_face(self, h: float) -> None:
+        """On a face 1 by h of a box polyhedron, the value is that along x."""
+        ds = _box(1.0, h, 1.0, lambda x, y, z: x)
+        np.testing.assert_allclose(
+            _values(ds.probe([(0.75, h / 2, 0.0), (0.3, h / 4, 0.6)])),
+            [0.75, 0.3],
+            rtol=1e-9,
+        )
+
+    def test_thin_box_inside(self) -> None:
+        """A box 1 by 1e-9 by 1e-9 holds its center, and the values across it.
+
+        Demonstrates:
+        - A face 1 long and 1e-9 across is not degenerate
+        - A point 5e-10 from the long faces is inside, not on them
+        """
+        h = 1e-9
+        ones = _box(1.0, h, h, lambda x, y, z: np.ones_like(x))
+        np.testing.assert_array_equal(_values(ones.probe([(0.5, h / 2, h / 2)])), 1.0)
+        across = _box(1.0, h, h, lambda x, y, z: y / h)
+        np.testing.assert_allclose(
+            _values(across.probe([(0.5, h / 2, h / 2), (0.2, h / 4, h / 2)])),
+            [0.5, 0.25],
+            rtol=1e-6,
+        )
+
+    def test_thin_polygon(self) -> None:
+        """A polygon 1 by 1e-9 has the value across it at its middle."""
+        h = 1e-9
+        ds = _polygon([0.0, 1.0, 1.0, 0.0], [0.0, 0.0, h, h], [0.0, 0.0, 1.0, 1.0])
+        np.testing.assert_allclose(
+            _values(ds.probe([(0.5, h / 2), (0.25, h / 4)])), [0.5, 0.25], rtol=1e-6
         )
 
     def test_convex_polygon_rays(self) -> None:
