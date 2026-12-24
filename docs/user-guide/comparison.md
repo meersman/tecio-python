@@ -44,10 +44,10 @@ and arrays are not automatically aligned or broadcast between zones.
 and unstructured mesh types, point and cell data, and composite datasets.
 These correspond closely to Tecplot zones and value locations.
 
-VTK is preferable for mesh-based visualization and geometric operations,
-such as cutting surfaces, generating isosurfaces, and interpolation.
-tecio instead provides a NumPy-oriented interface for editing field
-components, preserving Tecplot's variable schema and sharing relationships,
+VTK is preferable for mesh-based visualization and general geometric
+operations, such as isosurfaces, clipping, and resampling onto another grid.
+tecio has planar slices, lines and point probes, and otherwise provides a
+NumPy-oriented interface for editing field components, preserving Tecplot's variable schema and sharing relationships,
 and writing native Tecplot files. Converting between the two models
 requires a mapping of cell types and metadata.
 

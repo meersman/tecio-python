@@ -161,8 +161,30 @@ def check_series(
                 "or the same cells in another order: a time series needs each cell "
                 "index to be the same cell at every time."
             )
+    _check_cuts(series)
     for position in range(len(names)) if positions is None else positions:
         _check_variable(series, position, names[position])
+
+
+def _check_cuts(series: Sequence[Zone]) -> None:
+    """Check that slices of a series come from the same edges and cells.
+
+    A slice records where its points and cells come from. On a moving mesh a
+    plane may cut other cells at other times: the slices have points, perhaps as
+    many, that are not the same points.
+
+    Raises:
+        ValueError: If the slices of the series are cut through other cells.
+    """
+    from ._slicing import CELLS_AUX
+
+    found = {z.auxdata.get(CELLS_AUX) for z in series}
+    if len(found) > 1:
+        raise ValueError(
+            "The slices of this time series cut other cells at other times, so "
+            "their points are not the same points: probe fixed points over time "
+            "with ds.probe(...) instead."
+        )
 
 
 def _same_cells(a: Zone, b: Zone) -> bool:
