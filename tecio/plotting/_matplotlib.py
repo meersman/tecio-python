@@ -245,11 +245,10 @@ def draw_field(
     colormap = plt.get_cmap(cmap)
     levels = _levels(spec) if spec.kind == "contour" else None
     extend = "neither" if levels is None else _extend(spec, levels)
-    norm = (
-        None
-        if levels is None
-        else colors.BoundaryNorm(levels, colormap.N, extend=extend)
-    )
+    # The norm depends on the levels and colormap alone, so plots sharing them
+    # color a value alike. Values past the ends take the end colors, and only
+    # the arrows of the color bar tell they are there.
+    norm = None if levels is None else colors.BoundaryNorm(levels, colormap.N)
     mesh_style = {"colors": kwargs.pop("color", "k"), "linewidths": 0.5}
     mesh_style["linewidths"] = kwargs.pop("linewidth", mesh_style["linewidths"])
     fill = kwargs.pop("facecolor", "0.8")
@@ -352,7 +351,7 @@ def draw_field(
     if norm is not None and colored and colorbar is not False:
         mappable = ScalarMappable(norm=norm, cmap=colormap)
         beside = ax if colorbar is None or colorbar is True else colorbar
-        ax.figure.colorbar(mappable, ax=beside, label=spec.color_label)
+        ax.figure.colorbar(mappable, ax=beside, label=spec.color_label, extend=extend)
     return ax
 
 

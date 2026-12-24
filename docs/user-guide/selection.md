@@ -152,6 +152,78 @@ data is copied and values changed in place show in both. Pass `copy=True` to
 {meth}`~tecio.Dataset.merge` or {meth}`~tecio.Dataset.add_zone` for independent
 arrays.
 
+## Time series
+
+Zones of the same cells at several solution times are a time series.
+{meth}`~tecio.Dataset.time_series` returns the values of one variable over the
+series, time last, for spectra and averages. Time is the last axis here as in
+{meth}`~tecio.Dataset.stack_time`, and NumPy's and SciPy's FFT and spectral
+functions work along the last axis by default:
+
+```python
+t, p = ds.time_series("pres")  # (T,) and (534, 130, T)
+spectrum = np.fft.rfft(p - p.mean(axis=-1, keepdims=True))
+```
+
+The solution times need not be evenly spaced, and neither method resamples
+them. A discrete Fourier transform, as above, assumes evenly spaced samples:
+check `np.diff(t)` first, or interpolate in time, or use a method for uneven
+samples such as `scipy.signal.lombscargle`.
+
+{meth}`~tecio.Dataset.stack_time` makes a series one zone with time as a
+dimension, to plot, slice and write like any other zone:
+
+```python
+xt = ds.stack_time()  # 534 x 1 x 130 walls -> 534 x 130 x T
+xt.set_grid(x="x", y="t")
+xt.plot.contour("pres")
+xt.write("wall_time.szplt")
+```
+
+| Zones of the series | Stacked zone |
+| --- | --- |
+| Ordered lines and surfaces | Time as the last index: I becomes I x T, I x J becomes I x J x T, I x 1 x K becomes I x K x T |
+| FELINESEG | FEQUADRILATERAL |
+| FETRIANGLE, FEQUADRILATERAL, FEMIXED triangles and quadrilaterals | FEBRICK, a triangle making a prism with repeated nodes |
+| Ordered volumes, FE volumes | None: cut them first |
+
+- Each strand is a series and makes one zone. Zones of other strands are
+  combined only when `group=` says so, since zones of the same size need not
+  be the same region. For files that write each sample as its own strand,
+  `group="mesh"` makes a series of the zones of each type and size, so a file
+  of walls and planes stacks to one wall zone and one plane zone, and
+  `group="all"` makes all the zones given one series. By default the
+  transient zones are stacked, `zones=` picks others.
+- However they are grouped, the zones of a series must match: one zone type,
+  the same dimensions or numbers of nodes and cells, the same connectivity in
+  the same order (set, for finite-element zones), and each variable passive in
+  all of them or none, at one value location, of one shape and in one
+  nondimensional state. Coordinates
+  may change, as on a moving or deforming mesh: what matters is that a node or
+  cell index is the same node or cell at every time. Solution times must be
+  finite and distinct. {meth}`~tecio.Dataset.time_series` checks the same, for
+  its variable.
+- Every series is checked before any is stacked, so one that does not match
+  raises before anything is built.
+- Time is the slowest index of an ordered zone: indices of one node are
+  dropped, the others keep their order, and time follows them, so every node
+  of one time comes before the next. Indices are not tied to coordinates, an
+  xz-plane may well be I x J, and an I x 1 x K wall becomes I x K x T, its K
+  now J. A surface whose I turns counterclockwise to J in its two
+  coordinates stacks to a right-handed volume in those coordinates and time.
+  `axis=` instead keeps the indices as they are and puts time on the index of
+  one node it names.
+- A new nodal variable, `t` or `name=`, holds the time of each node. The zone
+  is static, with the auxiliary data of the first zone of the series.
+- A cell between two times holds the cell-centered value of the earlier one.
+
+A node of every zone stacked is a time history, a point probe by index:
+
+```python
+history = ds.isel(i=400, k=0).stack_time()  # one I-ordered line, I = time
+history.plot.line("t", "pres")
+```
+
 ## Scope of selection
 
 `isel` is an index-space operation on ordered zones, and `where` fills or

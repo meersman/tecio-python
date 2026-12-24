@@ -4565,6 +4565,173 @@ class Dataset:
                 out._replace_zone(index, ordered_to_fe(zone, memo))
         return out
 
+    def _transient(self, zones: ZoneKeys) -> list[Zone]:
+        """Return the zones named, or the transient zones, for a time series.
+
+        Raises:
+            ValueError: If no zone is selected.
+        """
+        if zones is None:
+            picked = [z for z in self._zones if z.strand_id != 0]
+            if not picked:
+                raise ValueError(
+                    "The dataset has no transient zones, name the zones of the time "
+                    "series with zones=."
+                )
+            return picked
+        picked = list(self.select(zones)._zones)
+        if not picked:
+            raise ValueError("No zones are selected.")
+        return picked
+
+    def time_series(
+        self, variable: str | int, zones: ZoneKeys = None, *, group: str = "strand"
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[Any]]:
+        """Return the values of *variable* in a time series of zones, time last.
+
+        A time series is a list of zones with the same cells at different times. By
+        default each strand is a series. Files that write each sample as its own
+        strand are combined with *group*: ``"mesh"`` makes a series of the zones of
+        one type and size, ``"all"`` a series of all the zones given. Zones of other
+        strands are never combined unless *group* says so, since zones of the same
+        size need not be the same region.
+
+        However they are grouped, the zones of a series must match: one zone type,
+        the same dimensions or numbers of nodes and cells, the same connectivity in
+        the same order, and each variable passive in all or none of them, in one
+        value location, shape and nondimensional state. Coordinates may change, as
+        on a moving mesh: what matters is that a node or cell index is the same node
+        or cell at every time. Solution times must be finite and distinct. The
+        zones must be one series, sorted by solution time here.
+
+        The times need not be evenly spaced, and are not resampled: a discrete
+        Fourier transform of the values assumes they are.
+
+        Time is the last axis, as in :meth:`stack_time` and as NumPy's and SciPy's
+        FFT and spectral functions take it by default, so ``values[..., n]`` is the
+        array of the variable at ``times[n]``.
+
+        Args:
+            variable: Name or 0-based index of the variable.
+            zones: The zones of the series, 0-based indices or titles. Defaults to
+                the transient zones.
+            group: ``"strand"``, ``"mesh"`` or ``"all"``, how zones form series.
+
+        Returns:
+            The times ``(T,)``, and the values ``(*shape, T)`` with the shape of the
+            variable in one zone.
+
+        Raises:
+            ValueError: If the zones are not one series or do not match, or the
+                variable is passive in them.
+
+        Example:
+            >>> t, p = ds.time_series("p")  # 534 x 1 x 130 walls: (534, 130, T)
+            >>> spectrum = np.fft.rfft(p - p.mean(axis=-1, keepdims=True))
+        """
+        from ._timeseries import check_series, time_series, values_over_time
+
+        name = self._resolve_names([variable])[0]
+        series = time_series(self._transient(zones), group)
+        if len(series) > 1:
+            strands = sorted({z.strand_id for s in series for z in s})
+            hint = (
+                " When each sample is its own strand, combine them with "
+                "group='mesh' or group='all'."
+                if all(len(s) == 1 for s in series)
+                else ""
+            )
+            raise ValueError(
+                f"The zones are {len(series)} time series, strands {strands}. Pick "
+                f"one with zones=.{hint}"
+            )
+        steps = series[0]
+        position = self._var_pos[name]
+        check_series(steps, self.variable_names, [position])
+        times = np.array([z.solution_time for z in steps], dtype=np.float64)
+        return times, values_over_time(steps, position, name)
+
+    def stack_time(
+        self,
+        zones: ZoneKeys = None,
+        *,
+        name: str = "t",
+        axis: str | None = None,
+        group: str = "strand",
+    ) -> Dataset:
+        """Return a dataset of one zone per time series, with time as a dimension.
+
+        A time series is a list of zones with the same cells at different times. By
+        default each strand is a series. Files that write each sample as its own
+        strand are combined with *group*: ``"mesh"`` makes a series of the zones of
+        one type and size, ``"all"`` a series of all the zones given. Zones of other
+        strands are never combined unless *group* says so, since zones of the same
+        size need not be the same region.
+
+        However they are grouped, the zones of a series must match: one zone type,
+        the same dimensions or numbers of nodes and cells, the same connectivity in
+        the same order, and each variable passive in all or none of them, in one
+        value location, shape and nondimensional state. Coordinates may change, as
+        on a moving mesh: what matters is that a node or cell index is the same node
+        or cell at every time. Solution times must be finite and distinct. Every
+        series is checked before any is built, so a series that does not match
+        leaves nothing half made.
+
+        Each series becomes one static zone of the next cell dimension:
+
+        - An ordered zone takes time as its slowest index, after the indices of
+          more than one node, which keep their order: an I line becomes an I x T
+          surface, an I x J surface an I x J x T volume, and an I x 1 x K surface
+          an I x K x T volume, its K now J. A node of every zone, as a probe by
+          index, becomes a T line. With *axis*, the indices stay as they are and
+          time takes that index of one node instead.
+        - A FELINESEG zone becomes FEQUADRILATERAL. FETRIANGLE and
+          FEQUADRILATERAL zones, and FEMIXED zones of triangles and
+          quadrilaterals, become FEBRICK, a triangle a prism with repeated nodes.
+
+        A new nodal variable *name* holds the solution time of each node. A cell
+        between two times holds the cell-centered values of the earlier one. The
+        zone takes the auxiliary data of the first zone, and a title from the first
+        and last. Volume zones have no dimension left: cut them first, with
+        :meth:`isel`.
+
+        Args:
+            zones: The zones to stack, 0-based indices or titles. Defaults to the
+                transient zones.
+            name: Name of the new time variable.
+            axis: The index of ordered zones that takes time, ``"i"``, ``"j"`` or
+                ``"k"``, one of a single node, keeping the other indices. By
+                default time is the last index.
+            group: ``"strand"``, ``"mesh"`` or ``"all"``, how zones form series.
+
+        Returns:
+            A new dataset with the stacked zones, the variables, grid and metadata
+            of this one, and the time variable.
+
+        Raises:
+            ValueError: If *name* is a variable already, a series has one zone or
+                its zones do not match, or a zone is a volume.
+            NotImplementedError: For polygonal zones.
+
+        Example:
+            >>> xt = ds.stack_time()  # 534 x 1 x 130 walls -> 534 x 130 x T
+            >>> xt.set_grid(x="x", y="t")
+            >>> xt.plot.contour("p", zones=[0])
+        """
+        from ._timeseries import check_stack, stack_zones, time_series
+
+        if name in self._var_pos:
+            raise ValueError(f"Variable {name!r} exists, pick another name= for time.")
+        names = list(self.variable_names)
+        every = time_series(self._transient(zones), group)
+        for series in every:  # all checked before any array is made
+            check_stack(series, names, axis)
+        stacked = [stack_zones(series, names, name, axis) for series in every]
+        out = self.select(zones=[])
+        for zone in stacked:
+            out.add_zone(zone)
+        return out
+
     def _reference_aux(self, names: Sequence[str]) -> dict[str, str]:
         """Return the reference state as the dataset auxiliary data of a file.
 
