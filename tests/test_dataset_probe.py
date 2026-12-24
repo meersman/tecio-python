@@ -402,10 +402,16 @@ _U_Y = [0.0, 0.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0]
 
 
 def _polygon(
-    x: Sequence[float], y: Sequence[float], f: npt.ArrayLike | None = None
+    x: Sequence[float],
+    y: Sequence[float],
+    f: npt.ArrayLike | None = None,
+    dtype: type = np.float64,
 ) -> Dataset:
-    """Return one polygon of the nodes given, counterclockwise, *f* linear if None."""
-    x, y = np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
+    """Return one polygon of the nodes given, counterclockwise, *f* linear if None.
+
+    The coordinates are stored as *dtype*.
+    """
+    x, y = np.asarray(x, dtype=dtype), np.asarray(y, dtype=dtype)
     ring = np.arange(len(x))
     ds = Dataset()
     ds.create_poly_zone(
@@ -470,11 +476,22 @@ def _u_prism(split: bool = False, shift: float = 0.0, second: bool = False) -> D
     return ds
 
 
-def _box(dx: float, dy: float, dz: float, field: Callable) -> Dataset:
-    """Return one box polyhedron, *dx* by *dy* by *dz*, of the nodal *field*."""
-    x = np.array([0.0, dx, dx, 0.0] * 2)
-    y = np.array([0.0, 0.0, dy, dy] * 2)
-    z = np.repeat([0.0, dz], 4)
+def _box(
+    dx: float,
+    dy: float,
+    dz: float,
+    field: Callable,
+    dtype: type = np.float64,
+    x0: float = 0.0,
+) -> Dataset:
+    """Return one box polyhedron, *dx* by *dy* by *dz*, of the nodal *field*.
+
+    The coordinates are stored as *dtype*, the box from x = *x0*; the field is
+    of the coordinates as stored, less *x0*.
+    """
+    x = np.array([x0, x0 + dx, x0 + dx, x0] * 2).astype(dtype)
+    y = np.array([0.0, 0.0, dy, dy] * 2).astype(dtype)
+    z = np.repeat([0.0, dz], 4).astype(dtype)
     faces = [
         [0, 3, 2, 1],
         [4, 5, 6, 7],
@@ -486,7 +503,14 @@ def _box(dx: float, dy: float, dz: float, field: Callable) -> Dataset:
     ds = Dataset()
     ds.create_poly_zone(
         zone_type="FEPOLYHEDRON",
-        data={"x": x, "y": y, "z": z, "f": field(x, y, z)},
+        data={
+            "x": x,
+            "y": y,
+            "z": z,
+            "f": field(
+                x.astype(np.float64) - x0, y.astype(np.float64), z.astype(np.float64)
+            ),
+        },
         face_nodes=np.concatenate(faces),
         face_node_counts=[4] * 6,
         face_left_elements=np.full(6, -1),
@@ -670,39 +694,97 @@ class TestCells:
         np.testing.assert_allclose(values[:3], [10.0, 5.0, 5.0], atol=1e-12)
         assert 0.0 <= values[3] <= 10.0
 
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    @pytest.mark.parametrize("second", [False, True])
+    def test_node_in_line_rotated(self, second: bool, dtype: type) -> None:
+        """Turned 30 degrees, the node is in line only to rounding: the same.
+
+        Demonstrates:
+        - The simplex of the mean and the nodes nearly in line does not fail
+        - The node and its edges keep their values, the opening holds no point
+        """
+        prism = _u_prism(split=True, second=second)
+        zone = prism.zones[0]
+        turn = np.radians(30.0)
+        c, s = np.cos(turn), np.sin(turn)
+        x, y = np.asarray(zone["x"]), np.asarray(zone["y"])
+        zone["x"] = (c * x - s * y).astype(dtype)
+        zone["y"] = (s * x + c * y).astype(dtype)
+        zone["z"] = np.asarray(zone["z"]).astype(dtype)
+        f = np.zeros(17)
+        f[8] = 10.0
+        zone["f"] = f
+        points = np.array(
+            [(0, 1, 0), (0, 0.5, 0), (0, 1.5, 0), (1.2, 1.1, 0), (1.5, 1.5, 0.5)],
+            dtype=np.float64,
+        )
+        turned = points.copy()
+        turned[:, 0] = c * points[:, 0] - s * points[:, 1]
+        turned[:, 1] = s * points[:, 0] + c * points[:, 1]
+        values = _values(prism.probe(turned))
+        np.testing.assert_allclose(values[:3], [10.0, 5.0, 5.0], rtol=1e-5)
+        assert np.isnan(values[3:]).all()
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
     @pytest.mark.parametrize("h", [1e-4, 1e-6, 1e-7, 1e-8, 1e-10])
-    def test_thin_box_face(self, h: float) -> None:
+    def test_thin_box_face(self, h: float, dtype: type) -> None:
         """On a face 1 by h of a box polyhedron, the value is that along x."""
-        ds = _box(1.0, h, 1.0, lambda x, y, z: x)
+        ds = _box(1.0, h, 1.0, lambda x, y, z: x, dtype)
+        h = float(dtype(h))
         np.testing.assert_allclose(
             _values(ds.probe([(0.75, h / 2, 0.0), (0.3, h / 4, 0.6)])),
             [0.75, 0.3],
             rtol=1e-9,
         )
 
-    def test_thin_box_inside(self) -> None:
-        """A box 1 by 1e-9 by 1e-9 holds its center, and the values across it.
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    @pytest.mark.parametrize("h", [1e-4, 1e-6, 1e-7, 1e-9])
+    def test_thin_box_inside(self, h: float, dtype: type) -> None:
+        """A box 1 by h by h holds its center, and the values across it.
 
         Demonstrates:
-        - A face 1 long and 1e-9 across is not degenerate
-        - A point 5e-10 from the long faces is inside, not on them
+        - A face 1 long and h across is not degenerate
+        - A point h / 2 from the long faces is inside, not on them
+        - So in single precision too, which holds h as it holds 1
         """
-        h = 1e-9
-        ones = _box(1.0, h, h, lambda x, y, z: np.ones_like(x))
+        ones = _box(1.0, h, h, lambda x, y, z: np.ones_like(x), dtype)
+        h = float(dtype(h))
         np.testing.assert_array_equal(_values(ones.probe([(0.5, h / 2, h / 2)])), 1.0)
-        across = _box(1.0, h, h, lambda x, y, z: y / h)
+        across = _box(1.0, h, h, lambda x, y, z: y / h, dtype)
         np.testing.assert_allclose(
             _values(across.probe([(0.5, h / 2, h / 2), (0.2, h / 4, h / 2)])),
             [0.5, 0.25],
             rtol=1e-6,
         )
 
-    def test_thin_polygon(self) -> None:
-        """A polygon 1 by 1e-9 has the value across it at its middle."""
-        h = 1e-9
-        ds = _polygon([0.0, 1.0, 1.0, 0.0], [0.0, 0.0, h, h], [0.0, 0.0, 1.0, 1.0])
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    @pytest.mark.parametrize("h", [1e-4, 1e-6, 1e-7, 1e-9])
+    def test_thin_polygon(self, h: float, dtype: type) -> None:
+        """A polygon 1 by h has the value across it at its middle."""
+        ds = _polygon(
+            [0.0, 1.0, 1.0, 0.0], [0.0, 0.0, h, h], [0.0, 0.0, 1.0, 1.0], dtype
+        )
+        h = float(dtype(h))
         np.testing.assert_allclose(
             _values(ds.probe([(0.5, h / 2), (0.25, h / 4)])), [0.5, 0.25], rtol=1e-6
+        )
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    @pytest.mark.parametrize("x0", [0.0, 1e6])
+    def test_translated_box(self, x0: float, dtype: type) -> None:
+        """A unit box far along x holds its points as at the origin.
+
+        Demonstrates:
+        - Single precision at x = 1e6 is coarse along x only: the center, and
+          points a quarter in from the faces normal to y and z, take the
+          values of the box, not of its faces
+        """
+        ds = _box(1.0, 1.0, 1.0, lambda x, y, z: x + 2.0 * y + 4.0 * z, dtype, x0)
+        points = np.array([(0.5, 0.5, 0.5), (0.5, 0.25, 0.5), (0.5, 0.5, 0.75)])
+        np.testing.assert_allclose(
+            _values(ds.probe(points + [x0, 0.0, 0.0])),
+            points @ [1.0, 2.0, 4.0],
+            rtol=1e-9,
         )
 
     def test_convex_polygon_rays(self) -> None:

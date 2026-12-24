@@ -327,8 +327,10 @@ history = ds.probe((0.4, 0.0712)).stack_time()  # a time history
   lie, is outside it, and a point on its faces or corners inside. A point on a
   face takes the values of the face's nodes only, a node's own value on a
   node, whatever field they hold, nodes in line with others included. A point
-  is on a face within the rounding of the grid or a little of the cell's
-  depth, so polyhedra 1e-9 thin hold their points as any other.
+  is on a face within a little of the cell's depth, or the rounding of the
+  stored coordinates along the axes crossing the face, so polyhedra 1e-9 thin
+  hold their points as any other, in single precision too, and far from the
+  origin.
 - As for slices, the zones whose cells have the dimension of the grid hold the
   points. Set a 2-D grid to probe surfaces.
 - Transient zones give a probe per time, static zones holding points at every

@@ -24,9 +24,11 @@ the point adding up to a turn. A point on a face takes the weights of the
 face's own nodes, of a node it is on first, then of an edge; a point inside,
 those of a simplex holding it, of nodes of the cell and their mean, none
 negative. Nodes and edges are those of the faces themselves, nodes in line
-with others too. A point is on a face within the rounding of the grid, or a
-little of the cell's depth across it, so the thin cells of a boundary layer
-hold points inside them. Faces are measured from one of their nodes, so faces
+with others too. A point is on a face within a little of the cell's depth
+across it, or the rounding of the coordinates as stored along each axis, as
+far as that axis crosses the face, so the thin cells of a boundary layer hold
+points inside them, in single precision too. A face is degenerate only to the
+rounding of float64, which holds stored float32 coordinates exactly. Faces are measured from one of their nodes, so faces
 far from the origin are as good as any.
 """
 
@@ -64,6 +66,8 @@ _NEAREST = (8, 64)
 _BLOCK = 8
 _GROUP = 32  # boxes per group of a box search
 _TOLERANCE = 1e-9
+_ROUNDINGS = 8.0  # roundings of float64 a computed distance may be off
+_EPS64 = float(np.finfo(np.float64).eps)
 _CHUNK = 2**18
 
 
@@ -448,7 +452,9 @@ class Locator:
         depth = np.where(
             across > 0.0, measure[pair_of] / np.where(across > 0, across, 1), 0
         )
-        mu, on, level, degenerate, tol = _on_element(corners, at, depth, self._eps)
+        mu, on, level, degenerate, tol, near = _on_element(
+            corners, at, depth, self._eps
+        )
         on &= real & ~degenerate
         edges = _NO_EDGES
         if dimension == 3:
@@ -456,7 +462,7 @@ class Locator:
             node = edge = np.zeros(len(on), dtype=bool)
             if on.any():
                 in_face, positive, edges = self._in_faces(
-                    at, face, pair_of, on, corners, tol
+                    at, face, pair_of, on, corners, tol, near
                 )
                 on &= in_face
         else:
@@ -495,14 +501,12 @@ class Locator:
         return self._areas
 
     @property
-    def _eps(self) -> float:
-        """The machine epsilon of the grid, the coarsest of its variables."""
-        eps = [
-            float(np.finfo(g.dtype).eps)
+    def _eps(self) -> FloatArray:
+        """The machine epsilon of each grid variable as stored, 0 if exact."""
+        return np.array([
+            float(np.finfo(g.dtype).eps) if np.issubdtype(g.dtype, np.floating) else 0.0
             for g in self.src.grid
-            if np.issubdtype(g.dtype, np.floating)
-        ]
-        return max(eps, default=float(np.finfo(np.float64).eps))
+        ])
 
     def _poly_simplices(self, cells: IntArray):
         """Split candidate poly cells around the mean of their face nodes.
@@ -629,6 +633,7 @@ class Locator:
         on: npt.NDArray[np.bool_],
         corners: FloatArray,
         tol: FloatArray,
+        near: FloatArray,
     ) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.bool_], _Edges]:
         """Return which triangles holding points are in their face, and facing it.
 
@@ -643,7 +648,9 @@ class Locator:
         key = pair_of[flat] * np.int64(len(self.faces()[2])) + faces[flat]
         _, first, inverse = np.unique(key, return_index=True, return_inverse=True)
         lead = flat[first]
-        held, normal, edges = self._in_face(points[lead], faces[lead], tol[lead])
+        held, normal, edges = self._in_face(
+            points[lead], faces[lead], tol[lead], near[lead]
+        )
         edges.pair = pair_of[lead][edges.pair]
         in_face = np.zeros(len(on), dtype=bool)
         in_face[flat] = held[inverse]
@@ -654,12 +661,14 @@ class Locator:
         return in_face, facing, edges
 
     def _in_face(
-        self, points: FloatArray, faces: IntArray, tol: FloatArray
+        self, points: FloatArray, faces: IntArray, tol: FloatArray, near: FloatArray
     ) -> tuple[npt.NDArray[np.bool_], FloatArray, _Edges]:
         """Return whether points on a triangle of a face's fan are in the face.
 
-        A point within *tol* of a node or an edge of the face is on it, every
-        node of the face counted, those in line with others too. Otherwise a
+        A point is off the face's plane by at most *tol*. It is on a node or an
+        edge of the face within *near*, or the rounding of the stored
+        coordinates across the edge, every node of the face counted, those in
+        line with others too. Otherwise a
         plane face holds the point when the point is in its plane and its edges
         wind around it, seen along the axis its normal is nearest; a face not
         in one plane is its fan of triangles. Coordinates are taken from the
@@ -680,24 +689,6 @@ class Locator:
         a = self.coords[ids_a] - ref[which]
         b = self.coords[ids_b] - ref[which]
         p = points - ref
-        # The node or edge each point is on, a node first
-        e = b - a
-        q = p[which] - a
-        length2 = np.einsum("ij,ij->i", e, e)
-        length = np.sqrt(length2)
-        t = np.einsum("ij,ij->i", q, e) / np.where(length2 > 0, length2, 1.0)
-        slack = tol[which] / np.where(length > 0, length, 1.0)
-        t = np.where(np.abs(t) <= slack, 0.0, np.where(np.abs(t - 1) <= slack, 1.0, t))
-        gap = np.linalg.norm(q - t[:, None] * e, axis=1)
-        near = (length2 > 0) & (gap <= tol[which]) & (t >= 0.0) & (t <= 1.0)
-        near |= np.linalg.norm(q, axis=1) <= tol[which]  # on node a
-        t = np.where(near & (np.linalg.norm(q, axis=1) <= tol[which]), 0.0, t)
-        kind = np.where((t == 0.0) | (t == 1.0), 0, 1)
-        hits = np.flatnonzero(near)
-        order = hits[np.lexsort((kind[hits], which[hits]))]
-        _, best = np.unique(which[order], return_index=True)
-        best = order[best]
-        edges = _Edges(which[best], ids_a[best], ids_b[best], t[best], kind[best])
         # The face's normal by Newell's method, whatever its triangles' shapes
         normal = np.stack(
             [
@@ -708,6 +699,37 @@ class Locator:
         ).astype(np.float64)
         length_n = np.linalg.norm(normal, axis=1)
         unit = normal / np.where(length_n > 0.0, length_n, 1.0)[:, None]
+        # The node or edge each point is on, a node first. The stored rounding
+        # counts along each axis, by how much the axis crosses the edge
+        rounding = self._eps * np.maximum(
+            np.abs(self.coords[ids_a]), np.abs(self.coords[ids_b])
+        )
+        e = b - a
+        q = p[which] - a
+        length2 = np.einsum("ij,ij->i", e, e)
+        length = np.sqrt(length2)
+        safe = np.where(length > 0, length, 1.0)
+        across = np.cross(unit[which], e) / safe[:, None]
+        slack_across = np.maximum(
+            near[which], np.einsum("ij,ij->i", np.abs(across), rounding)
+        )
+        slack_along = np.maximum(
+            near[which], np.einsum("ij,ij->i", np.abs(e) / safe[:, None], rounding)
+        )
+        t = np.einsum("ij,ij->i", q, e) / (safe * safe)
+        step = slack_along / safe
+        t = np.where(np.abs(t) <= step, 0.0, np.where(np.abs(t - 1) <= step, 1.0, t))
+        gap = np.linalg.norm(q - t[:, None] * e, axis=1)
+        on_node = (np.abs(q) <= np.maximum(near[which][:, None], rounding)).all(axis=1)
+        hit = (length2 > 0) & (gap <= slack_across) & (t >= 0.0) & (t <= 1.0)
+        hit |= on_node
+        t = np.where(on_node, 0.0, t)
+        kind = np.where((t == 0.0) | (t == 1.0), 0, 1)
+        hits = np.flatnonzero(hit)
+        order = hits[np.lexsort((kind[hits], which[hits]))]
+        _, best = np.unique(which[order], return_index=True)
+        best = order[best]
+        edges = _Edges(which[best], ids_a[best], ids_b[best], t[best], kind[best])
         off_plane = np.zeros(len(faces))
         np.maximum.at(off_plane, which, np.abs(np.einsum("ij,ij->i", a, unit[which])))
         level = (length_n > 0.0) & (off_plane <= tol)  # the face is in one plane
@@ -874,28 +896,34 @@ def _winding(corners: FloatArray, points: FloatArray) -> FloatArray:
 
 
 def _on_element(
-    corners: FloatArray, points: FloatArray, depth: FloatArray, eps: float
+    corners: FloatArray, points: FloatArray, depth: FloatArray, eps: FloatArray
 ) -> tuple[
     FloatArray,
     npt.NDArray[np.bool_],
     npt.NDArray[np.bool_],
     npt.NDArray[np.bool_],
     FloatArray,
+    FloatArray,
 ]:
     """Return where points are on the first faces of simplices, and the weights.
 
     The face of a simplex is all its vertices but the last, an edge in 2-D, a
-    triangle in 3-D, taken from its first vertex. A point is on its line or
-    plane within the rounding of coordinates of machine epsilon *eps* there, or
-    a little of the cell's *depth* across the face. A face of no length, or of
-    nodes in one line within that rounding, is degenerate: it holds no point
-    and lies in no line or plane. A long thin face is not.
+    triangle in 3-D, taken from its first vertex. A face of no length, or of
+    nodes in one line, to the rounding of float64 the geometry is computed in,
+    is degenerate: it holds no point and lies in no line or plane. A long thin
+    face is not, however coarse the stored coordinates.
+
+    A point is in the face's line or plane within a little of the cell's
+    *depth* across the face, or the rounding of float64 there, or that of the
+    coordinates as stored, of machine epsilon *eps* along each axis, as far as
+    the axis crosses the face: float32 coordinates at x = 1e6 are coarse along
+    x only.
 
     Returns:
         The weights of the face's vertices at the point, its nearest place in
         the face's line or plane, whether the point is on the face, whether it
-        is in its line or plane, whether the face is degenerate, and the
-        distance from it that is on it.
+        is in its line or plane, whether the face is degenerate, how far from
+        its line or plane is on it, and that without the stored rounding.
     """
     d = corners.shape[2]
     base = corners[:, 0]
@@ -904,22 +932,27 @@ def _on_element(
     longest = np.linalg.norm(sides, axis=2).max(axis=1)
     if d == 3:
         longest = np.maximum(longest, np.linalg.norm(sides[:, 1] - sides[:, 0], axis=1))
-    rounding = 8.0 * eps * (np.abs(corners[:, :d]).max(axis=(1, 2)) + longest)
-    tol = np.maximum(rounding, _TOLERANCE * depth)
+    magnitude = np.abs(corners[:, :d]).max(axis=1)  # (n, d), along each axis
+    computed = _ROUNDINGS * _EPS64 * (magnitude.max(axis=1) + longest)
+    near = np.maximum(computed, _TOLERANCE * depth)
     if d == 2:
         edge = sides[:, 0]
-        degenerate = longest <= rounding
+        degenerate = longest <= computed
         safe = np.where(degenerate, 1.0, longest)
         t = np.einsum("ij,ij->i", q, edge) / (safe * safe)
         cross = edge[:, 0] * q[:, 1] - edge[:, 1] * q[:, 0]
+        unit = np.abs(edge[:, ::-1]) / safe[:, None]
+        tol = np.maximum(near, np.einsum("ij,ij->i", unit, eps * magnitude))
         level = ~degenerate & (np.abs(cross) / safe <= tol)
         mu = np.column_stack([1.0 - t, t])
     else:
         u, v = sides[:, 0], sides[:, 1]
         normal = np.cross(u, v)
         area = np.linalg.norm(normal, axis=1)
-        degenerate = area <= rounding * longest
+        degenerate = area <= computed * longest
         safe = np.where(degenerate, 1.0, area)
+        unit = np.abs(normal) / safe[:, None]
+        tol = np.maximum(near, np.einsum("ij,ij->i", unit, eps * magnitude))
         # By cross products, not differences of dot products, which cancel in
         # long thin triangles
         s = np.einsum("ij,ij->i", np.cross(q, v), normal) / (safe * safe)
@@ -932,7 +965,7 @@ def _on_element(
     total = mu.sum(axis=1, keepdims=True)
     mu = np.where(on[:, None], mu / np.where(total > 0.0, total, 1.0), mu)
     mu = np.where(np.abs(mu - 1.0) <= _TOLERANCE, 1.0, mu)
-    return mu, on, level, degenerate, tol
+    return mu, on, level, degenerate, tol, near
 
 
 def _barycentric(
@@ -950,14 +983,29 @@ def _barycentric(
     """
     d = corners.shape[2]
     base = corners[:, 0]
-    edges = np.transpose(corners[:, 1:] - base[:, None], (0, 2, 1))  # (n, d, d)
-    det = np.linalg.det(edges)
+    e = corners[:, 1:] - base[:, None]  # (n, d, d), an edge per row
+    q = points - base
+    # The rows of the adjugate of the edges: the coordinates are their products
+    # with the point over the determinant, which never fails as a solve of a
+    # nearly singular simplex may
+    if d == 1:
+        adjugate = np.ones((len(e), 1, 1))
+    elif d == 2:
+        adjugate = np.stack([e[:, 1, ::-1] * [1, -1], e[:, 0, ::-1] * [-1, 1]], axis=1)
+    else:
+        adjugate = np.stack(
+            [
+                np.cross(e[:, 1], e[:, 2]),
+                np.cross(e[:, 2], e[:, 0]),
+                np.cross(e[:, 0], e[:, 1]),
+            ],
+            axis=1,
+        )
+    det = np.einsum("ij,ij->i", e[:, 0], adjugate[:, 0])
     good = ~repeated & np.isfinite(det) & (det != 0.0)
     lam = np.full((len(corners), d + 1), -1.0)
     if good.any():
-        solved = np.linalg.solve(edges[good], (points[good] - base[good])[:, :, None])[
-            :, :, 0
-        ]
+        solved = np.einsum("nij,nj->ni", adjugate[good], q[good]) / det[good, None]
         lam[good, 1:] = solved
         lam[good, 0] = 1.0 - solved.sum(axis=1)
     inside = good & (lam >= -_TOLERANCE).all(axis=1)
