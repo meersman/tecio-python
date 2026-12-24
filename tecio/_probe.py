@@ -17,11 +17,15 @@ layer is as good as any.
 
 A polygon or polyhedron is split around the mean of its face nodes, one simplex
 per face (per triangle of a face in 3-D). In a concave cell that mean may lie
-outside it, and the simplices overlap, so they do not say whether a point is in
-the cell: it is when on a face of the cell, or when the faces wind around it,
-the angles (solid angles in 3-D) they are seen at from the point adding up to a
-turn. The point then takes the weights of a simplex holding it, of the face it
-is on first: weights of nodes of the cell and of their mean, none negative.
+outside it, or on its boundary, and the simplices overlap, so they do not say
+whether a point is in the cell: it is when on a face of the cell, or when the
+faces wind around it, the angles (solid angles in 3-D) they are seen at from
+the point adding up to a turn. A point on a face takes the weights of the
+face's own nodes, of a node it is on first, then of an edge; a point inside,
+those of a simplex holding it, of nodes of the cell and their mean, none
+negative. Faces are measured from one of their nodes, and a face in a plane is
+tested whole, so faces far from the origin, or with nodes in line, are as good
+as any.
 """
 
 from __future__ import annotations
@@ -338,7 +342,7 @@ class Locator:
             return cell >= 0
         sides = None
         if self.src.is_poly:
-            simplices, nodes, sides, face_of, weights_of = self._poly_simplices(cells)
+            simplices, nodes, sides, fans, weights_of = self._poly_simplices(cells)
         else:
             corners = self.corners(cells)
             pattern = _SIMPLICES[corners.shape[1]]
@@ -358,22 +362,41 @@ class Locator:
         if sides is not None:
             # Whether the point is in the cell does not come from the pieces of
             # the split, which overlap in a concave cell: it is on a face of
-            # the cell, or else the faces wind around it. A face whose plane
-            # holds the point is seen at no angle, or on it at none defined, so
-            # it is left out of the winding. The weights are those of any piece
-            # holding the point, the face's own first.
+            # the cell, or else the faces wind around it. A point on a face
+            # takes the weights of the face's nodes, a node's own first, then
+            # an edge's, so the mean of the face nodes, which may lie on the
+            # boundary, takes no part there.
             side = sides.ravel()
-            turns, level, on_face = _winding(corners_xyz, at)
-            level &= side != 0
-            on_face = on_face & level
-            if self.src.dimension == 3 and on_face.any():
-                on_face[on_face] = self._in_face(at[on_face], face_of.ravel()[on_face])
-            boundary = np.bincount(pair_of[on_face], minlength=len(owners)) > 0
-            turns = np.where(level, 0.0, side * turns)
+            mu, on, level, degenerate = _on_element(corners_xyz, at)
+            real = side != 0
+            on &= real & ~degenerate
+            positive = np.ones(len(on), dtype=bool)
+            edge = on & (mu == 0.0).any(axis=1)
+            if self.src.dimension == 3 and on.any():
+                face, k = fans[0].ravel(), fans[1].ravel()
+                in_face, positive = self._in_faces(at, face, pair_of, on, corners_xyz)
+                on &= in_face
+                # Of a fan's triangle (0, k, k + 1), the edges of the face are
+                # (k, k + 1), and (0, k) or (k + 1, 0) at the fan's ends only
+                offsets = self.faces()[0]
+                last = offsets[face + 1] - offsets[face] - 1
+                edge = on & (
+                    (mu[:, 0] == 0.0)
+                    | ((mu[:, 2] == 0.0) & (k == 1))
+                    | ((mu[:, 1] == 0.0) & (k + 1 == last))
+                )
+            boundary = np.bincount(pair_of[on], minlength=len(owners)) > 0
+            # A face element whose line or plane holds the point is seen at no
+            # angle, or on it at none defined: it is left out of the winding
+            turns = _winding(corners_xyz, at)
+            turns = np.where(real & ~level & ~degenerate, side * turns, 0.0)
             winding = np.bincount(pair_of, weights=turns, minlength=len(owners))
             inside = boundary | (np.abs(winding) > 0.5)
-            ok &= inside[pair_of]
-            rank = (~(ok & on_face)).astype(np.int64)
+            edge &= on
+            node = on & (mu == 1.0).any(axis=1)
+            ok = np.where(boundary[pair_of], on, ok & inside[pair_of])
+            lam = np.where(on[:, None], np.c_[mu, np.zeros(len(mu))], lam)
+            rank = np.select([node, edge, positive], [0, 1, 2], 3)
         hit = np.flatnonzero(ok)
         # The first simplex holding each point
         point_of = owners[pair_of[hit]]
@@ -432,6 +455,7 @@ class Locator:
         owner_pair = []
         owner_side = []
         owner_face = []
+        owner_fan = []  # k of the fan's triangle (0, k, k + 1) of its face
         if dimension == 2:
             a = nodes[offsets[faces]]
             b = nodes[offsets[faces] + 1]
@@ -439,6 +463,7 @@ class Locator:
             owner_pair.append(pair)
             owner_side.append(face_sides)
             owner_face.append(faces)
+            owner_fan.append(np.ones(len(faces), dtype=np.int64))
         else:
             max_size = int(sizes.max()) if len(sizes) else 0
             for k in range(1, max_size - 1):
@@ -455,10 +480,12 @@ class Locator:
                 owner_pair.append(pair[use])
                 owner_side.append(face_sides[use])
                 owner_face.append(f)
+                owner_fan.append(np.full(len(f), k, dtype=np.int64))
         simplex_nodes = np.concatenate(simplices)
         simplex_pair = np.concatenate(owner_pair)
         simplex_side = np.concatenate(owner_side)
         simplex_face = np.concatenate(owner_face)
+        simplex_fan = np.concatenate(owner_fan)
         # Centroid of each pair's cell: mean over its face nodes
         node_lists = [nodes[offsets[f] : offsets[f + 1]] for f in faces]
         lengths = np.array([len(n) for n in node_lists], dtype=np.int64)
@@ -474,6 +501,7 @@ class Locator:
         simplex_nodes, simplex_pair = simplex_nodes[order], simplex_pair[order]
         simplex_side = simplex_side[order]
         simplex_face = simplex_face[order]
+        simplex_fan = simplex_fan[order]
         per = np.bincount(simplex_pair, minlength=len(cells))
         width = int(per.max()) if len(per) else 0
         table = np.full((len(cells), width, dimension + 1), -1, dtype=np.int64)
@@ -483,6 +511,8 @@ class Locator:
         sides[simplex_pair, slot] = simplex_side
         face_of = np.full((len(cells), width), -1, dtype=np.int64)
         face_of[simplex_pair, slot] = simplex_face
+        fan_of = np.zeros((len(cells), width), dtype=np.int64)
+        fan_of[simplex_pair, slot] = simplex_fan
         # Missing simplices repeat the first of the pair, of no side: not counted
         missing = table[:, :, 0] < 0
         table[missing] = np.repeat(table[:, :1], width, axis=1)[missing]
@@ -512,22 +542,60 @@ class Locator:
                     vals.append(share[member_pair] / hits_[member_pair])
             return np.concatenate(rows), np.concatenate(cols), np.concatenate(vals)
 
-        return True, table, sides, face_of, weights_of
+        return True, table, sides, (face_of, fan_of), weights_of
 
-    def _in_face(self, points: FloatArray, faces: IntArray) -> npt.NDArray[np.bool_]:
-        """Return whether points in the plane of a face are in the face.
+    def _in_faces(
+        self,
+        points: FloatArray,
+        faces: IntArray,
+        pair_of: IntArray,
+        on: npt.NDArray[np.bool_],
+        corners: FloatArray,
+    ) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.bool_]]:
+        """Return which triangles holding points are in their face, and facing it.
 
-        A concave face's fan of triangles overlaps itself, so the face's own
-        edges decide: the point is on one of them, or they wind around it, seen
-        along the axis the face's normal is nearest.
+        A concave face's fan of triangles overlaps itself outside the face, so
+        each point is tested once against each face whose triangle holds it.
+
+        Returns:
+            Whether the point of each triangle is in its face, and whether the
+            triangle turns the face's way.
+        """
+        flat = np.flatnonzero(on)
+        key = pair_of[flat] * np.int64(len(self.faces()[2])) + faces[flat]
+        _, first, inverse = np.unique(key, return_index=True, return_inverse=True)
+        held, normal = self._in_face(points[flat[first]], faces[flat[first]])
+        in_face = np.zeros(len(on), dtype=bool)
+        in_face[flat] = held[inverse]
+        tri = corners[flat]
+        own = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        facing = np.ones(len(on), dtype=bool)
+        facing[flat] = np.einsum("ij,ij->i", own, normal[inverse]) > 0.0
+        return in_face, facing
+
+    def _in_face(
+        self, points: FloatArray, faces: IntArray
+    ) -> tuple[npt.NDArray[np.bool_], FloatArray]:
+        """Return whether points on a triangle of a face's fan are in the face.
+
+        A plane face holds the point when the point is in its plane, and on one
+        of its edges or wound around by them, seen along the axis its normal is
+        nearest; a face not in one plane is its fan of triangles. Coordinates
+        are taken from the face's first node, so a face far from the origin is
+        as good as any.
+
+        Returns:
+            Whether each face holds its point, and the face's normal.
         """
         offsets, nodes, _, _ = self.faces()
         sizes = offsets[faces + 1] - offsets[faces]
         which = np.repeat(np.arange(len(faces)), sizes)
         k = np.arange(sizes.sum()) - np.repeat(np.cumsum(sizes) - sizes, sizes)
         start = offsets[faces][which]
-        a = self.coords[nodes[start + k]]
-        b = self.coords[nodes[start + (k + 1) % sizes[which]]]
+        ref = self.coords[nodes[offsets[faces]]]
+        a = self.coords[nodes[start + k]] - ref[which]
+        b = self.coords[nodes[start + (k + 1) % sizes[which]]] - ref[which]
+        p = points - ref
         # The face's normal by Newell's method, whatever its triangles' shapes
         normal = np.stack(
             [
@@ -536,11 +604,19 @@ class Locator:
             ],
             axis=1,
         )
+        length = np.linalg.norm(normal, axis=1)
+        unit = normal / np.where(length > 0.0, length, 1.0)[:, None]
+        size = np.zeros(len(faces))
+        np.maximum.at(size, which, np.linalg.norm(a, axis=1))
+        off_plane = np.zeros(len(faces))
+        np.maximum.at(off_plane, which, np.abs(np.einsum("ij,ij->i", a, unit[which])))
+        level = off_plane <= _TOLERANCE * size  # the face is in one plane
+        held = np.abs(np.einsum("ij,ij->i", p, unit)) <= _TOLERANCE * size
         drop = np.argmax(np.abs(normal), axis=1)
         axes = np.array([[1, 2], [0, 2], [0, 1]])[drop][which]
         rows = np.arange(len(which))[:, None]
-        p = points[which][rows, axes]
-        pa, pb = a[rows, axes] - p, b[rows, axes] - p
+        q = p[which][rows, axes]
+        pa, pb = a[rows, axes] - q, b[rows, axes] - q
         cross = pa[:, 0] * pb[:, 1] - pa[:, 1] * pb[:, 0]
         dot = np.einsum("ij,ij->i", pa, pb)
         turns = np.bincount(
@@ -550,7 +626,9 @@ class Locator:
         span = np.einsum("ij,ij->i", pb - pa, pb - pa)
         near = (np.abs(cross) <= _TOLERANCE * span) & (dot <= _TOLERANCE * span)
         on_edge = np.bincount(which, weights=near, minlength=len(faces)) > 0
-        return on_edge | (np.abs(turns) > 0.5)
+        held &= on_edge | (np.abs(turns) > 0.5)
+        held = np.where(level & (length > 0.0), held, True).astype(bool)
+        return held, normal.astype(np.float64)
 
     def _vertex_coords(self, verts: IntArray, _: Any) -> FloatArray:
         real = np.minimum(verts, len(self.coords) - 1)
@@ -672,32 +750,22 @@ def _repeats(verts: IntArray) -> npt.NDArray[np.bool_]:
     return same
 
 
-def _winding(
-    corners: FloatArray, points: FloatArray
-) -> tuple[FloatArray, npt.NDArray[np.bool_], npt.NDArray[np.bool_]]:
+def _winding(corners: FloatArray, points: FloatArray) -> FloatArray:
     """Return how many times the first faces of simplices wind around points.
 
     The face of a simplex is all its vertices but the last: an edge in 2-D,
     seen from the point at an angle, a triangle in 3-D, at a solid angle. Over
     the faces of a closed boundary the sum is 1 for a point inside, 0 outside,
     up to the sign of the boundary's orientation, and in between only on it.
-
-    Returns:
-        The turns, whether the point is in the line or plane of the face, where
-        it sees the face at no angle or, when on it, at one not defined, and
-        whether it may be on the face: on the edge in 2-D, in the plane in 3-D.
     """
     d = corners.shape[2]
     rel = corners[:, :d] - points[:, None, :]
-    lengths = np.linalg.norm(rel, axis=2)
     if d == 2:
         a, b = rel[:, 0], rel[:, 1]
         cross = a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]
-        dot = np.einsum("ij,ij->i", a, b)
-        level = np.abs(cross) <= _TOLERANCE * lengths.prod(axis=1)
-        return np.arctan2(cross, dot) / (2.0 * np.pi), level, level & (dot <= 0.0)
+        return np.arctan2(cross, np.einsum("ij,ij->i", a, b)) / (2.0 * np.pi)
     a, b, c = rel[:, 0], rel[:, 1], rel[:, 2]
-    la, lb, lc = lengths.T
+    la, lb, lc = np.linalg.norm(rel, axis=2).T
     triple = np.einsum("ij,ij->i", a, np.cross(b, c))
     under = (
         la * lb * lc
@@ -705,8 +773,70 @@ def _winding(
         + np.einsum("ij,ij->i", a, c) * lb
         + np.einsum("ij,ij->i", b, c) * la
     )
-    level = np.abs(triple) <= _TOLERANCE * la * lb * lc
-    return np.arctan2(triple, under) / (2.0 * np.pi), level, level.copy()
+    return np.arctan2(triple, under) / (2.0 * np.pi)
+
+
+def _on_element(
+    corners: FloatArray, points: FloatArray
+) -> tuple[
+    FloatArray,
+    npt.NDArray[np.bool_],
+    npt.NDArray[np.bool_],
+    npt.NDArray[np.bool_],
+]:
+    """Return where points are on the first faces of simplices, and the weights.
+
+    The face of a simplex is all its vertices but the last, an edge in 2-D, a
+    triangle in 3-D, taken from its first vertex. A face of no length or area,
+    of nodes in one line, holds no point and lies in no line or plane.
+
+    Returns:
+        The weights of the face's vertices at the point, its nearest place in
+        the face's line or plane, whether the point is on the face, whether it
+        is in its line or plane, and whether the face is degenerate.
+    """
+    d = corners.shape[2]
+    base = corners[:, 0]
+    q = points - base
+    if d == 2:
+        edge = corners[:, 1] - base
+        length2 = np.einsum("ij,ij->i", edge, edge)
+        degenerate = length2 == 0.0
+        safe = np.where(degenerate, 1.0, length2)
+        t = np.einsum("ij,ij->i", q, edge) / safe
+        cross = edge[:, 0] * q[:, 1] - edge[:, 1] * q[:, 0]
+        level = ~degenerate & (np.abs(cross) <= _TOLERANCE * length2)
+        mu = np.column_stack([1.0 - t, t])
+    else:
+        u, v = corners[:, 1] - base, corners[:, 2] - base
+        normal = np.cross(u, v)
+        area = np.linalg.norm(normal, axis=1)
+        longest = np.sqrt(
+            np.max(
+                [
+                    np.einsum("ij,ij->i", u, u),
+                    np.einsum("ij,ij->i", v, v),
+                    np.einsum("ij,ij->i", v - u, v - u),
+                ],
+                axis=0,
+            )
+        )
+        degenerate = area <= _TOLERANCE * longest * longest
+        safe = np.where(degenerate, 1.0, area)
+        d00, d01, d11 = (np.einsum("ij,ij->i", *w) for w in ((u, u), (u, v), (v, v)))
+        d20, d21 = np.einsum("ij,ij->i", q, u), np.einsum("ij,ij->i", q, v)
+        under = safe * safe
+        s = (d11 * d20 - d01 * d21) / under
+        t = (d00 * d21 - d01 * d20) / under
+        mu = np.column_stack([1.0 - s - t, s, t])
+        distance = np.abs(np.einsum("ij,ij->i", q, normal)) / safe
+        level = ~degenerate & (distance <= _TOLERANCE * longest)
+    on = level & (mu >= -_TOLERANCE).all(axis=1)
+    mu = np.where(np.abs(mu) <= _TOLERANCE, 0.0, mu)
+    total = mu.sum(axis=1, keepdims=True)
+    mu = np.where(on[:, None], mu / np.where(total > 0.0, total, 1.0), mu)
+    mu = np.where(np.abs(mu - 1.0) <= _TOLERANCE, 1.0, mu)
+    return mu, on, level, degenerate
 
 
 def _barycentric(

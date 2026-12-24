@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import sys
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -397,42 +397,69 @@ class TestZones:
         assert g[1] == 1.0
 
 
-def _u_polygon() -> Dataset:
-    """Return one U-shaped polygon, open at the top between x 1 and 2.
+_U_X = [0.0, 3.0, 3.0, 2.0, 2.0, 1.0, 1.0, 0.0]
+_U_Y = [0.0, 0.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0]
 
-    The mean of its nodes, (1.5, 1.25), lies in the opening, outside the cell.
-    """
-    x = np.array([0.0, 3.0, 3.0, 2.0, 2.0, 1.0, 1.0, 0.0])
-    y = np.array([0.0, 0.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0])
-    ring = np.arange(8)
+
+def _polygon(
+    x: Sequence[float], y: Sequence[float], f: npt.ArrayLike | None = None
+) -> Dataset:
+    """Return one polygon of the nodes given, counterclockwise, *f* linear if None."""
+    x, y = np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
+    ring = np.arange(len(x))
     ds = Dataset()
     ds.create_poly_zone(
         zone_type="FEPOLYGON",
-        data={"x": x, "y": y, "f": _linear(x, y), "p": np.array([7.0])},
+        data={
+            "x": x,
+            "y": y,
+            "f": _linear(x, y) if f is None else np.asarray(f, dtype=np.float64),
+            "p": np.array([7.0]),
+        },
         locations={"p": "cell"},
         face_nodes=np.column_stack([ring, np.roll(ring, -1)]).ravel(),
-        face_left_elements=np.zeros(8, dtype=int),
-        face_right_elements=np.full(8, -1),
+        face_left_elements=np.zeros(len(x), dtype=int),
+        face_right_elements=np.full(len(x), -1),
     )
     ds.set_grid("x", "y")
     return ds
 
 
-def _u_prism() -> Dataset:
-    """Return the U of :func:`_u_polygon` as one polyhedron, z 0 to 1."""
-    x = np.array([0.0, 3.0, 3.0, 2.0, 2.0, 1.0, 1.0, 0.0] * 2)
-    y = np.array([0.0, 0.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0] * 2)
-    z = np.repeat([0.0, 1.0], 8)
-    ring = np.arange(8)
-    faces = [ring[::-1], ring + 8]  # bottom and top, normals outward
-    faces += [
-        np.array([a, b, b + 8, a + 8])
-        for a, b in zip(ring, np.roll(ring, -1), strict=True)
-    ]
+def _u_polygon() -> Dataset:
+    """Return one U-shaped polygon, open at the top between x 1 and 2.
+
+    The mean of its nodes, (1.5, 1.25), lies in the opening, outside the cell.
+    """
+    return _polygon(_U_X, _U_Y)
+
+
+def _u_prism(split: bool = False, shift: float = 0.0) -> Dataset:
+    """Return the U of :func:`_u_polygon` as one polyhedron, z 0 to 1.
+
+    With *split*, a node at (0, 1, 0) splits the bottom edge x = 0 in two, the
+    shape the same: the bottom face and the side face x = 0 have a node in line
+    with two others. *shift* moves it along every axis, its values not.
+    """
+    extra = 1 if split else 0
+    x = np.array(_U_X + [0.0] * extra + _U_X)
+    y = np.array(_U_Y + [1.0] * extra + _U_Y)
+    z = np.r_[np.zeros(8 + extra), np.ones(8)]
+    bottom = np.arange(8 + extra)
+    top = np.arange(8) + 8 + extra
+    faces = [bottom[::-1], top]  # normals outward
+    for a in range(8):
+        b = (a + 1) % 8
+        side = [a, *([8] if split and a == 7 else []), b, top[b], top[a]]
+        faces.append(np.array(side))
     ds = Dataset()
     ds.create_poly_zone(
         zone_type="FEPOLYHEDRON",
-        data={"x": x, "y": y, "z": z, "f": _linear(x, y, z)},
+        data={
+            "x": x + shift,
+            "y": y + shift,
+            "z": z + shift,
+            "f": _linear(x, y, z),
+        },
         face_nodes=np.concatenate(faces),
         face_node_counts=[len(f) for f in faces],
         face_left_elements=np.full(len(faces), -1),
@@ -523,6 +550,79 @@ class TestCells:
         x, y, z = np.array(faces).T
         np.testing.assert_allclose(
             f[len(opening) :], _linear(x, y, z), rtol=1e-12, atol=1e-12
+        )
+
+    def test_mean_on_boundary(self) -> None:
+        """An L whose mean of nodes is its concave corner: edges take their nodes.
+
+        Demonstrates:
+        - Points on the edges at the corner, and the corner itself, take the
+          values of the edge's nodes, not of the mean, of a field not linear
+        """
+        ds = _polygon([0, 2, 2, 1, 1, 0], [0, 0, 1, 1, 2, 2], [0, 0, 10, 10, 10, 0])
+        points = [(1.5, 1.0), (1.0, 1.5), (1.0, 1.0), (2.0, 1.0), (0.0, 1.0)]
+        np.testing.assert_allclose(
+            _values(ds.probe(points)), [10.0, 10.0, 10.0, 10.0, 0.0], atol=1e-12
+        )
+
+    def test_nodes_and_edges_not_linear(self) -> None:
+        """Nodes take their values and edges their nodes', for any nodal field."""
+        f = np.array([5.0, -1.0, 8.0, 0.5, 3.0, 9.0, -4.0, 2.0])
+        ds = _polygon(_U_X, _U_Y, f)
+        points = list(zip(_U_X, _U_Y, strict=True)) + [(1.5, 1.0), (1.0, 1.25)]
+        expected = [*f, (f[4] + f[5]) / 2, 0.75 * f[5] + 0.25 * f[6]]
+        np.testing.assert_allclose(_values(ds.probe(points)), expected, atol=1e-12)
+        prism = _u_prism()
+        prism.zones[0]["f"] = np.r_[f, f + 100.0]
+        points3 = [(x, y, z) for x, y, _ in [(*q, 0) for q in points] for z in (0, 1)]
+        expected3 = [v + 100.0 * z for v in expected for z in (0, 1)]
+        np.testing.assert_allclose(_values(prism.probe(points3)), expected3, atol=1e-12)
+
+    @pytest.mark.parametrize(
+        ("split", "shift"), [(True, 0.0), (False, 1e9), (True, 1e9)]
+    )
+    def test_polyhedron_variants(self, split: bool, shift: float) -> None:
+        """A node splitting an edge, or a far translation, changes nothing.
+
+        Demonstrates:
+        - The opening of the U, in its middle and its end planes, holds no point
+        - Points inside, and on its faces, hold the values of the shape at origin
+        """
+        opening = [(x, y, z) for x, y in self._OPENING for z in (0.5, 0.0, 1.0)]
+        faces = [(x, y, z) for x, y in self._EDGES for z in (0.5, 0.0, 1.0)]
+        faces += [(0.5, 0.5, 0.0), (2.5, 1.5, 1.0), (0.0, 1.0, 0.0), (0.5, 0.5, 0.5)]
+        f = _values(_u_prism(split, shift).probe(np.array(opening + faces) + shift))
+        assert np.isnan(f[: len(opening)]).all()
+        x, y, z = np.array(faces).T
+        np.testing.assert_allclose(
+            f[len(opening) :], _linear(x, y, z), rtol=1e-9, atol=1e-6
+        )
+
+    def test_many_sided_face(self) -> None:
+        """A prism of a 1024-sided polygon holds the center of its end faces."""
+        n = 1024
+        angle = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)
+        x, y = np.tile(np.cos(angle), 2), np.tile(np.sin(angle), 2)
+        z = np.repeat([0.0, 1.0], n)
+        ring = np.arange(n)
+        faces = [ring[::-1], ring + n]
+        faces += [
+            np.array([a, b, b + n, a + n])
+            for a, b in zip(ring, np.roll(ring, -1), strict=True)
+        ]
+        ds = Dataset()
+        ds.create_poly_zone(
+            zone_type="FEPOLYHEDRON",
+            data={"x": x, "y": y, "z": z, "f": _linear(x, y, z)},
+            face_nodes=np.concatenate(faces),
+            face_node_counts=[len(f) for f in faces],
+            face_left_elements=np.full(len(faces), -1),
+            face_right_elements=np.zeros(len(faces), dtype=int),
+        )
+        ds.set_grid("x", "y", "z")
+        points = np.array([(0.0, 0.0, 0.0), (0.1, 0.2, 1.0), (0.0, 0.0, 0.5)])
+        np.testing.assert_allclose(
+            _values(ds.probe(points)), _linear(*points.T), atol=1e-9
         )
 
     def test_convex_polygon_rays(self) -> None:

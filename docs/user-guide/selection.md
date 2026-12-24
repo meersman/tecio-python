@@ -324,7 +324,9 @@ history = ds.probe((0.4, 0.0712)).stack_time()  # a time history
 - Polygons and polyhedra are split around the mean of their face nodes,
   but whether a point is in one is told by its faces: on one of them, or wound
   around by them. A point in the opening of a concave cell, where that mean may
-  lie, is outside it, and a point on its faces or corners inside.
+  lie, is outside it, and a point on its faces or corners inside. A point on a
+  face takes the values of the face's nodes only, a node's own value on a
+  node, whatever field they hold.
 - As for slices, the zones whose cells have the dimension of the grid hold the
   points. Set a 2-D grid to probe surfaces.
 - Transient zones give a probe per time, static zones holding points at every
