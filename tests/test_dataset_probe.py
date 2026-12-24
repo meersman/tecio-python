@@ -510,8 +510,12 @@ class TestCells:
         np.testing.assert_allclose(f[n:], _linear(x, y), rtol=1e-12, atol=1e-12)
 
     def test_concave_polyhedron_edges(self) -> None:
-        """The same in the U polyhedron, its faces at the bottom and top too."""
-        opening = [(x, y, 0.5) for x, y in self._OPENING]
+        """The same in the U polyhedron, its faces at the bottom and top too.
+
+        The opening in the planes of the bottom and top faces is outside: those
+        faces' own triangles, fanned from one node, overlap it.
+        """
+        opening = [(x, y, z) for x, y in self._OPENING for z in (0.5, 0.0, 1.0)]
         faces = [(x, y, z) for x, y in self._EDGES for z in (0.5, 0.0, 1.0)]
         faces += [(0.5, 0.5, 0.0), (2.5, 1.5, 1.0)]
         f = _values(_u_prism().probe(opening + faces))
