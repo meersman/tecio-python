@@ -317,7 +317,9 @@ history = ds.probe((0.4, 0.0712)).stack_time()  # a time history
 - A point in no zone has NaN. A point in more than one zone takes the values of
   the first, in the order of `zones=` or of the dataset, and a warning tells
   when the zones differ there. A strand keeps the place where it first comes,
-  so the same zone wins at every time.
+  so the same zone wins at every time. A zone holding the point as its
+  coordinates are stored comes before one holding it only within their
+  rounding.
 - Long thin cells, as in a boundary layer, hold points as well as any: only
   simplices of repeated nodes are left out. A point on a node or face takes
   nothing from the nodes off it, so a NaN there does not spread.
@@ -330,7 +332,9 @@ history = ds.probe((0.4, 0.0712)).stack_time()  # a time history
   is on a face within a little of the cell's depth, or the rounding of the
   stored coordinates along the axes crossing the face, so polyhedra 1e-9 thin
   hold their points as any other, in single precision too, and far from the
-  origin.
+  origin. That rounding only finds points no cell holds as stored: a node or
+  the inside of a cell as stored comes first, so a cell one single-precision
+  step wide keeps its values at its nodes and center.
 - As for slices, the zones whose cells have the dimension of the grid hold the
   points. Set a 2-D grid to probe surfaces.
 - Transient zones give a probe per time, static zones holding points at every

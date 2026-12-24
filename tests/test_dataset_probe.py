@@ -22,6 +22,7 @@ import sys
 import warnings
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
@@ -520,6 +521,55 @@ def _box(
     return ds
 
 
+_ULP = float(np.spacing(np.float32(1.0)))  # from 1 to the next single
+
+
+def _ulp_cells(starts: Sequence[float], dtype: type = np.float32) -> dict[str, Any]:
+    """Return the arguments of a zone of boxes from x = 1 + k ulp, each 1 ulp long.
+
+    Every box is 1 by 1 along y and z; its field is how many ulps past 1 the
+    node is, so the nodes of a box are 0 and 1 apart across it.
+    """
+    xs, ys, zs, faces = [], [], [], []
+    box = [
+        [0, 3, 2, 1],
+        [4, 5, 6, 7],
+        [0, 1, 5, 4],
+        [1, 2, 6, 5],
+        [2, 3, 7, 6],
+        [3, 0, 4, 7],
+    ]
+    for c, k in enumerate(starts):
+        x0 = 1.0 + k * _ULP
+        xs += [x0, x0 + _ULP, x0 + _ULP, x0] * 2
+        ys += [0.0, 0.0, 1.0, 1.0] * 2
+        zs += [0.0] * 4 + [1.0] * 4
+        faces += [np.add(f, 8 * c) for f in box]
+    x = np.array(xs).astype(dtype)
+    return {
+        "zone_type": "FEPOLYHEDRON",
+        "data": {
+            "x": x,
+            "y": np.array(ys).astype(dtype),
+            "z": np.array(zs).astype(dtype),
+            "f": (x.astype(np.float64) - 1.0) / _ULP,
+        },
+        "face_nodes": np.concatenate(faces),
+        "face_node_counts": [4] * len(faces),
+        "face_left_elements": np.full(len(faces), -1),
+        "face_right_elements": np.repeat(np.arange(len(starts)), 6),
+    }
+
+
+def _ulp_zones(*zones: Sequence[float], dtype: type = np.float32) -> Dataset:
+    """Return a dataset of one zone of :func:`_ulp_cells` per list of starts."""
+    ds = Dataset()
+    for starts in zones:
+        ds.create_poly_zone(**_ulp_cells(starts, dtype))
+    ds.set_grid("x", "y", "z")
+    return ds
+
+
 class TestCells:
     """Points are found in concave and long thin cells, and only in them."""
 
@@ -701,7 +751,10 @@ class TestCells:
 
         Demonstrates:
         - The simplex of the mean and the nodes nearly in line does not fail
-        - The node and its edges keep their values, the opening holds no point
+        - The node as stored and its edges keep their values, the opening holds
+          no point
+        - The node where it would be unrounded is found, a value of the stored
+          shape there: the cell is the stored one, not one snapped to it
         """
         prism = _u_prism(split=True, second=second)
         zone = prism.zones[0]
@@ -714,16 +767,22 @@ class TestCells:
         f = np.zeros(17)
         f[8] = 10.0
         zone["f"] = f
-        points = np.array(
-            [(0, 1, 0), (0, 0.5, 0), (0, 1.5, 0), (1.2, 1.1, 0), (1.5, 1.5, 0.5)],
-            dtype=np.float64,
-        )
-        turned = points.copy()
-        turned[:, 0] = c * points[:, 0] - s * points[:, 1]
-        turned[:, 1] = s * points[:, 0] + c * points[:, 1]
-        values = _values(prism.probe(turned))
+        stored = np.column_stack([zone["x"], zone["y"], zone["z"]]).astype(np.float64)
+        opening = np.array([(1.2, 1.1, 0), (1.5, 1.5, 0.5)], dtype=np.float64)
+        unturned = np.r_[opening, [(0.0, 1.0, 0.0)]]  # the node unrounded last
+        turned = unturned.copy()
+        turned[:, 0] = c * unturned[:, 0] - s * unturned[:, 1]
+        turned[:, 1] = s * unturned[:, 0] + c * unturned[:, 1]
+        points = np.r_[
+            stored[[8]],
+            (stored[[0]] + stored[[8]]) / 2,
+            (stored[[8]] + stored[[7]]) / 2,
+            turned,
+        ]
+        values = _values(prism.probe(points))
         np.testing.assert_allclose(values[:3], [10.0, 5.0, 5.0], rtol=1e-5)
-        assert np.isnan(values[3:]).all()
+        assert np.isnan(values[3:5]).all()
+        assert 0.0 <= values[5] <= 10.0
 
     @pytest.mark.parametrize("dtype", [np.float32, np.float64])
     @pytest.mark.parametrize("h", [1e-4, 1e-6, 1e-7, 1e-8, 1e-10])
@@ -860,6 +919,63 @@ class TestCells:
 # ======================================================================================
 # Time
 # ======================================================================================
+
+
+class TestStoredFirst:
+    """A cell holding a point as its coordinates are stored comes first.
+
+    Their rounding only helps find a point that no cell holds so; here every
+    box is one single-precision step long, within the rounding of its faces.
+    """
+
+    _AT = [(0.0, 0.5, 0.5), (1.0, 0.5, 0.5), (0.5, 0.5, 0.5), (1.0, 0.0, 0.0)]
+
+    @staticmethod
+    def _points(steps: Sequence[tuple[float, float, float]]) -> npt.NDArray[Any]:
+        """Return points *steps* ulps past x = 1, at y and z as given."""
+        out = np.array(steps, dtype=np.float64)
+        out[:, 0] = 1.0 + out[:, 0] * _ULP
+        return out
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_one_step_box(self, dtype: type) -> None:
+        """Each face's nodes keep their values, the center takes the mean."""
+        ds = _ulp_zones([0], dtype=dtype)
+        np.testing.assert_array_equal(
+            _values(ds.probe(self._points(self._AT))), [0.0, 1.0, 0.5, 1.0]
+        )
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    @pytest.mark.parametrize("starts", [[0, 1], [1, 0]])
+    def test_one_step_cells(self, starts: list[int], dtype: type) -> None:
+        """Of two boxes in a row, either listed first, each holds its own."""
+        ds = _ulp_zones(starts, dtype=dtype)
+        at = [*self._AT, (2.0, 0.5, 0.5), (1.5, 0.5, 0.5), (2.0, 1.0, 1.0)]
+        np.testing.assert_array_equal(
+            _values(ds.probe(self._points(at))), [0.0, 1.0, 0.5, 1.0, 2.0, 1.5, 2.0]
+        )
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_one_step_polygon(self, dtype: type) -> None:
+        """So too a polygon one step wide."""
+        x = [1.0, 1.0 + _ULP, 1.0 + _ULP, 1.0]
+        f = (np.asarray(x, dtype=dtype).astype(np.float64) - 1.0) / _ULP
+        ds = _polygon(x, [0.0, 0.0, 1.0, 1.0], f, dtype=dtype)
+        at = [(1.0, 0.5), (1.0 + _ULP, 0.5), (1.0 + _ULP / 2, 0.5)]
+        np.testing.assert_array_equal(_values(ds.probe(at)), [0.0, 1.0, 0.5])
+
+    @pytest.mark.parametrize("zones", [[0, 1], [1, 0]])
+    def test_zone_holding_it_first(self, zones: list[int]) -> None:
+        """A later zone holding a point as stored wins over an earlier one near.
+
+        Zone 0 has boxes 0 and 3 steps past 1, zone 1 the box 1 step past it
+        between, holding x = 1 + 2 steps, one step from the first box's face.
+        """
+        ds = _ulp_zones([0, 3], [1])
+        at = [(2.0, 0.5, 0.5), (2.0, 0.0, 0.0), (1.5, 0.5, 0.5)]
+        np.testing.assert_array_equal(
+            _values(ds.probe(self._points(at), zones=zones)), [2.0, 2.0, 1.5]
+        )
 
 
 class TestPrecedence:

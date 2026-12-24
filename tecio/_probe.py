@@ -27,15 +27,19 @@ negative. Nodes and edges are those of the faces themselves, nodes in line
 with others too. A point is on a face within a little of the cell's depth
 across it, or the rounding of the coordinates as stored along each axis, as
 far as that axis crosses the face, so the thin cells of a boundary layer hold
-points inside them, in single precision too. A face is degenerate only to the
-rounding of float64, which holds stored float32 coordinates exactly. Faces are measured from one of their nodes, so faces
-far from the origin are as good as any.
+points inside them, in single precision too. That rounding only helps: cells
+are tested against the coordinates as stored first, within the rounding of
+float64 alone, and a point in or on a cell so is found there, before any cell
+that holds it only within the stored rounding, in this zone or another. A
+face is degenerate only to the rounding of float64, which holds stored float32
+coordinates exactly. Faces are measured from one of their nodes, so faces far
+from the origin are as good as any.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -81,7 +85,98 @@ class _Edges:
     t: FloatArray  # 0 on node a, 1 on node b
     rank: IntArray  # 0 on a node, 1 on an edge
 
+    def __getitem__(self, which: Any) -> _Edges:
+        return _Edges(
+            self.pair[which],
+            self.a[which],
+            self.b[which],
+            self.t[which],
+            self.rank[which],
+        )
 
+    @staticmethod
+    def join(first: _Edges, second: _Edges) -> _Edges:
+        return _Edges(
+            np.r_[first.pair, second.pair],
+            np.r_[first.a, second.a],
+            np.r_[first.b, second.b],
+            np.r_[first.t, second.t],
+            np.r_[first.rank, second.rank],
+        )
+
+
+@dataclass
+class _Bounds:
+    """Where points are on the faces of poly cells, and which cells hold them."""
+
+    mu: FloatArray  # the weights of each face element's vertices
+    on: npt.NDArray[np.bool_]  # by face element: the point is on it
+    boundary: npt.NDArray[np.bool_]  # by pair: the point is on the cell's boundary
+    inside: npt.NDArray[np.bool_]  # by pair: the point is in or on the cell
+    rank: IntArray  # by face element, lower first
+    edges: _Edges
+
+    def empty_like(self) -> _Bounds:
+        """Return bounds of the same shape that hold no point."""
+        return _Bounds(
+            self.mu.copy(),
+            np.zeros_like(self.on),
+            np.zeros_like(self.boundary),
+            np.zeros_like(self.inside),
+            np.full_like(self.rank, 4),
+            _NO_EDGES,
+        )
+
+
+@dataclass
+class _Found:
+    """The cell and weights of each point found so far, and how."""
+
+    cell: IntArray  # -1 if none
+    loose: npt.NDArray[np.bool_]  # found within the stored rounding alone
+    test: IntArray  # the test that found it, whose weights are kept
+    rows: list[IntArray] = field(default_factory=list)
+    cols: list[IntArray] = field(default_factory=list)
+    vals: list[FloatArray] = field(default_factory=list)
+    tags: list[IntArray] = field(default_factory=list)  # the test of each weight
+    tests: int = 0
+
+    @classmethod
+    def empty(cls, count: int) -> _Found:
+        none = np.full(count, -1, dtype=np.int64)
+        return cls(none, np.zeros(count, dtype=bool), none.copy())
+
+    @property
+    def settled(self) -> npt.NDArray[np.bool_]:
+        """Points found against the coordinates as stored, tested no more."""
+        return (self.cell >= 0) & ~self.loose
+
+    def add(self, rows: IntArray, cols: IntArray, vals: FloatArray) -> None:
+        """Add the weights of the points the current test found."""
+        self.rows.append(rows)
+        self.cols.append(cols)
+        self.vals.append(vals)
+        self.tags.append(np.full(len(rows), self.tests, dtype=np.int64))
+
+    def weights(self, nodes: int) -> sparse.csr_array:
+        """Return the weights ``(points, nodes)``, those of each point's last cell."""
+        count = len(self.cell)
+        if not self.rows:
+            return sparse.csr_array((count, nodes))
+        rows = np.concatenate(self.rows)
+        keep = np.concatenate(self.tags) == self.test[rows]
+        return clean(
+            sparse.csr_array(
+                (
+                    np.concatenate(self.vals)[keep],
+                    (rows[keep], np.concatenate(self.cols)[keep]),
+                ),
+                shape=(count, nodes),
+            )
+        )
+
+
+_LOOSE = 5  # added to the rank of a hit within the stored rounding alone
 _EMPTY = np.zeros(0, dtype=np.int64)
 _NO_EDGES = _Edges(_EMPTY, _EMPTY, _EMPTY, np.zeros(0), _EMPTY)
 
@@ -204,25 +299,28 @@ class Locator:
 
     def locate(
         self, points: FloatArray
-    ) -> tuple[npt.NDArray[np.bool_], sparse.csr_array, IntArray]:
+    ) -> tuple[
+        npt.NDArray[np.bool_], sparse.csr_array, IntArray, npt.NDArray[np.bool_]
+    ]:
         """Return which points are in the zone, their weights and their cells.
+
+        A point in or on a cell of the coordinates as stored is found there,
+        before any cell that holds it only within their rounding.
 
         Returns:
             A mask of the points found, the weights ``(points, nodes)`` with empty
-            rows for the others, and the cell of each point, -1 if none.
+            rows for the others, the cell of each point, -1 if none, and a mask
+            of the points found against the coordinates as stored.
         """
         count = len(points)
-        cell = np.full(count, -1, dtype=np.int64)
-        rows: list[IntArray] = []
-        cols: list[IntArray] = []
-        vals: list[FloatArray] = []
+        found = _Found.empty(count)
         low, high, span = self.extent
         inside = np.all(
             (points >= low - 1e-9 * span) & (points <= high + 1e-9 * span), axis=1
         )
         todo = np.flatnonzero(inside)
         if self.src.zone.zone_type is ZoneType.ORDERED and len(todo):
-            self._locate_ordered(points, todo, cell, rows, cols, vals)
+            self._locate_ordered(points, todo, found)
             todo = np.zeros(0, dtype=np.int64)
         if self._tree is None and len(todo):
             self._tree = KDTree(self.coords)
@@ -236,25 +334,14 @@ class Locator:
             entry, cells = self._cells_of_nodes(near.ravel())
             owner = todo[entry // near.shape[1]]
             pairs = np.unique(np.column_stack([owner, cells]), axis=0)
-            found = self._test(points, pairs[:, 0], pairs[:, 1], cell, rows, cols, vals)
-            todo = todo[~found[todo]]
+            self._test(points, pairs[:, 0], pairs[:, 1], found)
+            todo = todo[~found.settled[todo]]
         if len(todo):
-            self._scan(points, todo, cell, rows, cols, vals)
-        weights = clean(
-            sparse.csr_array(
-                (
-                    np.concatenate(vals) if vals else np.zeros(0),
-                    (
-                        np.concatenate(rows) if rows else np.zeros(0, dtype=np.int64),
-                        np.concatenate(cols) if cols else np.zeros(0, dtype=np.int64),
-                    ),
-                ),
-                shape=(count, self.src.num_nodes),
-            )
-        )
-        return cell >= 0, weights, cell
+            self._scan(points, todo, found)
+        cell = found.cell
+        return cell >= 0, found.weights(self.src.num_nodes), cell, found.settled
 
-    def _locate_ordered(self, points, todo, cell, rows, cols, vals) -> None:
+    def _locate_ordered(self, points, todo, found: _Found) -> None:
         """Find points in an ordered zone through the boxes of blocks of cells.
 
         The box of each block of ``8 x 8 x 8`` cells holds all of them, however
@@ -296,7 +383,7 @@ class Locator:
                 (xyz.min(axis=1) - pad <= p[:, 0]) & (p[:, 0] <= xyz.max(axis=1) + pad),
                 axis=1,
             )
-            self._test(points, mine[near], cells[near], cell, rows, cols, vals)
+            self._test(points, mine[near], cells[near], found)
 
     def _block_boxes(self) -> tuple[FloatArray, FloatArray]:
         """Return the low and high corners of the box of each block of cells."""
@@ -313,14 +400,14 @@ class Locator:
             self._ordered_boxes = (np.stack(lows, axis=-1), np.stack(highs, axis=-1))
         return self._ordered_boxes
 
-    def _scan(self, points, todo, cell, rows, cols, vals) -> None:
+    def _scan(self, points, todo, found: _Found) -> None:
         """Test the points left against every cell whose box holds them."""
         lo, hi, ids = self._boxes()
         owners, hits = box_hits(points[todo], lo, hi)
         owners = todo[owners]
         for first in range(0, len(owners), _CHUNK):
             part = slice(first, first + _CHUNK)
-            self._test(points, owners[part], ids[hits[part]], cell, rows, cols, vals)
+            self._test(points, owners[part], ids[hits[part]], found)
 
     def _boxes(self) -> tuple[FloatArray, FloatArray, IntArray]:
         if not hasattr(self, "_box_cache"):
@@ -352,18 +439,16 @@ class Locator:
             )
         return self._box_cache
 
-    def _test(
-        self, points, owners, cells, cell, rows, cols, vals
-    ) -> npt.NDArray[np.bool_]:
+    def _test(self, points, owners, cells, found: _Found) -> None:
         """Test points in candidate cells, keep the first cell holding each.
 
-        Returns:
-            The mask of all points found so far.
+        A point found within the stored rounding alone is tested again, and
+        moves to a cell that holds it against the coordinates as stored.
         """
-        open_ = cell[owners] < 0
+        open_ = ~found.settled[owners]
         owners, cells = owners[open_], cells[open_]
         if not len(owners):
-            return cell >= 0
+            return
         sides = None
         if self.src.is_poly:
             simplices, nodes, sides, faces_of, weights_of = self._poly_simplices(cells)
@@ -387,7 +472,7 @@ class Locator:
         edges = _NO_EDGES
         if sides is not None:
             ok, lam, rank, edges = self._poly_hits(
-                at, pair_of, len(owners), corners_xyz, lam, ok, det, sides, faces_of
+                at, pair_of, owners, corners_xyz, lam, ok, det, sides, faces_of
             )
         # The first hit of each point, by rank: a simplex holding it, or an edge
         # of a face it is on
@@ -398,31 +483,40 @@ class Locator:
         order = np.lexsort((pair_, ranks, point_of))
         _, first = np.unique(point_of[order], return_index=True)
         chosen = order[first]
-        cell[point_of[chosen]] = cells[pair_[chosen]]
+        # A point found before keeps its cell, but for a loose one found exactly
+        exact = ranks[chosen] < _LOOSE
+        before = found.cell[point_of[chosen]] >= 0
+        chosen = chosen[~before | exact]
+        exact = ranks[chosen] < _LOOSE
+        found.tests += 1
+        whose = point_of[chosen]
+        found.cell[whose] = cells[pair_[chosen]]
+        found.loose[whose] = ~exact
+        found.test[whose] = found.tests
         hit = simplex[chosen[chosen < len(simplex)]]
         points_found = owners[pair_of[hit]]
         if simplices is None:
-            rows.append(np.repeat(points_found, verts.shape[1]))
-            cols.append(verts[hit].ravel())
-            vals.append(lam[hit].ravel())
+            found.add(
+                np.repeat(points_found, verts.shape[1]),
+                verts[hit].ravel(),
+                lam[hit].ravel(),
+            )
         else:
             assert weights_of is not None
-            r, c, v = weights_of(hit, lam[hit], points_found)
-            rows.append(r)
-            cols.append(c)
-            vals.append(v)
+            found.add(*weights_of(hit, lam[hit], points_found))
         on_edge = chosen[chosen >= len(simplex)] - len(simplex)
         if len(on_edge):
-            found = owners[edges.pair[on_edge]]
+            on = owners[edges.pair[on_edge]]
             t = edges.t[on_edge]
-            rows.append(np.r_[found, found])
-            cols.append(np.r_[edges.a[on_edge], edges.b[on_edge]])
-            vals.append(np.r_[1.0 - t, t])
-        return cell >= 0
+            found.add(
+                np.r_[on, on],
+                np.r_[edges.a[on_edge], edges.b[on_edge]],
+                np.r_[1.0 - t, t],
+            )
 
     # -- Polygons and polyhedra ----------------------------------------------------
 
-    def _poly_hits(self, at, pair_of, count, corners, lam, ok, det, sides, faces_of):
+    def _poly_hits(self, at, pair_of, owners, corners, lam, ok, det, sides, faces_of):
         """Return which simplices of poly cells give points their weights.
 
         Whether a point is in the cell does not come from the simplices of the
@@ -430,31 +524,84 @@ class Locator:
         else the faces wind around it. A point on a face takes the weights of
         the face's nodes, a node's own first, then an edge's, then a triangle's,
         so the mean of the face nodes, which may lie on the boundary, takes no
-        part there. A point is on a face within the rounding of the grid, or a
-        little of the cell's depth across the face, so thin cells of a
-        boundary layer hold points inside as well as any.
+        part there. A point is on a face within a little of the cell's depth
+        across the face, so thin cells of a boundary layer hold points inside
+        as well as any. That is first against the coordinates as stored; only
+        for a point no cell holds so, within their rounding too, its hits
+        ranked after every exact one.
 
         Returns:
             Whether each simplex holds its point, the weights, the rank of each
             hit (lower first), and the face edges and nodes points are on.
         """
         dimension = self.src.dimension
+        count = len(owners)
         side = sides.ravel()
-        real = side != 0
-        face = faces_of.ravel()
         # The cell's area or volume, and its depth across each face
         measure = np.abs(np.bincount(pair_of, weights=side * det, minlength=count))
         measure /= math.factorial(dimension)
         if dimension == 2:
             across = np.linalg.norm(corners[:, 1] - corners[:, 0], axis=1)
         else:
-            across = self._face_areas()[np.maximum(face, 0)]
+            across = self._face_areas()[np.maximum(faces_of.ravel(), 0)]
         depth = np.where(
             across > 0.0, measure[pair_of] / np.where(across > 0, across, 1), 0
         )
-        mu, on, level, degenerate, tol, near = _on_element(
-            corners, at, depth, self._eps
-        )
+        # Against the coordinates as stored first, within the rounding of the
+        # arithmetic alone: a point in or on the cell so is found there. Only
+        # a point that is not, takes the rounding of the stored coordinates,
+        # which helps find a point just off a face, and overrides nothing
+        sides, faces_of = side, faces_of.ravel()
+        exact = self._boundary(at, pair_of, count, corners, depth, sides, faces_of, 0)
+        # Only for points no cell holds so, which are few: a loose hit comes
+        # after every exact one
+        held = np.zeros(owners.max() + 1, dtype=bool)
+        held[owners[exact.inside]] = True
+        some = ~held[owners[pair_of]]
+        loose = exact.empty_like()
+        if some.any():
+            part = self._boundary(
+                at[some],
+                pair_of[some],
+                count,
+                corners[some],
+                depth[some],
+                sides[some],
+                faces_of[some],
+                self._eps,
+            )
+            loose.mu[some] = part.mu
+            loose.on[some] = part.on
+            loose.rank[some] = part.rank
+            loose.boundary, loose.inside = part.boundary, part.inside
+            loose.edges = part.edges
+        strict = exact.inside[pair_of]
+        on = np.where(strict, exact.on, loose.on)
+        boundary = np.where(exact.inside, exact.boundary, loose.boundary)
+        inside = exact.inside | loose.inside
+        # Below every rank of an exact hit, so one in another cell comes first
+        loose.rank += _LOOSE
+        loose.edges.rank = loose.edges.rank + _LOOSE
+        edges = _Edges.join(exact.edges, loose.edges[~exact.inside[loose.edges.pair]])
+        ok = np.where(boundary[pair_of], on, ok & inside[pair_of])
+        mu = np.where(strict[:, None], exact.mu, loose.mu)
+        lam = np.where(on[:, None], np.c_[mu, np.zeros(len(mu))], lam)
+        rank = np.where(strict, exact.rank, loose.rank)
+        return ok, lam, rank, edges
+
+    def _boundary(self, at, pair_of, count, corners, depth, sides, faces_of, eps):
+        """Return where points are on poly cells, and which cells hold them.
+
+        Points are on faces within the rounding of the arithmetic, a little of
+        the depth across the face, and *eps* of the stored coordinates along
+        each axis (0 for none).
+        """
+        dimension = self.src.dimension
+        side = sides.ravel()
+        real = side != 0
+        face = faces_of.ravel()
+        eps = np.broadcast_to(np.asarray(eps, dtype=np.float64), (dimension,))
+        mu, on, level, degenerate, tol, near = _on_element(corners, at, depth, eps)
         on &= real & ~degenerate
         edges = _NO_EDGES
         if dimension == 3:
@@ -462,7 +609,7 @@ class Locator:
             node = edge = np.zeros(len(on), dtype=bool)
             if on.any():
                 in_face, positive, edges = self._in_faces(
-                    at, face, pair_of, on, corners, tol, near
+                    at, face, pair_of, on, corners, tol, near, eps
                 )
                 on &= in_face
         else:
@@ -477,10 +624,8 @@ class Locator:
         turns = np.where(real & ~level & ~degenerate, side * turns, 0.0)
         winding = np.bincount(pair_of, weights=turns, minlength=count)
         inside = boundary | (np.abs(winding) > 0.5)
-        ok = np.where(boundary[pair_of], on, ok & inside[pair_of])
-        lam = np.where(on[:, None], np.c_[mu, np.zeros(len(mu))], lam)
         rank = np.select([node, edge, positive & on, on], [0, 1, 2, 3], 4)
-        return ok, lam, rank, edges
+        return _Bounds(mu, on, boundary, inside, rank, edges)
 
     def _face_areas(self) -> FloatArray:
         """Return the area of every face of a polyhedral zone, by Newell's method."""
@@ -634,6 +779,7 @@ class Locator:
         corners: FloatArray,
         tol: FloatArray,
         near: FloatArray,
+        eps: FloatArray,
     ) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.bool_], _Edges]:
         """Return which triangles holding points are in their face, and facing it.
 
@@ -649,7 +795,7 @@ class Locator:
         _, first, inverse = np.unique(key, return_index=True, return_inverse=True)
         lead = flat[first]
         held, normal, edges = self._in_face(
-            points[lead], faces[lead], tol[lead], near[lead]
+            points[lead], faces[lead], tol[lead], near[lead], eps
         )
         edges.pair = pair_of[lead][edges.pair]
         in_face = np.zeros(len(on), dtype=bool)
@@ -661,12 +807,17 @@ class Locator:
         return in_face, facing, edges
 
     def _in_face(
-        self, points: FloatArray, faces: IntArray, tol: FloatArray, near: FloatArray
+        self,
+        points: FloatArray,
+        faces: IntArray,
+        tol: FloatArray,
+        near: FloatArray,
+        eps: FloatArray,
     ) -> tuple[npt.NDArray[np.bool_], FloatArray, _Edges]:
         """Return whether points on a triangle of a face's fan are in the face.
 
         A point is off the face's plane by at most *tol*. It is on a node or an
-        edge of the face within *near*, or the rounding of the stored
+        edge of the face within *near*, or the rounding *eps* of the stored
         coordinates across the edge, every node of the face counted, those in
         line with others too. Otherwise a
         plane face holds the point when the point is in its plane and its edges
@@ -701,7 +852,7 @@ class Locator:
         unit = normal / np.where(length_n > 0.0, length_n, 1.0)[:, None]
         # The node or edge each point is on, a node first. The stored rounding
         # counts along each axis, by how much the axis crosses the edge
-        rounding = self._eps * np.maximum(
+        rounding = eps * np.maximum(
             np.abs(self.coords[ids_a]), np.abs(self.coords[ids_b])
         )
         e = b - a

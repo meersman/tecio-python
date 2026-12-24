@@ -919,8 +919,8 @@ def probe_dataset(
             key = _grid_key(zone, grid)
             if key not in locators:
                 locators[key] = Locator(_cut.source_of(zone, grid)).locate(points)
-            found, weights, cells = locators[key]
-            located.append((zone, found, weights, cells))
+            found, weights, cells, exact = locators[key]
+            located.append((zone, found, weights, cells, exact))
         data: dict[str, Any] = {}
         locations: dict[str, str] = {}
         for k, name in enumerate(grid):
@@ -932,28 +932,34 @@ def probe_dataset(
             values = np.full(count, np.nan)
             taken = np.zeros(count, dtype=bool)
             any_data = False
-            for zone, found, weights, cells in located:
-                var = zone._vars[position]
-                if var._values is None:
-                    continue
-                any_data = True
-                key = (id(weights), id(var._values))
-                here = memo.get(key)
-                if here is None:
-                    flat = np.ravel(var._values, order="F").astype(np.float64)
-                    if var._location is ValueLocation.NODAL:
-                        here = weights @ flat
-                    else:
-                        here = np.where(found, flat[np.maximum(cells, 0)], np.nan)
-                    memo[key] = here
-                again = found & taken
-                if again.any() and not np.allclose(
-                    values[again], here[again], rtol=1e-6, atol=0.0, equal_nan=True
-                ):
-                    disagree = True
-                fresh = found & ~taken
-                values[fresh] = here[fresh]
-                taken |= found
+            # A zone holding a point against its coordinates as stored first,
+            # then one holding it only within their rounding, each in order
+            for loose in (False, True):
+                now = np.zeros(count, dtype=bool)
+                for zone, found, weights, cells, exact in located:
+                    var = zone._vars[position]
+                    if var._values is None:
+                        continue
+                    any_data = True
+                    mask = found & ~exact if loose else exact
+                    key = (id(weights), id(var._values))
+                    here = memo.get(key)
+                    if here is None:
+                        flat = np.ravel(var._values, order="F").astype(np.float64)
+                        if var._location is ValueLocation.NODAL:
+                            here = weights @ flat
+                        else:
+                            here = np.where(found, flat[np.maximum(cells, 0)], np.nan)
+                        memo[key] = here
+                    again = mask & now
+                    if again.any() and not np.allclose(
+                        values[again], here[again], rtol=1e-6, atol=0.0, equal_nan=True
+                    ):
+                        disagree = True
+                    fresh = mask & ~taken
+                    values[fresh] = here[fresh]
+                    taken |= mask
+                    now |= mask
             if any_data:
                 data[name] = values
                 locations[name] = "nodal"

@@ -5030,7 +5030,9 @@ class Dataset:
         of the cell, at the point. A point in no zone has NaN. A point in more than
         one zone takes the values of the first, in the order of *zones* (or of the
         dataset) where each strand first comes, transient zones before static
-        ones, and a warning tells when they differ.
+        ones, and a warning tells when they differ. A zone holding the point as
+        its coordinates are stored comes before one holding it only within
+        their rounding.
 
         Without *zones*, the zones whose cells have the dimension of the grid hold
         the points: volumes in 3-D. To probe surfaces, set a 2-D grid. Static zones
