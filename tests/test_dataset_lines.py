@@ -540,8 +540,9 @@ class TestBoundary:
     @pytest.mark.parametrize("dimension", [2, 3])
     @pytest.mark.parametrize("fe", [False, True])
     @pytest.mark.parametrize("below", [False, True])
+    @pytest.mark.parametrize("past", [False, True])
     def test_into_block_along_boundary(
-        self, dimension: int, fe: bool, below: bool
+        self, dimension: int, fe: bool, below: bool, past: bool
     ) -> None:
         """A line inside one block, along the boundary of the next, both ways.
 
@@ -550,11 +551,20 @@ class TestBoundary:
           a line along y = 0 goes on into the second block with the sides of its
           planes turned there, as ``slice_line`` takes the cells along the boundary
         - In 3-D along a face and a grid line in it, and along an edge
+        - With a third block, x = 2 to 3, y = -1 to 1, and lines to x = 2.8: the
+          second block, along whose boundary the line goes, comes before the
+          third, not skipped as a gap
         """
         ds = Dataset()
         names = ("x", "y", "z")[:dimension]
-        for x0, y0, y1 in ((0.0, -1.0, 1.0), (1.0, -float(below), float(not below))):
-            axes = [np.linspace(x0, x0 + 1, 3), np.linspace(y0, y1, 3 if x0 else 5)]
+        blocks = [(0.0, -1.0, 1.0), (1.0, -float(below), float(not below))]
+        if past:
+            blocks.append((2.0, -1.0, 1.0))
+        for x0, y0, y1 in blocks:
+            axes = [
+                np.linspace(x0, x0 + 1, 3),
+                np.linspace(y0, y1, 3 if y1 - y0 < 2 else 5),
+            ]
             if dimension == 3:
                 axes.append(np.linspace(0, 1, 3))
             nodes = np.meshgrid(*axes, indexing="ij")
@@ -564,21 +574,19 @@ class TestBoundary:
         ds.set_grid(*names)
         if fe:
             ds = ds.to_fe()
-        if dimension == 2:
-            pairs = [([0.2, 0.0], [1.8, 0.0])]
-        else:
-            pairs = [
-                ([0.2, 0.0, 0.3], [1.8, 0.0, 0.3]),
-                ([0.2, 0.0, 0.5], [1.8, 0.0, 0.5]),
-                ([0.2, 0.0, 0.0], [1.8, 0.0, 0.0]),
-            ]
+        end = 2.8 if past else 1.8
+        pairs = [
+            ([0.2, 0.0, z][:dimension], [end, 0.0, z][:dimension])
+            for z in ([0.0] if dimension == 2 else [0.3, 0.5, 0.0])
+        ]
         starts = np.array([a for a, b in pairs] + [b for a, b in pairs])
         ends = np.array([b for a, b in pairs] + [a for a, b in pairs])
         batch = _check_lines(ds, starts, ends, _linear, compared=len(starts))
         assert (batch.status == "end").all()
-        np.testing.assert_allclose(
-            batch.points[batch.line(0)][:, 0], [0.2, 0.5, 1.0, 1.5, 1.8]
+        expected = (
+            [0.2, 0.5, 1.0, 1.5, 2.0, 2.5, 2.8] if past else [0.2, 0.5, 1.0, 1.5, 1.8]
         )
+        np.testing.assert_allclose(batch.points[batch.line(0)][:, 0], expected)
 
 
 class TestZones:

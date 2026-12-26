@@ -1231,18 +1231,20 @@ def _reenter(
     comes in with no gap, the point in the zone entered is kept as an alternate
     of the point where it left.
 
-    A line along the boundary of the zone ahead, where the sides of its planes
-    have no cell, comes in with them turned, and keeps them turned.
+    A line along the boundary of a zone ahead, where the sides of its planes have
+    no cell, comes in with them turned when that is sooner, and keeps them turned.
     """
     state.pending[rows] = False
     best, zone, cell, face, nodes, weights, slack = _ahead(meshes, lines, state, rows)
     for turn in _TURNS[lines.normals.shape[1]]:
-        lost = np.flatnonzero(zone < 0)
+        # No zone ahead, or one past a gap: a zone along whose boundary the line
+        # goes may be nearer
+        lost = np.flatnonzero(best > state.t[rows] + slack)
         if not len(lost):
             break
         lines.turn(rows[lost], turn)
         found = _ahead(meshes, lines, state, rows[lost])
-        ok = found[1] >= 0
+        ok = found[0] < best[lost]
         lines.turn(rows[lost[~ok]], turn)  # back as they were
         for whole, part in zip(
             (best, zone, cell, face, nodes, weights, slack), found, strict=True
