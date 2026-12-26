@@ -155,6 +155,7 @@ from ._zone import (
 )
 
 if TYPE_CHECKING:
+    from ._lines import LineBatch
     from .plotting import PlotAccessor
 
 __all__ = ["Dataset"]
@@ -5036,6 +5037,109 @@ class Dataset:
         cut = Cut(planes, label, clip=clip, direction=tuple(unit))
         return slice_dataset(self, [cut], zones, group, strand_id, allow_ordered=False)
 
+    def slice_lines(
+        self,
+        starts: npt.ArrayLike,
+        ends: npt.ArrayLike,
+        *,
+        variables: Sequence[str] | None = None,
+        zones: ZoneKeys = None,
+        cells: npt.ArrayLike | None = None,
+        batch: int = 4096,
+    ) -> Iterator[LineBatch]:
+        """Follow many straight lines through the zones, a batch at a time.
+
+        Each line gives the points of :meth:`slice_line` from *start* to *end*: one
+        point where it crosses a face of a cell, with values linear along the
+        edges of that face, and its start and end. A line steps from a cell to
+        the one behind the face it leaves by, so the cost grows with the cells it
+        crosses, not with the zones; lines of a batch step together.
+
+        A line goes on into another zone where it leaves one, and past a gap,
+        around a concave wall, into the first zone ahead; the piece in the gap
+        has no cell. A line on a face or along an edge goes through the cells on
+        one side of it, as ``slice_line`` does inside a zone. Where a line runs
+        along the boundary of the zones, ``slice_line`` may take the other side.
+
+        Without *zones*, the zones whose cells have the dimension of the grid, as
+        :meth:`probe`: volumes in 3-D. They must be of one time.
+
+        Args:
+            starts: First points, ``(n, d)`` with one coordinate per grid variable.
+            ends: Last points, ``(n, d)``.
+            variables: Variables to give values of, all but the grid by default.
+            zones: Zones to follow the lines through, 0-based indices or titles.
+            cells: The cell holding each start, when it is known, as the cell at a
+                wall: ``(n,)`` cell indices with one zone, or ``(n, 2)`` zone and
+                cell pairs, the zone a 0-based index in the dataset. A cell of -1
+                is searched for.
+            batch: Lines followed at once, which bounds the memory.
+
+        Yields:
+            :class:`~tecio.LineBatch` of up to *batch* lines: their points, values
+            and how each ended. ``batch.extend(new_ends)`` takes the lines on from
+            where they ended.
+
+        Raises:
+            ValueError: If the points do not fit the grid, a start is its end, the
+                zones are of more than one time, or a variable is unknown.
+
+        Example:
+            >>> for part in ds.slice_lines(wall, wall + 0.01 * normals):
+            ...     thickness = [
+            ...         part.distance[part.line(l)][-1] for l in range(len(part))
+            ...     ]
+        """
+        from ._lines import Run
+        from ._probe import as_points
+        from ._slicing import _by_time, _cell_dimension
+
+        grid = tuple(self.grid)
+        if len(grid) not in (2, 3):
+            raise ValueError(f"Lines need a grid of 2 or 3 variables, got {grid}.")
+        a = as_points(starts, len(grid))
+        b = as_points(ends, len(grid))
+        if a.shape != b.shape:
+            raise ValueError(f"Give one end per start, {a.shape}, got {b.shape}.")
+        if zones is None:
+            picked = [
+                n for n, z in enumerate(self.zones) if _cell_dimension(z) == len(grid)
+            ]
+        else:
+            picked = self._zone_indices(zones)
+            flat = [
+                self.zones[n].title
+                for n in picked
+                if _cell_dimension(self.zones[n]) != len(grid)
+            ]
+            if flat:
+                raise ValueError(
+                    f"Zones {flat} have cells of another dimension than the grid, "
+                    f"{len(grid)}, so no line goes through them."
+                )
+        if not picked:
+            raise ValueError(
+                f"No zone has cells of the grid's dimension, {len(grid)}, for lines."
+            )
+        times = _by_time(self, picked)
+        if len(times) > 1:
+            raise ValueError(
+                f"The zones are of {len(times)} times. Lines go through the zones of "
+                "one time: pick them with zones=."
+            )
+        if variables is None:
+            names = [n for n in self.variable_names if n not in grid]
+        else:
+            names = list(variables)
+            unknown = [n for n in names if n not in self.variable_names]
+            if unknown:
+                raise ValueError(f"Unknown variables {unknown}.")
+        zone_of, cell_of = _start_cells(cells, picked, len(a))
+        if batch < 1:
+            raise ValueError(f"batch must be at least 1, got {batch}.")
+        run = Run([self.zones[n] for n in picked], grid, names)
+        yield from run.batches(a, b, (zone_of, cell_of), batch)
+
     def probe(
         self,
         points: npt.ArrayLike | None = None,
@@ -5844,3 +5948,34 @@ def _point_values(probe: Dataset) -> dict[str, float]:
         if var._values is not None:
             values[var._name] = float(np.ravel(var._values)[0])
     return values
+
+
+def _start_cells(
+    cells: npt.ArrayLike | None, picked: list[int], count: int
+) -> tuple[npt.NDArray[np.int64] | None, npt.NDArray[np.int64] | None]:
+    """Return the zone, among *picked*, and the cell of each start, if given.
+
+    Raises:
+        ValueError: If the cells do not fit the lines or the zones.
+    """
+    if cells is None:
+        return None, None
+    given = np.asarray(cells, dtype=np.int64)
+    if given.ndim == 1:
+        if len(picked) != 1:
+            raise ValueError(
+                "Give cells as (zone, cell) pairs, (n, 2), for lines through "
+                f"{len(picked)} zones."
+            )
+        given = np.column_stack([np.full(len(given), picked[0]), given])
+    if given.shape != (count, 2):
+        raise ValueError(f"Give one cell per line, ({count},) or ({count}, 2).")
+    rank = {n: k for k, n in enumerate(picked)}
+    zone = np.array([rank.get(int(n), -1) for n in given[:, 0]], dtype=np.int64)
+    bad = (zone < 0) & (given[:, 1] >= 0)
+    if bad.any():
+        raise ValueError(
+            f"Cells given in zones {sorted(set(given[bad, 0].tolist()))}, which the "
+            "lines do not go through."
+        )
+    return zone, np.where(zone >= 0, given[:, 1], -1)

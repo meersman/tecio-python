@@ -61,6 +61,7 @@ from ._io import (
     open,
     peek,
 )
+from ._lines import LineBatch
 from ._load import load_tecplot
 from ._located import (
     Located,
@@ -122,6 +123,7 @@ for _func in (
 del _func
 for _cls in (
     Dataset,
+    LineBatch,
     Zone,
     Variable,
     AuxData,
@@ -182,6 +184,7 @@ __all__ = [
     "ZoneSummary",
     "cli",
     "Dataset",
+    "LineBatch",
     "Zone",
     "Variable",
     "AuxData",
