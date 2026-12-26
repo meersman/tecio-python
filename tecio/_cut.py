@@ -719,7 +719,10 @@ def _cut(
             offsets, nodes, left, right, positive, f, src.grid, dimension
         )
         if in_plane:
-            extra = _poly_faces_in_plane(offsets, nodes, left, right, f, dimension)
+            place = _places(on, src.grid)
+            extra = _poly_faces_in_plane(
+                offsets, nodes, left, right, f, dimension, place
+            )
             segments, owners = _join(segments, owners, extra)
         polygons = dimension == 3
     else:
@@ -740,7 +743,8 @@ def _cut(
                     low = (f[corners] >= 0.0).all(axis=1)
                     crossed.append((corners[~low], ids[~low]))
                     quiet.append((corners[low], ids[low]))
-            extra = _faces_in_plane(crossed, quiet, f, dimension)
+            grid = piece.coords.T if piece is not None else src.grid if src else ()
+            extra = _faces_in_plane(crossed, quiet, f, dimension, _places(on, grid))
             segments, owners = _join(segments, owners, extra)
     if not len(segments):
         return None
@@ -795,16 +799,51 @@ def _ring_segments(rings: IntArray, owners: IntArray) -> tuple[IntArray, IntArra
     )
 
 
+def _places(
+    on: npt.NDArray[np.bool_], grid: Sequence[npt.NDArray[Any]] | FloatArray
+) -> IntArray:
+    """Return a place for each node: nodes on the plane at one point share one.
+
+    Cells meeting on the plane with nodes of their own there, as blocks joined
+    without merging their nodes, have their faces in the plane at one place.
+    Points within the rounding of float64 are at one place.
+    """
+    from scipy.spatial import KDTree
+
+    place = np.arange(len(on), dtype=np.int64)
+    idx = np.flatnonzero(on)
+    if len(idx) < 2:
+        return place
+    xyz = np.column_stack([np.asarray(g, dtype=np.float64)[idx] for g in grid])
+    scale = float(np.abs(xyz).max())
+    tol = _ROUNDINGS * float(np.finfo(np.float64).eps) * max(scale, 1e-300)
+    pairs = KDTree(xyz).query_pairs(tol, output_type="ndarray")
+    if not len(pairs):
+        return place
+    _, label = csgraph.connected_components(
+        sparse.coo_array(
+            (np.ones(len(pairs), dtype=np.int8), (pairs[:, 0], pairs[:, 1])),
+            shape=(len(idx), len(idx)),
+        ),
+        directed=False,
+    )
+    first = np.full(int(label.max()) + 1, len(idx), dtype=np.int64)
+    np.minimum.at(first, label, np.arange(len(idx)))
+    place[idx] = idx[first[label]]
+    return place
+
+
 def _flat_faces(
     blocks: Iterator[tuple[IntArray, IntArray]] | list[tuple[IntArray, IntArray]],
     on: npt.NDArray[np.bool_],
     dimension: int,
+    place: IntArray,
 ) -> tuple[IntArray, IntArray, IntArray]:
     """Return the faces of cells lying in the plane: keys, node rings and cells.
 
     Cells are given by corners, faces of bricks in 3-D, edges of their rings in
     2-D. A face needs *dimension* distinct nodes, so is not a point or an edge;
-    its key is its distinct nodes, sorted after -1 for each repeat.
+    its key is the distinct places of its nodes, sorted after -1 for each repeat.
     """
     keys, rings, owners = [], [], []
     for corners, ids in blocks:
@@ -820,7 +859,7 @@ def _flat_faces(
         faces = faces.reshape(-1, faces.shape[2])
         flat = on[faces].all(axis=1)
         faces, owner = faces[flat], np.repeat(ids, per)[flat]
-        key = _distinct_sorted(faces)
+        key = _distinct_sorted(place[faces])
         enough = (key >= 0).sum(axis=1) >= dimension
         keys.append(key[enough])
         rings.append(faces[enough])
@@ -832,11 +871,24 @@ def _flat_faces(
     return np.concatenate(keys), np.concatenate(rings), np.concatenate(owners)
 
 
+def _repeated(keys: IntArray) -> npt.NDArray[np.bool_]:
+    """Return which rows of *keys* are equal to another row."""
+    order = np.lexsort(keys.T[::-1])
+    ranked = keys[order]
+    same = np.zeros(len(keys), dtype=bool)
+    if len(keys) > 1:
+        equal = (ranked[1:] == ranked[:-1]).all(axis=1)
+        same[order[1:][equal]] = True
+        same[order[:-1][equal]] = True
+    return same
+
+
 def _faces_in_plane(
     crossed: list[tuple[IntArray, IntArray]],
     quiet: list[tuple[IntArray, IntArray]],
     f: FloatArray,
     dimension: int,
+    place: IntArray,
 ) -> tuple[IntArray, IntArray]:
     """Return the boundary faces in the plane of cells on its positive side.
 
@@ -847,19 +899,11 @@ def _faces_in_plane(
         The faces as segments of node keys, and the cell of each.
     """
     on = f == 0.0
-    keys, rings, owners = _flat_faces(quiet, on, dimension)
+    keys, rings, owners = _flat_faces(quiet, on, dimension, place)
     if not len(keys):
         return np.zeros((0, 2), dtype=np.int64), np.zeros(0, dtype=np.int64)
-    others, _, _ = _flat_faces(crossed, on, dimension)
-    both = np.concatenate([keys, others])
-    order = np.lexsort(both.T[::-1])
-    ranked = both[order]
-    same = np.zeros(len(both), dtype=bool)
-    if len(both) > 1:
-        equal = (ranked[1:] == ranked[:-1]).all(axis=1)
-        same[order[1:][equal]] = True
-        same[order[:-1][equal]] = True
-    alone = ~same[: len(keys)]
+    others, _, _ = _flat_faces(crossed, on, dimension, place)
+    alone = ~_repeated(np.concatenate([keys, others]))[: len(keys)]
     if rings.shape[1] == 2:  # an edge, in 2-D, is its own segment
         return rings[alone], owners[alone]
     return _ring_segments(rings[alone], owners[alone])
@@ -872,13 +916,22 @@ def _poly_faces_in_plane(
     right: IntArray,
     f: FloatArray,
     dimension: int,
+    place: IntArray,
 ) -> tuple[IntArray, IntArray]:
-    """Return the boundary faces in the plane of poly cells on its positive side."""
+    """Return the boundary faces in the plane of poly cells on its positive side.
+
+    Unless another face in the plane is at the same place, as that of a cell
+    across a seam whose nodes are not merged.
+
+    Returns:
+        The faces as segments of node keys, and the cell of each.
+    """
     counts = np.diff(offsets)
     face_of = np.repeat(np.arange(len(counts)), counts)
     on_face = np.bincount(face_of, weights=f[nodes] == 0.0, minlength=len(counts))
-    flat = (on_face == counts) & (counts >= dimension) & ((left < 0) | (right < 0))
-    if not flat.any():
+    flat = (on_face == counts) & (counts >= dimension)
+    boundary = flat & ((left < 0) | (right < 0))
+    if not boundary.any():
         return np.zeros((0, 2), dtype=np.int64), np.zeros(0, dtype=np.int64)
     # The lowest value at a node of each cell: no node below the plane
     cells = max(int(left.max(initial=-1)), int(right.max(initial=-1))) + 1
@@ -887,16 +940,28 @@ def _poly_faces_in_plane(
     for side in (left, right):
         has = side >= 0
         np.minimum.at(low, side[has], face_low[has])
+    # Every face in the plane by the places of its nodes, to find those met twice
+    faces = np.flatnonzero(flat)
+    width = int(counts[faces].max())
+    keys = np.full((len(faces), width), -1, dtype=np.int64)
+    for count in np.unique(counts[faces]):
+        rows = np.flatnonzero(counts[faces] == count)
+        ring = nodes[offsets[faces[rows]][:, None] + np.arange(count)]
+        keys[rows, width - count :] = _distinct_sorted(place[ring])
+    keys = np.sort(keys, axis=1)
+    alone = ~_repeated(keys)
     segments, owners = [], []
-    for count in np.unique(counts[flat]):
-        faces = np.flatnonzero(flat & (counts == count))
-        cell = np.where(left[faces] >= 0, left[faces], right[faces])
+    for count in np.unique(counts[faces]):
+        rows = np.flatnonzero((counts[faces] == count) & boundary[faces] & alone)
+        picked = faces[rows]
+        cell = np.where(left[picked] >= 0, left[picked], right[picked])
         keep = low[cell] >= 0.0
-        rings = nodes[offsets[faces[keep]][:, None] + np.arange(count)]
+        rings = nodes[offsets[picked[keep]][:, None] + np.arange(count)]
         if dimension == 2:
             seg = rings[:, :2]
-            segments.append(seg[seg[:, 0] != seg[:, 1]])
-            owners.append(cell[keep][seg[:, 0] != seg[:, 1]])
+            real = seg[:, 0] != seg[:, 1]
+            segments.append(seg[real])
+            owners.append(cell[keep][real])
         else:
             seg, own = _ring_segments(rings, cell[keep])
             segments.append(seg)

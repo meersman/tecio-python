@@ -1409,9 +1409,27 @@ def _reenter(
 
     A line along the boundary of a zone ahead, where the sides of its planes have
     no cell, comes in with them turned when that is sooner, and keeps them turned.
+    A line with turned planes comes in with its planes as made unless turned it
+    comes in sooner.
     """
     state.pending[rows] = False
-    best, zone, cell, face, nodes, weights, slack = _ahead(meshes, lines, state, rows)
+    # Lines with turned planes come into the next zone with their planes as
+    # made, on the side ``slice_line`` takes, unless turned they come in sooner
+    which = np.flatnonzero(lines.turned(rows))
+    kept = lines.normals[rows[which]].copy(), lines.offsets[rows[which]].copy()
+    lines.normals[rows[which]] = lines.base_normals[rows[which]]
+    lines.offsets[rows[which]] = lines.base_offsets[rows[which]]
+    ahead = _ahead(meshes, lines, state, rows)
+    best, zone, cell, face, nodes, weights, slack = ahead
+    if len(which):
+        base = lines.normals[rows[which]].copy(), lines.offsets[rows[which]].copy()
+        lines.normals[rows[which]], lines.offsets[rows[which]] = kept
+        found = _ahead(meshes, lines, state, rows[which])
+        sooner = found[0] < best[which]
+        for whole, part in zip(ahead, found, strict=True):
+            whole[which[sooner]] = part[sooner]
+        late = rows[which[~sooner]]
+        lines.normals[late], lines.offsets[late] = base[0][~sooner], base[1][~sooner]
     # No zone goes on at the point: a cell of the zone left may, on the other
     # side of the line, as past a step in a wall the line goes along
     on = _turn_around(meshes, lines, state, rows[best > state.t[rows] + slack])

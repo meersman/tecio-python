@@ -770,19 +770,77 @@ class TestSteps:
         line = ds.slice_line([1.8, -1e-3, *z], [0.2, -1e-3, *z]).zones[0]
         np.testing.assert_allclose(np.asarray(line["x"]), [1.0, 0.2])
 
+    @pytest.mark.parametrize("dimension", [2, 3])
     @pytest.mark.parametrize("flip", [False, True])
-    def test_stairs(self, flip: bool) -> None:
+    def test_stairs(self, dimension: int, flip: bool) -> None:
         """Cells below the line every other one: the side changes at each step.
 
-        The line goes back to the side it takes where there is a cell again.
+        The line goes back to the side it takes where there is a cell again. In
+        3-D the planes' negative side is above the line, so the line goes
+        through the upper cells, unless mirrored.
         """
-        ds = _boxes(_STAIRS, [1, 2, 3, 4, 5, 6], 2, flip=flip)
+        ds = _boxes(_STAIRS, [1, 2, 3, 4, 5, 6], dimension, flip=flip)
+        z = [0.5] if dimension == 3 else []
         x = [0.2, 1.0, 2.0, 3.0, 3.8]
-        forward, backward = (
-            ([3, 4, 5, 6], [6, 2, 4, 1]) if flip else ([1, 4, 2, 6], [6, 5, 4, 3])
+        below, above = [1, 4, 2, 6], [3, 4, 5, 6]
+        below_back, above_back = [6, 2, 4, 1], [6, 5, 4, 3]
+        # In 2-D forward is below the line and backward above it, mirrored the
+        # other way; in 3-D both are above, mirrored both below
+        forward, backward = {
+            (2, False): (below, above_back),
+            (2, True): (above, below_back),
+            (3, False): (above, above_back),
+            (3, True): (below, below_back),
+        }[dimension, flip]
+        _both(ds, [0.2, 0.0, *z], [3.8, 0.0, *z], x, forward)
+        _both(ds, [3.8, 0.0, *z], [0.2, 0.0, *z], x[::-1], backward)
+
+    @pytest.mark.parametrize("dimension", [2, 3])
+    def test_into_blocks(self, dimension: int) -> None:
+        """Along the side of a block between two: the same cells as ``slice_line``.
+
+        Blocks x = 0 to 1 and 2 to 3 over y = -1 to 1, and x = 1 to 2 over y = 0
+        to 1, each cell with its own value. A line along y = 0 turns its planes
+        to go through the middle block, and turns them back in the third.
+        """
+        ds = Dataset()
+        for x0, y0, base in ((0, -1, 100), (1, 0, 200), (2, -1, 300)):
+            ax = [np.linspace(x0, x0 + 1, 3), np.arange(y0, 1.5, 0.5)]
+            ax += [np.array([0.0, 1.0])] if dimension == 3 else []
+            grid = np.meshgrid(*ax, indexing="ij")
+            shape = tuple(n - 1 for n in grid[0].shape)
+            cells = np.arange(np.prod(shape), dtype=np.float64).reshape(
+                shape, order="F"
+            )
+            ds.create_ordered_zone(
+                data={**dict(zip("xyz", grid, strict=False)), "c": base + cells},
+                locations={"c": "cell"},
+            )
+        ds.set_grid(*"xyz"[:dimension])
+        z = [0.5] if dimension == 3 else []
+        start, end = np.array([0.2, 0.0, *z]), np.array([2.8, 0.0, *z])
+        x = [0.2, 0.5, 1.0, 1.5, 2.0, 2.5, 2.8]
+        forward = (
+            [102, 103, 200, 201, 302, 303]
+            if dimension == 2
+            else [
+                104,
+                105,
+                200,
+                201,
+                304,
+                305,
+            ]
         )
-        _both(ds, [0.2, 0.0], [3.8, 0.0], x, forward)
-        _both(ds, [3.8, 0.0], [0.2, 0.0], x[::-1], backward)
+        backward = [305, 304, 201, 200, 105, 104]
+        for a, b, xs, c in ((start, end, x, forward), (end, start, x[::-1], backward)):
+            batch = _batch(ds, [a], [b], variables=["c"])
+            assert batch.status.tolist() == ["end"]
+            np.testing.assert_allclose(batch.points[:, 0], xs, atol=1e-12)
+            assert batch.values["c"].tolist() == c
+            (line,) = ds.slice_line(a, b).zones
+            np.testing.assert_allclose(np.asarray(line["x"]), xs, atol=1e-12)
+            assert np.asarray(line["c"]).tolist() == c
 
     def test_slice(self) -> None:
         """A plane along the step's wall slices its faces, below and beside the step."""
@@ -793,6 +851,34 @@ class TestSteps:
             assert sorted(set(np.asarray(zone["c"]).tolist())) == [10.0, 30.0], kind
             x = np.asarray(zone["x"])
             assert x.min() == 0.0 and x.max() == 2.0, kind
+
+    @pytest.mark.parametrize("kind", ["fe", "poly"])
+    def test_seam(self, kind: str) -> None:
+        """Cells meeting on the plane with nodes of their own there, not merged.
+
+        The face between the lower left and upper left cells is in the plane
+        once: a slice has the faces of the lower left and upper right cells, and
+        ``slice_line`` no piece twice.
+        """
+        low = _boxes([(0.0, 1.0, -1.0, 0.0)], [10], 3).zones[0]
+        up = _boxes([(0.0, 1.0, 0.0, 1.0), (1.0, 2.0, 0.0, 1.0)], [20, 30], 3).zones[0]
+        data = {k: np.r_[np.asarray(low[k]), np.asarray(up[k])] for k in "xyzf"}
+        data["c"] = np.array([10.0, 20.0, 30.0])
+        maps = np.r_[np.asarray(low.node_map), np.asarray(up.node_map) + low.num_nodes]
+        ds = Dataset()
+        if kind == "poly":
+            _add_poly(ds, data, maps, 3)
+        else:
+            ds.create_fe_zone(
+                zone_type="FEBRICK", data=data, node_map=maps, locations={"c": "cell"}
+            )
+        ds.set_grid("x", "y", "z")
+        assert sorted(np.asarray(ds.slice(y=0.0).zones[0]["c"]).tolist()) == [10, 30]
+        for a, b in (([0.2, 0, 0.5], [1.8, 0, 0.5]), ([1.8, 0, 0.5], [0.2, 0, 0.5])):
+            (line,) = ds.slice_line(a, b).zones
+            x = np.asarray(line["x"])
+            assert np.all(np.diff(x) * np.sign(b[0] - a[0]) > 0)
+            np.testing.assert_allclose(x[[0, -1]], [a[0], b[0]])
 
     def test_vertex_only(self) -> None:
         """A line meeting the zone at one vertex only gives no line.
