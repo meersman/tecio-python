@@ -13,3 +13,12 @@
   back the same.
 - **ParaView reader:** the `Redimensionalize` property is renamed `Denormalize`.
   ParaView state files that set the old property need it set again.
+
+### Fixed
+
+- **ASCII zones without a data packing are read point by point**, as Tecplot
+  360 reads them. A `.dat` zone header with none of `DATAPACKING`, `F` and
+  `ZONETYPE`, such as a bare `ZONE T="..."` or one with only `I=`, is of the
+  legacy format, whose default is `POINT`; 0.5.3 read it as `BLOCK`, giving the
+  values of the wrong variables without an error. A header with `ZONETYPE` is
+  still `BLOCK` by default.

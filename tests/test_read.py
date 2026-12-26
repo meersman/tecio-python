@@ -520,6 +520,40 @@ class TestDatPointFormat:
         np.testing.assert_allclose(p_var.values.ravel(), [1.0, 2.0, 3.0, 4.0])
         np.testing.assert_allclose(rho_var.values.ravel(), [10.0, 20.0, 30.0])
 
+    @pytest.mark.parametrize(
+        ("header", "packing"),
+        [
+            ('ZONE T="p"', DataPacking.POINT),
+            ('ZONE T="p", I=3', DataPacking.POINT),
+            ('ZONE T="p", I=3, J=1', DataPacking.POINT),
+            ('ZONE T="p", ZONETYPE=ORDERED, I=3', DataPacking.BLOCK),
+            ('ZONE T="p", I=3, DATAPACKING=BLOCK', DataPacking.BLOCK),
+            ('ZONE T="p", I=3, F=BLOCK', DataPacking.BLOCK),
+        ],
+    )
+    def test_default_packing(
+        self, output_path: Callable, header: str, packing: DataPacking
+    ) -> None:
+        """A header with no DATAPACKING, F or ZONETYPE is POINT, as in Tecplot 360.
+
+        A bare ``ZONE T="..."``, or one with only I=, is of the legacy format,
+        POINT by default; ZONETYPE makes it of the modern format, BLOCK by
+        default.
+        """
+        rows = "1 10\n2 20\n3 30\n"
+        block = "1 2 3\n10 20 30\n"
+        body = rows if packing is DataPacking.POINT else block
+        path = _write_text_fixture(
+            output_path, "packing.dat", f'VARIABLES = "a" "b"\n{header}\n{body}'
+        )
+        with tecio.open(str(path)) as reader:
+            zone = reader.zones[0]
+            assert zone.datapacking is packing
+            np.testing.assert_array_equal(zone.variables[0].values.ravel(), [1, 2, 3])
+            np.testing.assert_array_equal(
+                zone.variables[1].values.ravel(), [10, 20, 30]
+            )
+
     def test_read_point_ordered_no_dimensions(self, output_path: Callable) -> None:
         """Legacy ``F=POINT`` with no I/J/K infers the point count from data.
 
@@ -658,12 +692,12 @@ class TestDatLazyBlocks:
         """A shared variable gives the same array as the zone it shares."""
         text = textwrap.dedent("""\
             VARIABLES = "x" "p"
-            ZONE T="a", I=3, DT=(DOUBLE DOUBLE)
+            ZONE T="a", I=3, DATAPACKING=BLOCK, DT=(DOUBLE DOUBLE)
             1 2 3
             4 5 6
-            ZONE T="b", I=3, VARSHARELIST=([1]=1), DT=(DOUBLE DOUBLE)
+            ZONE T="b", I=3, DATAPACKING=BLOCK, VARSHARELIST=([1]=1), DT=(DOUBLE DOUBLE)
             7 8 9
-            ZONE T="c", I=3, VARSHARELIST=([1]=2), DT=(DOUBLE DOUBLE)
+            ZONE T="c", I=3, DATAPACKING=BLOCK, VARSHARELIST=([1]=2), DT=(DOUBLE DOUBLE)
             1 1 1
             """)
         path = _write_text_fixture(output_path, "shared.dat", text)

@@ -4607,7 +4607,7 @@ class TestTeconvertPltPrecision:
         src = tmp_path / "types.dat"
         src.write_text(
             'VARIABLES = "x" "p"\n'
-            f'ZONE T="a", I=3, DT=({types})\n'
+            f'ZONE T="a", I=3, DATAPACKING=BLOCK, DT=({types})\n'
             "1 2 3\n"
             "16777217 -2 7\n",
             encoding="utf-8",
@@ -4643,7 +4643,7 @@ def test_teconvert_dat_keeps_double(tmp_path: Path) -> None:
     src = tmp_path / "types.dat"
     src.write_text(
         'VARIABLES = "x" "p"\n'
-        'ZONE T="a", I=3, DT=(SINGLE DOUBLE)\n'
+        'ZONE T="a", I=3, DATAPACKING=BLOCK, DT=(SINGLE DOUBLE)\n'
         "1 2 3\n"
         "0.1 0.333333333333333314829616256247 7\n",
         encoding="utf-8",
