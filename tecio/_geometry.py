@@ -516,7 +516,9 @@ def toward(
         shared = (faces @ incidence).tocoo()
         need = distinct.sum(axis=1)
         holds = shared.data == need[shared.row]
-        face_of, cell_of = shared.row[holds], shared.col[holds]
+        # int64: SciPy may keep sparse indices as int32, and the keys need more
+        face_of = shared.row[holds].astype(np.int64)
+        cell_of = shared.col[holds].astype(np.int64)
         # Of the cells holding all of a face's places, the nearest decides: a cell
         # within the tolerance but apart from the face does not win over one at it
         keys = cell_of[:, None] * places + mapped[face_of]
