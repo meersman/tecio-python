@@ -1,11 +1,15 @@
 r"""Read Tecplot ASCII DAT files.
 
 Supported ``DATAPACKING`` modes:
-    * ``BLOCK``, one contiguous value block per variable (Tecplot default).
+    * ``BLOCK``, one contiguous value block per variable (the default of a zone
+      header with ``ZONETYPE``, or with a cell-centered variable in ``VARLOCATION``).
     * ``POINT``, one row of all variable values per node, followed by a separate
       row-per-cell section for any cell-centered variables. This is the format most
       commonly produced by third-party exporters and tools that treat the file like a
-      CSV with a header.
+      CSV with a header. A zone header with none of ``DATAPACKING``, ``F`` and
+      ``ZONETYPE``, such as a bare ``ZONE T="..."`` or one with only ``I=``, is in
+      the legacy format, whose default is ``POINT``, as Tecplot 360 reads it,
+      unless a variable is cell-centered: Tecplot writes those only in ``BLOCK``.
 
 Opening a file reads its headers and finds where each numeric block starts and ends,
 without converting a number. A block is parsed when its values are read, from that byte
@@ -2026,7 +2030,16 @@ class TecplotDatReader(TecplotReader):
             kv.get("TOTALNUMBOUNDARYCONNECTIONS", "0") or "0"
         )
 
-        # Packing: DATAPACKING wins, then legacy F, else BLOCK (Tecplot default).
+        # Variable locations (0-based index → ValueLocation)
+        var_locs: dict[int, ValueLocation] = {}
+        if "VARLOCATION" in kv:
+            var_locs = _parse_varlocation(kv["VARLOCATION"])
+
+        # Packing: DATAPACKING wins, then legacy F. Without either, a header with
+        # ZONETYPE is of the modern format, BLOCK by default, and so is one with a
+        # cell-centered variable, which Tecplot writes only in BLOCK; any other is
+        # of the legacy format, POINT by default, as Tecplot 360 reads a bare
+        # ZONE T="..." or one with I= only.
         if "DATAPACKING" in kv:
             packing_raw = kv["DATAPACKING"].strip().lower()
             packing = _STR_TO_DATAPACKING.get(packing_raw)
@@ -2037,8 +2050,10 @@ class TecplotDatReader(TecplotReader):
                 )
         elif legacy_packing is not None:
             packing = legacy_packing
-        else:
+        elif "ZONETYPE" in kv or ValueLocation.CELL_CENTERED in var_locs.values():
             packing = DataPacking.BLOCK
+        else:
+            packing = DataPacking.POINT
 
         # Tecplot refuses POINT for face-based zones, so match it.
         if zone_type in _FE_POLY and packing != DataPacking.BLOCK:
@@ -2065,11 +2080,6 @@ class TecplotDatReader(TecplotReader):
                 if "FEFACENEIGHBORSCOMPLETE" in kv:
                     complete_raw = kv["FEFACENEIGHBORSCOMPLETE"].strip().upper()
                     face_neighbors_complete = complete_raw == "YES"
-
-        # Variable locations (0-based index → ValueLocation)
-        var_locs: dict[int, ValueLocation] = {}
-        if "VARLOCATION" in kv:
-            var_locs = _parse_varlocation(kv["VARLOCATION"])
 
         # Per-variable data types. Tecplot default when DT= is omitted is SINGLE for
         # every variable.
