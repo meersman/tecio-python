@@ -480,6 +480,64 @@ def _u_blocks(dimension: int) -> Dataset:
     return ds
 
 
+class TestBoundary:
+    """Lines along the outer edges and faces of the zones, either way."""
+
+    @staticmethod
+    def _cube(dimension: int, fe: bool) -> Dataset:
+        nodes = np.meshgrid(*[np.array([0.0, 0.5, 1.0])] * dimension, indexing="ij")
+        names = ("x", "y", "z")[:dimension]
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={**dict(zip(names, nodes, strict=True)), "f": _linear(*nodes)}
+        )
+        ds.set_grid(*names)
+        return ds.to_fe() if fe else ds
+
+    @pytest.mark.parametrize("dimension", [2, 3])
+    @pytest.mark.parametrize("fe", [False, True])
+    def test_along_boundary(self, dimension: int, fe: bool) -> None:
+        """Along every side, an edge and a slanted line in a face, both ways.
+
+        Demonstrates:
+        - The side of the line's planes with no cell is turned, as
+          ``slice_line`` takes the cells along the boundary
+        - A line from outside the zones along a face is still outside
+        """
+        ds = self._cube(dimension, fe)
+        if dimension == 2:
+            pairs = [
+                ([0.2, 0.0], [0.8, 0.0]),
+                ([0.0, 0.2], [0.0, 0.8]),
+                ([1.0, 0.2], [1.0, 0.8]),
+                ([0.2, 1.0], [0.8, 1.0]),
+            ]
+        else:
+            pairs = [
+                ([0.2, 0.0, 0.3], [0.8, 0.0, 0.3]),
+                ([0.2, 0.3, 1.0], [0.8, 0.3, 1.0]),
+                ([0.0, 0.2, 0.7], [0.0, 0.8, 0.7]),
+                ([0.2, 0.0, 0.0], [0.8, 0.0, 0.0]),
+                ([1.0, 1.0, 0.2], [1.0, 1.0, 0.8]),
+                ([0.2, 0.0, 0.2], [0.8, 0.0, 0.9]),
+            ]
+        starts = np.array([a for a, b in pairs] + [b for a, b in pairs])
+        ends = np.array([b for a, b in pairs] + [a for a, b in pairs])
+        batch = _check_lines(ds, starts, ends, _linear, compared=len(starts))
+        assert (batch.status == "end").all()
+        outside = [-0.5, 0.0, 0.3][:dimension]
+        late = _batch(ds, [outside], [[0.8, 0.0, 0.3][:dimension]])
+        assert late.status.tolist() == ["outside"]
+
+    def test_leaving_along_boundary(self) -> None:
+        """A line along the boundary past the zones ends where it leaves them."""
+        ds = self._cube(2, False)
+        batch = _batch(ds, [[0.8, 0.0], [0.8, 0.0]], [[1.5, 0.0], [-1.0, 0.0]])
+        assert batch.status.tolist() == ["left", "left"]
+        np.testing.assert_allclose(batch.points[batch.line(0)][:, 0], [0.8, 1.0])
+        np.testing.assert_allclose(batch.points[batch.line(1)][:, 0], [0.8, 0.5, 0.0])
+
+
 class TestZones:
     """Lines go on into other zones, and back in around a concave wall."""
 
@@ -831,6 +889,39 @@ class TestBatches:
         np.testing.assert_allclose(p, 1.0 + batch.points[:, 0] / 100.0)
         assert out.denormalize() == ["p"]
         np.testing.assert_allclose(out.zones[0]["p"], 100.0 * p)
+
+    def test_passive(self) -> None:
+        """A variable passive in every zone a line crosses is passive in its zone.
+
+        Demonstrates:
+        - ``q`` passive in both blocks: passive in every line's zone, NaN in values
+        - ``h`` with data in the second block only: passive on a line in the
+          first, NaN where a line crossing both is in the first, as ``slice_line``
+        """
+        ds = Dataset()
+        for x0 in (0.0, 1.0):
+            x, y = np.meshgrid(
+                np.linspace(x0, x0 + 1, 3), np.linspace(0, 1, 3), indexing="ij"
+            )
+            data = {"x": x, "y": y, "f": x + y}
+            if x0:
+                data["h"] = 2 * x
+            ds.create_ordered_zone(data=data)
+        ds.add_variable("q")
+        ds.set_grid("x", "y")
+        batch = _batch(ds, [[0.2, 0.5], [0.2, 0.3]], [[0.8, 0.5], [1.8, 0.3]])
+        assert np.isnan(batch.values["q"]).all()
+        out = batch.to_dataset()
+        first, both = out.zones
+        assert first.variables["q"].is_passive() and both.variables["q"].is_passive()
+        assert first.variables["h"].is_passive()
+        assert not both.variables["h"].is_passive()
+        reference = ds.slice_line([0.2, 0.5], [0.8, 0.5]).zones[0]
+        assert reference.variables["h"].is_passive()
+        h = np.asarray(both["h"])
+        x = np.asarray(both["x"])
+        assert np.isnan(h[x < 1]).all()
+        np.testing.assert_allclose(h[x > 1], 2 * x[x > 1])
 
     def test_normalized_in_one_zone(self) -> None:
         """A variable normalized in one zone and not the next is an error."""

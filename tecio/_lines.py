@@ -19,7 +19,8 @@ A line leaves a cell through the first face past where it came in. A line throug
 node or along an edge can touch a cell at one point only; it then goes on in a cell
 around the nodes of that point that holds a piece of the line after it. A node on a
 plane counts as on its positive side, as for slices, so a line along a face goes
-through the cells on the negative side of its first plane.
+through the cells on the negative side of its first plane; on the boundary, where
+that side has no cell, the sides of its planes are turned.
 
 Neighbors come from the index in ordered zones and from one pass over the faces of
 other zones, once per grid and call.
@@ -854,11 +855,57 @@ def walk(
 ) -> tuple[_Trace, StrArray, IntArray, IntArray]:
     """Follow every line from its start to its end, or until it leaves the zones.
 
+    A line along a face takes the cells on the negative side of its planes. On the
+    boundary of the zones, where that side has no cell, it is followed again with
+    the sides of its planes turned, through the cells on the other side.
+
     Returns:
         The points, the status of each line, and the zone and cell it ended in.
     """
+    trace, status, zone, cell, located = _walk(meshes, lines, zones, cells)
+    planes = lines.normals.shape[1]
+    turns = [[-1.0]] if planes == 1 else [[-1.0, 1.0], [1.0, -1.0], [-1.0, -1.0]]
+    for turn in turns:
+        rows = np.flatnonzero((status == OUTSIDE) & located)
+        if not len(rows):
+            break
+        turned = lines.take(rows)
+        turned.normals *= np.asarray(turn)[None, :, None]
+        turned.offsets *= np.asarray(turn)[None, :]
+        again, status_of, zone_of, cell_of, _ = _walk(
+            meshes,
+            turned,
+            None if zones is None else zones[rows],
+            None if cells is None else np.asarray(cells)[rows],
+        )
+        for k, line in enumerate(again.line):
+            trace.add(
+                rows[line],
+                again.t[k],
+                again.zone[k],
+                again.cell[k],
+                again.nodes[k],
+                again.weights[k],
+            )
+        status[rows], zone[rows], cell[rows] = status_of, zone_of, cell_of
+    return trace, status, zone, cell
+
+
+def _walk(
+    meshes: list[Mesh],
+    lines: _Lines,
+    zones: IntArray | None,
+    cells: IntArray | None,
+) -> tuple[_Trace, StrArray, IntArray, IntArray, BoolArray]:
+    """Follow every line by the sides of its planes as they are.
+
+    Returns:
+        The points, the status of each line, the zone and cell it ended in, and
+        whether a zone holds its start.
+    """
     count = len(lines.length)
     zone, cell = _first_cells(meshes, lines, zones, cells)
+    located = cell >= 0
     state = _State(
         zone=zone,
         cell=cell,
@@ -913,7 +960,7 @@ def walk(
         rows = np.flatnonzero(state.pending)
         if len(rows):
             _reenter(meshes, lines, state, trace, rows)
-    return trace, state.status, state.zone, state.cell
+    return trace, state.status, state.zone, state.cell, located
 
 
 def _start(
@@ -1281,6 +1328,10 @@ class LineBatch:
     _zone: IntArray = field(repr=False, default_factory=lambda: np.zeros(0, np.int64))
     _cell: IntArray = field(repr=False, default_factory=lambda: np.zeros(0, np.int64))
     _run: Any = field(repr=False, default=None)
+    # The zone of each point, to tell values from passive variables
+    _point_zone: IntArray = field(
+        repr=False, default_factory=lambda: np.zeros(0, np.int64)
+    )
 
     def __len__(self) -> int:
         return len(self.offsets) - 1
@@ -1320,7 +1371,8 @@ class LineBatch:
         piece between two points. A line with fewer than two points gives no zone,
         so a batch of no such line gives a dataset of the variables and no zone.
         Zones are titled ``line <n>``, *n* the index of the line among all those
-        given.
+        given. A variable passive in every zone a line goes through is passive in
+        its zone, as for :meth:`Dataset.slice_line`, though ``values`` holds NaN.
 
         The dataset keeps the metadata of the one the lines are from, as
         :meth:`Dataset.select` does: the grid and its axes, units, reference
@@ -1351,8 +1403,9 @@ class LineBatch:
             data = {name: self.points[points, j] for j, name in enumerate(run.grid)}
             data[distance] = self.distance[points]
             locations = {}
+            through = self._point_zone[points]
             for name in run.variables:
-                if name in data:
+                if name in data or not run.has[name][through].any():
                     continue
                 cell = run.locations.get(name) is ValueLocation.CELL_CENTERED
                 data[name] = self.values[name][pieces if cell else points]
@@ -1411,6 +1464,17 @@ class Run:
         self.locations: dict[str, ValueLocation] = {}
         # Values as stored, not copied
         self.flat: list[dict[str, _Stored | None]] = [{} for _ in zones]
+        # Whether each zone has data of a variable, or it is passive there
+        self.has: dict[str, BoolArray] = {
+            name: np.array(
+                [
+                    zone._vars[var_position(zone, name)]._values is not None
+                    for zone in zones
+                ],
+                dtype=bool,
+            )
+            for name in variables
+        }
         for name in variables:
             for k, zone in enumerate(zones):
                 var = zone._vars[var_position(zone, name)]
@@ -1527,4 +1591,5 @@ class Run:
             _zone=zone,
             _cell=cell,
             _run=self,
+            _point_zone=zone_of[order],
         )

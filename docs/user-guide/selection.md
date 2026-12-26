@@ -338,8 +338,9 @@ profiles = next(ds.slice_lines(starts[:10], ends[:10])).to_dataset()
 - A start on a curved wall can be just outside its cell, by rounding or by the
   curve of the face. The line then starts on the wall: its first distance is
   not 0, but a little more.
-- A line along a face or edge goes through the cells on one side of it. Along
-  the boundary of the zones, `slice_line` may take the cells of the other side.
+- A line along a face or edge goes through the cells on one side of it, and
+  along the boundary of the zones through the cells there, as `slice_line`. A
+  line that starts outside the zones is `"outside"`, even if it runs into them.
 - `cells=` gives the cell of each start when it is known, such as the cell at a
   wall face, and saves the search. `batch.extend(new_ends)` takes lines on from
   where they ended, from the cell they ended in.
@@ -348,7 +349,8 @@ profiles = next(ds.slice_lines(starts[:10], ends[:10])).to_dataset()
   and their `extend`, and go with them: coordinates may change in between.
 - `to_dataset()` keeps the units, reference state, vectors and grid axes of the
   dataset, and the normalized state of the values; the distance is a new
-  variable, `distance=` names it. A variable normalized in some zones and not
+  variable, `distance=` names it. A variable passive in every zone a line
+  crosses is passive in its zone, as for `slice_line`. A variable normalized in some zones and not
   in others is an error, as for `slice_line`.
 
 ## Probing points

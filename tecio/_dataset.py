@@ -5058,8 +5058,8 @@ class Dataset:
         A line goes on into another zone where it leaves one, and past a gap,
         around a concave wall, into the first zone ahead; the piece in the gap
         has no cell. A line on a face or along an edge goes through the cells on
-        one side of it, as ``slice_line`` does inside a zone. Where a line runs
-        along the boundary of the zones, ``slice_line`` may take the other side.
+        one side of it, as ``slice_line`` does, and along the boundary of the
+        zones through the cells there.
         A start on a face between zones goes on in the zone ahead.
 
         The cells and neighbors are made once a call, for its batches and their
