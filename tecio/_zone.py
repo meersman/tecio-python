@@ -51,6 +51,7 @@ read or written.
 from __future__ import annotations
 
 import math
+import operator
 import warnings
 import weakref
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
@@ -170,6 +171,45 @@ ZoneFrame = tuple[object | None, ...]
 # --------------------------------------------------------------------------------------
 # Helpers
 # --------------------------------------------------------------------------------------
+
+
+# The largest strand ID files hold, a signed 32-bit integer
+MAX_STRAND = 2**31 - 1
+
+
+def _strand(strand_id: int) -> int:
+    """Return *strand_id* as an int, checked to be one files hold.
+
+    Raises:
+        TypeError: If it is not an integer, such as a float.
+        ValueError: If it is not 0 to :data:`MAX_STRAND`.
+    """
+    try:
+        value = operator.index(strand_id)
+    except TypeError:
+        raise TypeError(
+            f"strand_id must be an integer, got {type(strand_id).__name__} "
+            f"{strand_id!r}"
+        ) from None
+    if not 0 <= value <= MAX_STRAND:
+        raise ValueError(f"strand_id must be 0 to {MAX_STRAND}, got {value}")
+    return value
+
+
+def _free_strand(used: Collection[int]) -> int:
+    """Return a strand ID none of *used* is: past the largest, or else the least.
+
+    Raises:
+        ValueError: If every strand ID is used.
+    """
+    top = max(used, default=0)
+    if top < MAX_STRAND:
+        return top + 1
+    taken = set(used)
+    for strand_id in range(1, MAX_STRAND + 1):
+        if strand_id not in taken:
+            return strand_id
+    raise ValueError("Every strand ID is in use.")
 
 
 def _pad3(shape: tuple[int, ...]) -> tuple[int, int, int]:
@@ -1461,10 +1501,7 @@ class Zone:
 
     @strand_id.setter
     def strand_id(self, strand_id: int) -> None:
-        strand_id = int(strand_id)
-        if strand_id < 0:
-            raise ValueError(f"strand_id must not be negative, got {strand_id}")
-        self._strand_id: int = strand_id
+        self._strand_id: int = _strand(strand_id)
 
     @property
     def auxdata(self) -> AuxData:

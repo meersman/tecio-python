@@ -42,7 +42,7 @@
   one series for `stack_time`, `time_series` and `slice` with the default
   grouping, and one transient zone in Tecplot 360 in a file written from the
   dataset. Without a strand it takes one no zone is on, and it refuses a strand
-  with two zones at one solution time.
+  with two zones at one solution time, or one at a time that is not finite.
 
 ### Changed
 
@@ -59,6 +59,16 @@
   ParaView state files that set the old property need it set again.
 
 ### Fixed
+
+- **Strand IDs are checked.** `Zone.strand_id` and `Dataset.set_strand` take
+  integers from 0 to 2,147,483,647, the range files hold: a larger one was
+  written as another strand, and a float was truncated. A float is now a
+  `TypeError` and an ID out of range a `ValueError`.
+- **Zones selected by a repeated title are selected once.** A title shared by
+  zones, listed once for each, as `[z.title for z in ds.zones]`, selected each
+  zone once per listing: `stack_time` then found repeated times, and the
+  selection took memory quadratic in the zones. Every method taking `zones=`
+  now selects each zone once.
 
 - **Memory of probes.** `Dataset.probe` locates the points 32,768 at a time:
   the pairs of points and boxes of cells of all points at once took memory in

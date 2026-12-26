@@ -193,7 +193,8 @@ xt.write("wall_time.szplt")
   `group="mesh"` makes a series of the zones of each type and size, so a file
   of walls and planes stacks to one wall zone and one plane zone, and
   `group="all"` makes all the zones given one series. To fix such a file
-  once, `ds.set_strand(1, zones=walls)` puts the walls on one strand: the
+  once, `ds.set_strand(1, zones=walls)`, with `walls` the walls' indices,
+  puts the walls on one strand: the
   default grouping then takes them as one series, and a file written from the
   dataset shows them as one transient zone. By default the transient zones
   are stacked, `zones=` picks others.

@@ -149,7 +149,9 @@ from ._zone import (
     Zone,
     _as_sizes,
     _cell_dims,
+    _free_strand,
     _Plan,
+    _strand,
     as_zone_type,
     remap_face_neighbor_zones,
 )
@@ -245,7 +247,8 @@ def _select(
             0-based index or an exact name.
         names: Names of the items, in order.
         kind: ``"variable"`` or ``"zone"``, for error messages.
-        all_matches: A name selects every item of that name instead of the first.
+        all_matches: A name selects every item of that name instead of the first,
+            and each item is selected once, where it is first selected.
         missing_ok: Skip a name that is not in *names* instead of raising.
 
     Raises:
@@ -255,15 +258,28 @@ def _select(
         return list(range(len(names)))
     listed = [keys] if isinstance(keys, (str, int, np.integer)) else list(keys)
     indices: list[int] = []
+    # The items of each name, found once for all keys
+    by_name: dict[str, list[int]] | None = None
+    if any(isinstance(key, str) for key in listed):
+        by_name = {}
+        for i, name in enumerate(names):
+            by_name.setdefault(name, []).append(i)
+    done: set[str] = set()
     for key in listed:
         if isinstance(key, str):
-            matches = [i for i, name in enumerate(names) if name == key]
+            assert by_name is not None
+            matches = by_name.get(key, [])
             if not matches and not missing_ok:
                 raise KeyError(f"No {kind} named {key!r}. Available: {list(names)}")
-            indices += matches if all_matches else matches[:1]
+            if all_matches:
+                if key not in done:
+                    done.add(key)
+                    indices += matches
+            else:
+                indices += matches[:1]
         else:
             indices.append(_as_index(key, len(names), kind))
-    return indices
+    return list(dict.fromkeys(indices)) if all_matches else indices
 
 
 def _unique_names(names: Sequence[str]) -> list[str]:
@@ -1666,12 +1682,16 @@ class Dataset:
             The strand.
 
         Raises:
-            ValueError: If no zone is selected, *strand_id* is negative, or the
-                strand would hold two zones at one solution time; nothing is
+            TypeError: If *strand_id* is not an integer.
+            ValueError: If no zone is selected, *strand_id* is out of the range
+                files hold, 0 to 2**31 - 1, or the strand would hold two zones at
+                one solution time or one at a time that is not finite; nothing is
                 changed then.
 
         Example:
-            >>> walls = [z.title for z in ds.zones if z.title.startswith("wall")]
+            >>> walls = [
+            ...     i for i, z in enumerate(ds.zones) if z.title.startswith("wall")
+            ... ]
             >>> ds.set_strand(1, zones=walls)
             1
             >>> stacked = ds.stack_time(zones=walls)  # one series
@@ -1680,10 +1700,8 @@ class Dataset:
         if not picked:
             raise ValueError("No zones are selected.")
         if strand_id is None:
-            strand_id = max((z.strand_id for z in self._zones), default=0) + 1
-        strand_id = int(strand_id)
-        if strand_id < 0:
-            raise ValueError(f"strand_id must not be negative, got {strand_id}")
+            strand_id = _free_strand({z.strand_id for z in self._zones})
+        strand_id = _strand(strand_id)
         if strand_id > 0:
             chosen = set(picked)
             members = sorted(
@@ -1693,6 +1711,12 @@ class Dataset:
             seen: dict[float, int] = {}
             for i in members:
                 time = self._zones[i].solution_time
+                if not math.isfinite(time):
+                    raise ValueError(
+                        f"Strand {strand_id} would hold zone "
+                        f"{self._zones[i].title!r} at solution time {time}: a "
+                        "strand's times must be finite. Set its solution_time first."
+                    )
                 if time in seen:
                     first, second = self._zones[seen[time]], self._zones[i]
                     raise ValueError(
