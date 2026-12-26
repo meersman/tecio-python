@@ -483,10 +483,15 @@ def toward(
         face_of, first = np.unique(face_of, return_index=True)
         cell_of = cell_of[first]
         weights = np.bincount(vol_cells, minlength=volume.num_elements)
-        vol_centre = np.column_stack([
-            np.bincount(vol_cells, weights=q[vol_nodes, k], minlength=volume.num_elements)
-            for k in range(3)
-        ]) / np.maximum(weights, 1)[:, None]
+        vol_centre = (
+            np.column_stack([
+                np.bincount(
+                    vol_cells, weights=q[vol_nodes, k], minlength=volume.num_elements
+                )
+                for k in range(3)
+            ])
+            / np.maximum(weights, 1)[:, None]
+        )
         into = vol_centre[cell_of] - centre[rows[face_of]]
         vectors = np.column_stack([c[rows[face_of]] for c in cell])
         dot = np.einsum("ij,ij->i", vectors, into)

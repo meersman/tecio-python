@@ -5137,7 +5137,7 @@ class Dataset:
         zone_of, cell_of = _start_cells(cells, picked, len(a))
         if batch < 1:
             raise ValueError(f"batch must be at least 1, got {batch}.")
-        run = Run([self.zones[n] for n in picked], grid, names)
+        run = Run(self, [self.zones[n] for n in picked], grid, names)
         yield from run.batches(a, b, (zone_of, cell_of), batch)
 
     def probe(
