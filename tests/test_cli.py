@@ -4910,16 +4910,27 @@ class TestTecstack:
         assert zone.dimensions == (7, 4, 1)
         self._exact(zone)
 
-    def test_grid_axes_kept(self, tmp_path: Path) -> None:
-        """A grid of x and z keeps z the third axis, stacked or extracted."""
+    def test_metadata_kept(self, tmp_path: Path) -> None:
+        """Stacked or extracted, the zones keep the file's metadata.
+
+        Demonstrates:
+        - A grid of x and z keeps z the third axis
+        - Velocity and pressure variables, units and a normalized pressure
+        """
         src = tmp_path / "xz.plt"
         ds = tecio.Dataset()
         x, z = np.meshgrid(np.linspace(0, 2, 5), np.linspace(0, 1, 3), indexing="ij")
         for t in _STEPS:
             ds.create_ordered_zone(
-                data={"x": x, "z": z, "p": x + z + t}, solution_time=t, strand_id=1
+                data={"x": x, "z": z, "U": 1 + x, "W": 2 + z, "p": 100 + x + t},
+                solution_time=t,
+                strand_id=1,
             )
         ds.set_grid(x="x", z="z")
+        ds.set_reference_variable(u="U", w="W", pressure="p")
+        ds.set_reference_constant(pressure=100.0)
+        ds.units.update({"x": "m", "p": "Pa"})
+        ds.normalize(["p"])
         ds.write(src)
         for n, extra in enumerate([[], ["--point", "0.5,0.5"]]):
             dst = tmp_path / f"out{n}.plt"
@@ -4927,6 +4938,12 @@ class TestTecstack:
             out = tecio.Dataset(str(dst))
             assert out.grid == ("x", "z")
             assert out._grid_axes() == (0, 2)
+            assert out.reference.variable == {"u": "U", "w": "W", "pressure": "p"}
+            assert dict(out.units) == {"x": "m", "p": "Pa"}
+            assert out.reference.normalized() == {"p": (100.0, "reference")}
+            p = np.asarray(out.zones[0]["p"])
+            assert out.denormalize() == ["p"]
+            np.testing.assert_allclose(out.zones[0]["p"], 100 * p)
 
     def test_failure_keeps_output(self, tmp_path: Path) -> None:
         """An error with --force leaves an existing output file as it was."""
