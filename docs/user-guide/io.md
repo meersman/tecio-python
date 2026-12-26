@@ -58,7 +58,7 @@ A zone must be initialized, and needs the nodal variables its cell dimension
 requires, unless the dataset is a SOLUTION file, which takes its grid from another
 file. The dataset checks what no zone sees alone: zones that share an array
 need the same dimensions and value location, grid variables must be nodal, and a
-variable must be in one nondimensional state in the zones checked.
+variable must be in one normalized state in the zones checked.
 `format` adds what that file format cannot hold: integers it would not store as they
 are, and the zone types its writer refuses (poly zones in SZPLT, FEMIXED zones in PLT
 and DAT). Writability depends on the format, so without `format` only what holds for

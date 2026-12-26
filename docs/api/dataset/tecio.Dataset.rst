@@ -51,6 +51,7 @@
       ~Dataset.create_poly_zone
       ~Dataset.delete_variables
       ~Dataset.delete_zones
+      ~Dataset.denormalize
       ~Dataset.from_dataframe
       ~Dataset.from_dict
       ~Dataset.get_var_auxdata
@@ -63,6 +64,7 @@
       ~Dataset.merge_connectivity
       ~Dataset.merge_grids
       ~Dataset.nondimensionalize
+      ~Dataset.normalize
       ~Dataset.pop_variable
       ~Dataset.pop_zone
       ~Dataset.probe

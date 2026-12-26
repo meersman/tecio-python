@@ -120,7 +120,7 @@ def check_series(
     The zones must have one type, the same dimensions, or numbers of nodes and
     cells, and the same connectivity in the same order. Each variable checked must
     be passive in all zones or none, and have one value location, shape and
-    nondimensional state. Coordinates may change, as on a moving mesh.
+    normalized state. Coordinates may change, as on a moving mesh.
 
     Args:
         series: The zones, sorted by time.
@@ -223,7 +223,7 @@ def _check_variable(series: Sequence[Zone], position: int, name: str) -> None:
 
     Raises:
         ValueError: If it is passive in some zones only, or its value location,
-            shape or nondimensional state changes.
+            shape or normalized state changes.
     """
     variables = [z._vars[position] for z in series]
     passive = [v._values is None for v in variables]
@@ -246,8 +246,8 @@ def _check_variable(series: Sequence[Zone], position: int, name: str) -> None:
     states = {get_state(v._values) for v in variables}
     if len(states) > 1:
         raise ValueError(
-            f"Variable {name!r} is nondimensional at some times and not others, or "
-            "by other scales: redimensionalize() it first."
+            f"Variable {name!r} is normalized at some times and not others, or "
+            "by other scales: denormalize() it first."
         )
 
 

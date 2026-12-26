@@ -378,7 +378,7 @@ def _cut_ordered(zone: Zone, keep: _Keep) -> Zone | None:
 
 
 def _taken(values: npt.NDArray[Any], index: Any) -> npt.NDArray[Any]:
-    """Return *values* at *index*, a new array with the nondimensional state."""
+    """Return *values* at *index*, a new array with the normalized state."""
     taken = np.ascontiguousarray(values.ravel(order="F")[index])
     carry_state(values, taken)
     return taken

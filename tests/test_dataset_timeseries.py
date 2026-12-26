@@ -9,7 +9,7 @@ it doubles as a reference:
   time, as in files that write each sample as its own strand.
 * Ordered zones take time on their first index of one node, FE lines become
   quadrilaterals and FE surfaces bricks.
-* Cell-centered values, passive variables, metadata and the nondimensional state.
+* Cell-centered values, passive variables, metadata and the normalized state.
 * Probing a node of every zone with ``isel`` and stacking it to a time history.
 * Writing the stacked zones to every format.
 
@@ -275,20 +275,20 @@ class TestOrdered:
         Demonstrates:
         - A variable passive in every zone stays passive
         - A variable passive in some zones only raises
-        - The nondimensional state comes along
+        - The normalized state comes along
         """
         ds = _surfaces()
         ds.labels["p"] = "pressure"
         ds.add_variable("w")
-        ds.nondimensionalize("p", by=10.0)
+        ds.normalize("p", by=10.0)
         out = ds.stack_time()
         zone = out.zones[0]
         assert zone.auxdata["Run"] == "fresh_start3"
         assert out.grid == ("x", "z") and out.labels["p"] == "pressure"
         assert out.variable_names.index("w") < out.variable_names.index("t")
         assert type(zone["w"]).__name__ == "PassiveVariable"
-        assert "p" in out.reference.nondimensional()
-        assert out.redimensionalize("p") == ["p"]
+        assert "p" in out.reference.normalized()
+        assert out.denormalize("p") == ["p"]
         p = np.asarray(out.zones[0]["p"])  # i, k, time
         np.testing.assert_allclose(p[1, 2, :], [102.0, 102.5, 104.0])
         ds.zones[1]["w"] = np.zeros((4, 3))
@@ -487,8 +487,8 @@ class TestCompatibility:
         with pytest.raises(ValueError, match="value location"):
             ds.stack_time()
 
-    def test_nondimensional_state(self) -> None:
-        """Values in other nondimensional states are not combined.
+    def test_normalized_state(self) -> None:
+        """Values in other normalized states are not combined.
 
         Demonstrates:
         - Pressure 100 at both times, one scaled by 10, would come back as 100
@@ -498,10 +498,10 @@ class TestCompatibility:
         for zone in ds.zones:
             zone["p"] = np.full((4, 3), 100.0)
         part = ds.select(zones=[1])
-        part.nondimensionalize("p", by=10.0, inplace=True)
-        with pytest.raises(ValueError, match="nondimensional"):
+        part.normalize("p", by=10.0, inplace=True)
+        with pytest.raises(ValueError, match="normalized"):
             ds.time_series("p")
-        with pytest.raises(ValueError, match="nondimensional"):
+        with pytest.raises(ValueError, match="normalized"):
             ds.stack_time()
 
     def test_nonfinite_times(self) -> None:

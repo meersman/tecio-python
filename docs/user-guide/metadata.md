@@ -103,36 +103,36 @@ zone auxiliary data `Label`. Plot legends use it in place of the title.
 ds.zones["wall"].label = "Nose tip"
 ```
 
-## Nondimensionalization
+## Normalization
 
-{meth}`~tecio.Dataset.nondimensionalize` divides variables by a scale and
-remembers it, so that {meth}`~tecio.Dataset.redimensionalize` can undo it. The
+{meth}`~tecio.Dataset.normalize` divides variables by a scale and
+remembers it, so that {meth}`~tecio.Dataset.denormalize` can undo it. The
 scale is stored with the variable, written to the file and read back.
 
 ```python
-ds.nondimensionalize("p", by=101325.0)
+ds.normalize("p", by=101325.0)
 ```
 
-Use `ds.redimensionalize()` to restore dimensional values. For options
+Use `ds.denormalize()` to restore the values as they were. For options
 including reference-state and statistical scales, see
-{meth}`~tecio.Dataset.nondimensionalize`.
+{meth}`~tecio.Dataset.normalize`.
 
 By default, scaling creates new arrays without modifying other datasets
 that refer to the original storage. The `inplace=True` option can change
 writable floating-point arrays directly; other arrays may be replaced.
 
 The implementation associates scale information with array objects, rather than the dataset. Data that replaces
-nondimensional data is dimensional, so there is nothing to scale back until it is
-nondimensionalized. Datasets and copies that hold the same array agree about it,
+normalized data is not normalized, so there is nothing to scale back until it
+is normalized again. Datasets and copies that hold the same array agree about it,
 and the scale is preserved by ordinary selections, copies, slices and file round trips. A variable that
-is nondimensional in some zones and not in others cannot be scaled or written until
-the zones agree. `ds.reference.nondimensional()` lists the variables
-that are nondimensional, with their scale and method.
+is normalized in some zones and not in others cannot be scaled or written until
+the zones agree. `ds.reference.normalized()` lists the variables
+that are normalized, with their scale and method.
 
 :::{warning}
 Prefer the default `inplace=False`. In-place
 scaling of overlapping views can modify values without updating the
-nondimensional metadata of the views; the same underlying array stored
+normalized metadata of the views; the same underlying array stored
 under two variable names may also be divided twice. Avoid in-place scaling in these cases.
 :::
 

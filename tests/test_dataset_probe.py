@@ -9,7 +9,7 @@ that function at the point. The tests double as a reference:
 * Every kind of cell: ordered, FE, FEMIXED, polygons and polyhedra.
 * Several zones holding a point, cell-centered values and passive variables.
 * Transient zones: a probe per time, stacked to a time history.
-* ``nondimensionalize(by=...)`` with a probe of one point or a mapping.
+* ``normalize(by=...)`` with a probe of one point or a mapping.
 
 Run directly:
 
@@ -353,12 +353,12 @@ class TestZones:
         )
         assert found == set(zip(*np.nonzero(inside), strict=True))
 
-    def test_nondimensional(self) -> None:
-        """Probes keep the nondimensional state of the values, and of the grid."""
+    def test_normalized(self) -> None:
+        """Probes keep the normalized state of the values, and of the grid."""
         ds = _cube()
-        ds.nondimensionalize(["f", "x"], by=2.0)
+        ds.normalize(["f", "x"], by=2.0)
         probe = ds.probe((0.2, 0.5, 0.5))
-        assert probe.reference.nondimensional() == {
+        assert probe.reference.normalized() == {
             "f": (2.0, "value"),
             "x": (2.0, "value"),
         }
@@ -1089,61 +1089,61 @@ def _flow() -> Dataset:
     return ds
 
 
-class TestNondimensionalize:
-    """``nondimensionalize(by=probe)`` divides by the values at a point."""
+class TestNormalize:
+    """``normalize(by=probe)`` divides by the values at a point."""
 
     def test_by_point(self) -> None:
         """Every variable with a value is divided by it, velocity by the speed.
 
         Demonstrates:
         - The grid is left out, a zero value is skipped with a warning
-        - The method ``point`` is kept, written and undone by ``redimensionalize``
+        - The method ``point`` is kept, written and undone by ``denormalize``
         """
         ds = _flow()
         ref = ds.probe((0.0, 0.5, 0.5))
         with pytest.warns(UserWarning, match=r"\['q'\]"):
-            names = ds.nondimensionalize(by=ref)
+            names = ds.normalize(by=ref)
         assert names == ["U", "V", "p"]
         zone = ds.zones[0]
         np.testing.assert_allclose(zone["U"], 0.6)
         np.testing.assert_allclose(zone["V"], 0.8)
         assert zone["p"][0, 0, 0] == pytest.approx(1.0)
-        assert ds.reference.nondimensional()["U"] == (5.0, "point")
+        assert ds.reference.normalized()["U"] == (5.0, "point")
         ds.write("scaled.szplt")
         back = Dataset("scaled.szplt")
-        assert back.reference.nondimensional() == ds.reference.nondimensional()
-        back.redimensionalize()
+        assert back.reference.normalized() == ds.reference.normalized()
+        back.denormalize()
         np.testing.assert_allclose(back.zones[0]["U"], 3.0)
 
     def test_named(self) -> None:
         """Variables named must have a value other than zero at the point."""
         ds = _flow()
         ref = ds.probe((0.0, 0.5, 0.5))
-        assert ds.nondimensionalize(["p"], by=ref) == ["p"]
+        assert ds.normalize(["p"], by=ref) == ["p"]
         with pytest.raises(ValueError, match="zero"):
-            ds.nondimensionalize(["q"], by=ref)
+            ds.normalize(["q"], by=ref)
         outside = ds.probe((5.0, 0.5, 0.5))
         with pytest.raises(ValueError, match="no value"):
-            ds.nondimensionalize(["U"], by=outside)
+            ds.normalize(["U"], by=outside)
 
     def test_mapping(self) -> None:
         """A mapping gives each variable its scale, velocity components as given."""
         ds = _flow()
-        assert ds.nondimensionalize(by={"U": 3.0, "p": 1.0e5}) == ["U", "p"]
+        assert ds.normalize(by={"U": 3.0, "p": 1.0e5}) == ["U", "p"]
         np.testing.assert_allclose(ds.zones[0]["U"], 1.0)
-        assert ds.reference.nondimensional()["U"] == (3.0, "value")
+        assert ds.reference.normalized()["U"] == (3.0, "value")
 
     def test_outside(self) -> None:
         """A probe of a point in no zone has nothing to scale by."""
         ds = _flow()
         with pytest.raises(ValueError, match="no zone"):
-            ds.nondimensionalize(by=ds.probe((5.0, 0.5, 0.5)))
-        assert ds.reference.nondimensional() == {}
+            ds.normalize(by=ds.probe((5.0, 0.5, 0.5)))
+        assert ds.reference.normalized() == {}
 
     def test_mapping_grid(self) -> None:
         """A mapping that names grid variables scales them too."""
         ds = _flow()
-        names = ds.nondimensionalize(by={"x": 0.5, "y": 0.5, "z": 0.5, "p": 1.0e5})
+        names = ds.normalize(by={"x": 0.5, "y": 0.5, "z": 0.5, "p": 1.0e5})
         assert names == ["x", "y", "z", "p"]
         np.testing.assert_allclose(ds.zones[0]["x"][-1, 0, 0], 2.0)
 
@@ -1151,23 +1151,23 @@ class TestNondimensionalize:
         """A scale that cannot be used leaves every variable as it was."""
         ds = _flow()
         with pytest.raises(ValueError, match="'q'"):
-            ds.nondimensionalize(["p", "U", "q"], by={"p": 1.0e5, "U": 3.0, "q": 0.0})
-        assert ds.reference.nondimensional() == {}
+            ds.normalize(["p", "U", "q"], by={"p": 1.0e5, "U": 3.0, "q": 0.0})
+        assert ds.reference.normalized() == {}
         np.testing.assert_allclose(ds.zones[0]["U"], 3.0)
 
     def test_one_point_only(self) -> None:
         """A probe of more than one point gives no single scale."""
         ds = _flow()
         with pytest.raises(ValueError, match="one point"):
-            ds.nondimensionalize(by=ds.probe([(0.1, 0.1, 0.1), (0.2, 0.2, 0.2)]))
+            ds.normalize(by=ds.probe([(0.1, 0.1, 0.1), (0.2, 0.2, 0.2)]))
 
     def test_last_time(self) -> None:
         """A transient probe scales by its values at the last time."""
         ds = _transient()
         ref = ds.probe((0.5, 0.5, 0.5))
-        ds.nondimensionalize(["f"], by=ref)
+        ds.normalize(["f"], by=ref)
         scale = _linear(0.5, 0.5, 0.5) + 2.0
-        assert ds.reference.nondimensional()["f"][0] == pytest.approx(scale)
+        assert ds.reference.normalized()["f"][0] == pytest.approx(scale)
 
 
 if __name__ == "__main__":

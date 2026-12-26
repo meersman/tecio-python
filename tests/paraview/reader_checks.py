@@ -358,7 +358,7 @@ def file_series(out: Path) -> None:
 
 @check
 def options(out: Path) -> None:
-    """Redimensionalize and CellDataToPointData change the arrays read."""
+    """Denormalize and CellDataToPointData change the arrays read."""
     ds = Dataset()
     ds.create_ordered_zone(
         title="a",
@@ -374,14 +374,14 @@ def options(out: Path) -> None:
     ds.set_grid("x", "y")
     ds.set_reference_variable(pressure="p")
     ds.set_reference_constant(pressure=100.0)
-    ds.nondimensionalize("p")
+    ds.normalize("p")
     path = out / "options.plt"
     ds.write(path)
 
     _, output = _read(path)
     p = output.GetBlock(0).GetPointData().GetArray("p")
     np.testing.assert_allclose(numpy_support.vtk_to_numpy(p), 3.0)
-    _, output = _read(path, Redimensionalize=1, CellDataToPointData=1)
+    _, output = _read(path, Denormalize=1, CellDataToPointData=1)
     block = output.GetBlock(0)
     p = block.GetPointData().GetArray("p")
     np.testing.assert_allclose(numpy_support.vtk_to_numpy(p), 300.0)

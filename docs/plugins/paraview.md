@@ -74,7 +74,7 @@ by a method of the plugin class.
 | `UArray`, `VArray`, `WArray` | {meth}`~TecplotTecioReader.TecplotReader.SetUArray`, {meth}`~TecplotTecioReader.TecplotReader.SetVArray`, {meth}`~TecplotTecioReader.TecplotReader.SetWArray` |
 | `VariableInfo` | {meth}`~TecplotTecioReader.TecplotReader.GetVariableInfo` |
 | `TimestepValues` | {meth}`~TecplotTecioReader.TecplotReader.GetTimestepValues` |
-| `Redimensionalize` | {meth}`~TecplotTecioReader.TecplotReader.SetRedimensionalize` |
+| `Denormalize` | {meth}`~TecplotTecioReader.TecplotReader.SetDenormalize` |
 | `CellDataToPointData` | {meth}`~TecplotTecioReader.TecplotReader.SetCellDataToPointData` |
 | `ReportValidation` | {meth}`~TecplotTecioReader.TecplotReader.SetReportValidation` |
 

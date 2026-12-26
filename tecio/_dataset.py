@@ -938,7 +938,7 @@ def _zone_aux(zone: Zone, aux: bool, reference: bool) -> dict[str, str]:
 
 
 def _nondim_state(aux: Mapping[str, str]) -> tuple[float, str] | None:
-    """Return the nondimensional scale and method held in variable aux data."""
+    """Return the normalized scale and method held in variable aux data."""
     text = aux.get(NONDIM_SCALE)
     if text is None:
         return None
@@ -952,8 +952,8 @@ def _nondim_state(aux: Mapping[str, str]) -> tuple[float, str] | None:
 
 def _describe_state(state: tuple[float, str] | None) -> str:
     if state is None:
-        return "dimensional"
-    return f"nondimensional (scale {state[0]!r}, {state[1]})"
+        return "not normalized"
+    return f"normalized (scale {state[0]!r}, {state[1]})"
 
 
 def _per_zone(value: Any, count: int, what: str, single: tuple[type, ...]) -> list[Any]:
@@ -1228,7 +1228,7 @@ class Dataset:
     ) -> None:
         """Add *zones* to the dataset, or their data to the zones of a GRID file.
 
-        The arrays become nondimensional with the *states* of their variables.
+        The arrays become normalized with the *states* of their variables.
 
         Raises:
             ValueError: If they do not match the zones of the GRID file in number,
@@ -3119,7 +3119,7 @@ class Dataset:
         vector still share it, and data that other zones hold is not changed. The
         grid turns about *origin*, vectors and tensors (``R · T · Rᵀ``) keep their
         place. Rotated arrays keep the floating-point type of the data, and the
-        nondimensional state.
+        normalized state.
 
         The number of components of a vector or tensor need not be the number of
         grid variables: a 3-D velocity on a 2-D grid turns with the 3-D rotation
@@ -3140,7 +3140,7 @@ class Dataset:
                 out of its plane, a vector or tensor shares a variable with the grid
                 or another one in part, or the
                 components of one are not all passive or all with data in a zone, at
-                one value location, and in one nondimensional state. Nothing is
+                one value location, and in one normalized state. Nothing is
                 changed then.
 
         Example:
@@ -3230,7 +3230,7 @@ class Dataset:
                 if len({get_state(v) for v in values}) > 1:
                     raise ValueError(
                         f"The components of the {label} are not in one "
-                        f"nondimensional state in zone {zone.title!r}."
+                        f"normalized state in zone {zone.title!r}."
                     )
                 plans.append((
                     kind,
@@ -3267,14 +3267,14 @@ class Dataset:
     def _nondim_state(
         self, name: str, zones: Sequence[Zone] | None = None
     ) -> NondimState | None:
-        """Return the nondimensional state of variable *name*, ``None`` if dimensional.
+        """Return the normalized state of variable *name*, ``None`` if not normalized.
 
         The state belongs to the arrays, so it is the one all arrays of the variable
         in *zones* (default all zones) have. Zones without data of their own count
         for nothing.
 
         Raises:
-            ValueError: If the variable is nondimensional in some zones and not in
+            ValueError: If the variable is normalized in some zones and not in
                 others, or with different scales.
         """
         return self._nondim_info(name, zones)[0]
@@ -3302,14 +3302,14 @@ class Dataset:
             )
             raise ValueError(
                 f"Variable {name!r} is not in one state: {where}. Make the zones "
-                "match first, for example by setting data that is dimensional or "
-                "nondimensional in every zone."
+                "match first, for example by setting data that is normalized in every "
+                "zone or in none."
             )
         return next(iter(found), None), bool(found)
 
     @property
     def _nondim(self) -> dict[str, NondimState]:
-        """The state of the variables that are nondimensional in every zone."""
+        """The state of the variables that are normalized in every zone."""
         states: dict[str, NondimState] = {}
         for name in self._var_names:
             try:
@@ -3323,14 +3323,14 @@ class Dataset:
     def _check_nondim(
         self, incoming: Mapping[str, tuple[NondimState | None, bool]]
     ) -> None:
-        """Raise if a variable that exists here has another nondimensional state.
+        """Raise if a variable that exists here has another normalized state.
 
         Args:
             incoming: For each variable to add, its state and whether it has data.
                 A variable without data on either side has no state to match.
 
         Raises:
-            ValueError: If the states of a variable differ, or one is nondimensional
+            ValueError: If the states of a variable differ, or one is normalized
                 and the other is not.
         """
         for name, (state, has_data) in incoming.items():
@@ -3341,7 +3341,7 @@ class Dataset:
                 raise ValueError(
                     f"Variable {name!r} is {_describe_state(have)} here and "
                     f"{_describe_state(state)} in the data to add. Make them match "
-                    "first with nondimensionalize() or redimensionalize()."
+                    "first with normalize() or denormalize()."
                 )
 
     def _update_reference(
@@ -3527,7 +3527,7 @@ class Dataset:
             resolved[keyword] = item
         self._update_reference(properties=resolved)
 
-    # -- Nondimensionalization ---------------------------------------------------------
+    # -- Normalization ---------------------------------------------------------
 
     def _pair_keys(self, name: str) -> list[str]:
         """Return the reference keywords of the pairs that *name* is assigned to."""
@@ -3616,8 +3616,8 @@ class Dataset:
         """Divide or multiply the data of variable *name* by *scale* in every zone.
 
         Zones that hold the same array get the same new array, and an array that is
-        scaled in place is scaled once. The arrays get the nondimensional *state*,
-        or become dimensional if it is ``None``.
+        scaled in place is scaled once. The arrays get the normalized *state*,
+        or none if it is ``None``.
         """
         position = self._var_pos[name]
         done: dict[int, npt.NDArray[Any]] = {}
@@ -3640,7 +3640,7 @@ class Dataset:
                 set_state(new, state)
             var._values = new
 
-    def nondimensionalize(
+    def normalize(
         self,
         variables: VariableKeys | str = None,
         *,
@@ -3654,7 +3654,7 @@ class Dataset:
         or the reference constant it needs is not set. By a mapping or a probe,
         every variable it gives a value is scaled instead. The scales are kept per
         variable, shown in :attr:`reference`, written to a file and read back, so
-        :meth:`redimensionalize` multiplies with the same scale.
+        :meth:`denormalize` multiplies with the same scale.
 
         The reference velocity is the norm of the reference ``u``, ``v`` and ``w``
         constants, those that are not set count as zero. Every velocity variable is
@@ -3683,7 +3683,7 @@ class Dataset:
             The names of the variables that were scaled.
 
         Raises:
-            ValueError: If a variable named is already nondimensional, has no
+            ValueError: If a variable named is already normalized, has no
                 reference constant or value to divide by, the scale is zero or not
                 finite, or a probe holds more than one point.
             TypeError: If *by* is not a number, a name, a mapping or a probe.
@@ -3691,15 +3691,15 @@ class Dataset:
         Example:
             >>> ds.set_reference_variable(pressure="p", u="U", v="V")
             >>> ds.set_reference_constant(pressure=101325.0, u=100.0)
-            >>> ds.nondimensionalize()
+            >>> ds.normalize()
             ['p', 'U', 'V']
-            >>> ds.redimensionalize()
+            >>> ds.denormalize()
             ['p', 'U', 'V']
-            >>> ds.nondimensionalize(by=ds.probe(x=-10.0, y=0.0, z=0.0))
+            >>> ds.normalize(by=ds.probe(x=-10.0, y=0.0, z=0.0))
             ['p', 'U', 'V']
         """
         if isinstance(by, (Dataset, Mapping)):
-            return self._nondimensionalize_at(variables, by, inplace)
+            return self._normalize_at(variables, by, inplace)
         if variables is None:
             names = [
                 n
@@ -3715,15 +3715,15 @@ class Dataset:
             done = [n for n in names if self._nondim_state(n) is not None]
             if done:
                 raise ValueError(
-                    f"Variable(s) {done} are nondimensional already, call "
-                    "redimensionalize() first."
+                    f"Variable(s) {done} are normalized already, call "
+                    "denormalize() first."
                 )
         scales = {name: self._scale_of(name, by) for name in names}
         for name, (scale, method) in scales.items():
             self._rescale(name, scale, True, inplace, (scale, method))
         return names
 
-    def _nondimensionalize_at(
+    def _normalize_at(
         self,
         variables: VariableKeys | str,
         by: Mapping[str, float] | Dataset,
@@ -3784,8 +3784,8 @@ class Dataset:
             done = [n for n in names if self._nondim_state(n) is not None]
             if done:
                 raise ValueError(
-                    f"Variable(s) {done} are nondimensional already, call "
-                    "redimensionalize() first."
+                    f"Variable(s) {done} are normalized already, call "
+                    "denormalize() first."
                 )
             missing = [
                 n for n in names if n not in values or not np.isfinite(values[n])
@@ -3803,18 +3803,18 @@ class Dataset:
             return any(k in self._ref_consts for k in ("u", "v", "w"))
         return any(k in self._ref_consts for k in keys)
 
-    def redimensionalize(self, variables: VariableKeys | str = None) -> list[str]:
-        """Multiply variables by the scale they were nondimensionalized with.
+    def denormalize(self, variables: VariableKeys | str = None) -> list[str]:
+        """Multiply variables by the scale they were normalized with.
 
         Args:
             variables: Names or 0-based indices. Defaults to every variable that
-                is nondimensional.
+                is normalized.
 
         Returns:
             The names of the variables that were scaled back.
 
         Raises:
-            ValueError: If a variable named is not nondimensional.
+            ValueError: If a variable named is not normalized.
         """
         names = (
             list(self._var_names)
@@ -3827,11 +3827,45 @@ class Dataset:
         else:
             missing = [n for n in names if states[n] is None]
             if missing:
-                raise ValueError(f"Variable(s) {missing} are not nondimensional.")
+                raise ValueError(f"Variable(s) {missing} are not normalized.")
         for name in names:
             scale = cast("NondimState", states[name])[0]
             self._rescale(name, scale, False, False, None)
         return names
+
+    def nondimensionalize(
+        self,
+        variables: VariableKeys | str = None,
+        *,
+        by: float | str | Mapping[str, float] | Dataset = "reference",
+        inplace: bool = False,
+    ) -> list[str]:
+        """Deprecated name of :meth:`normalize`, to be removed in a future release.
+
+        Returns:
+            What :meth:`normalize` returns.
+        """
+        warnings.warn(
+            "nondimensionalize() is renamed normalize(); the old name will be removed "
+            "in a future release.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.normalize(variables, by=by, inplace=inplace)
+
+    def redimensionalize(self, variables: VariableKeys | str = None) -> list[str]:
+        """Deprecated name of :meth:`denormalize`, to be removed in a future release.
+
+        Returns:
+            What :meth:`denormalize` returns.
+        """
+        warnings.warn(
+            "redimensionalize() is renamed denormalize(); the old name will be removed "
+            "in a future release.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.denormalize(variables)
 
     # -- Sharing -----------------------------------------------------------------------
 
@@ -4687,7 +4721,7 @@ class Dataset:
         However they are grouped, the zones of a series must match: one zone type,
         the same dimensions or numbers of nodes and cells, the same connectivity in
         the same order, and each variable passive in all or none of them, in one
-        value location, shape and nondimensional state. Coordinates may change, as
+        value location, shape and normalized state. Coordinates may change, as
         on a moving mesh: what matters is that a node or cell index is the same node
         or cell at every time. Solution times must be finite and distinct. The
         zones must be one series, sorted by solution time here.
@@ -4759,7 +4793,7 @@ class Dataset:
         However they are grouped, the zones of a series must match: one zone type,
         the same dimensions or numbers of nodes and cells, the same connectivity in
         the same order, and each variable passive in all or none of them, in one
-        value location, shape and nondimensional state. Coordinates may change, as
+        value location, shape and normalized state. Coordinates may change, as
         on a moving mesh: what matters is that a node or cell index is the same node
         or cell at every time. Solution times must be finite and distinct. Every
         series is checked before any is built, so a series that does not match
@@ -5057,7 +5091,7 @@ class Dataset:
 
         Example:
             >>> ref = ds.probe(x=-10.0, y=0.0, z=0.0)
-            >>> ds.nondimensionalize(by=ref)
+            >>> ds.normalize(by=ref)
             >>> history = ds.probe((0.4, 0.07, 0.0)).stack_time()
         """
         from ._probe import as_points
@@ -5138,7 +5172,7 @@ class Dataset:
         what no single zone can see: zones that share an array must have the same
         dimensions and value location, grid variables must be nodal, the components
         of a vector or tensor checked whole must be at one value location in each
-        zone, and a variable must be in one nondimensional state in the zones
+        zone, and a variable must be in one normalized state in the zones
         checked. The arrays are not
         scanned, apart from the integers of a *format* check. A zone needs nodal
         variables to be plotted on its own, unless :attr:`file_type` is
@@ -5165,7 +5199,7 @@ class Dataset:
                 checked exactly, as :meth:`Dataset.write` chooses it.
             writable: Also check what :meth:`write` checks: there are variables and
                 data to write, every zone written has data of its own, a variable is
-                in one nondimensional state in the zones written, and the writer
+                in one normalized state in the zones written, and the writer
                 can store the zones.
             grid: With *writable*, add the grid variables as ``write(grid="auto")``
                 does. Pass ``False`` for ``write(grid=False)``. A path checks
@@ -5760,7 +5794,7 @@ def _rotated(
     """Return the components *values* of a grid, vector or tensor rotated by *matrix*.
 
     A grid turns about *center*, given for a grid only. The arrays keep a
-    floating-point type of the data, ``float64`` for integers, and the nondimensional
+    floating-point type of the data, ``float64`` for integers, and the normalized
     state.
 
     Returns:
