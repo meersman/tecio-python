@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 
 FloatArray = npt.NDArray[np.float64]
 BoolArray = npt.NDArray[np.bool_]
+StrArray = npt.NDArray[Any]  # of str
 
 # How a line ended
 END = "end"  # reached its end
@@ -689,7 +690,7 @@ class _State:
     nodes: IntArray  # (m, 8) the last point emitted, its nodes and weights
     weights: FloatArray
     active: BoolArray
-    status: npt.NDArray[np.str_]
+    status: StrArray
     hops: IntArray  # cells touched at one point in a row
     pending: BoolArray  # left a zone: look for the next zone ahead
 
@@ -833,7 +834,7 @@ def walk(
     lines: _Lines,
     zones: IntArray | None = None,
     cells: IntArray | None = None,
-) -> tuple[_Trace, npt.NDArray[np.str_], IntArray, IntArray]:
+) -> tuple[_Trace, StrArray, IntArray, IntArray]:
     """Follow every line from its start to its end, or until it leaves the zones.
 
     Returns:
@@ -953,7 +954,8 @@ def _start(
         outside = ~inside
         if outside.any():
             i = np.flatnonzero(outside)
-            n_nodes[i, :4], n_weights[i, :4] = c.nodes[after[i]], c.weights[after[i]]
+            n_nodes[i] = _pad8(c.nodes[after[i]])
+            n_weights[i] = _pad8(c.weights[after[i]])
             start_t[i] = c.t[after[i]]
             state.face[mine[i]] = c.face[after[i]]
         trace.add(mine, start_t, z, -1, n_nodes, n_weights)
@@ -1214,7 +1216,7 @@ def _around(
 # ======================================================================================
 
 
-@dataclass
+@dataclass(slots=True)
 class LineBatch:
     """The points of a batch of lines, flat, line ``l`` at ``offsets[l]:offsets[l+1]``.
 
@@ -1236,7 +1238,7 @@ class LineBatch:
     distance: FloatArray
     points: FloatArray
     values: dict[str, FloatArray]
-    status: npt.NDArray[np.str_]
+    status: StrArray
     lines: IntArray
     pieces: IntArray = field(default_factory=lambda: np.zeros(1, np.int64))
     _ends: FloatArray = field(repr=False, default_factory=lambda: np.zeros((0, 0)))
@@ -1310,6 +1312,27 @@ class LineBatch:
         return out
 
 
+class _Stored:
+    """The values of a variable as stored, read at nodes or cells numbered I first.
+
+    Arrays read from a file are in that order, so are read as they are; others are
+    read at their index, not copied.
+    """
+
+    def __init__(self, values: npt.NDArray[Any]) -> None:
+        self.values = values
+        self.flat = values.ndim <= 1 or values.flags.f_contiguous
+
+    def take(self, index: IntArray) -> FloatArray:
+        """Return the values at *index*, of any shape, in float64."""
+        if self.flat:
+            out = np.ravel(self.values, order="F")[index]
+        else:
+            at = np.unravel_index(index, self.values.shape, order="F")
+            out = self.values[at]
+        return np.asarray(out, dtype=np.float64)
+
+
 class Run:
     """The zones and variables lines are followed through."""
 
@@ -1320,8 +1343,8 @@ class Run:
         self.meshes = [mesh_of(ds, z, grid) for z in zones]
         self.variables = variables
         self.locations: dict[str, ValueLocation] = {}
-        # Values as stored, raveled: a view of arrays read from a file
-        self.flat: list[dict[str, npt.NDArray[Any] | None]] = [{} for _ in zones]
+        # Values as stored, not copied
+        self.flat: list[dict[str, _Stored | None]] = [{} for _ in zones]
         for name in variables:
             for k, zone in enumerate(zones):
                 var = zone._vars[var_position(zone, name)]
@@ -1334,7 +1357,7 @@ class Run:
                         f"Variable {name!r} is {location.name.lower()} in one zone "
                         f"and {var._location.name.lower()} in zone {zone.title!r}."
                     )
-                self.flat[k][name] = np.ravel(var._values, order="F")
+                self.flat[k][name] = _Stored(var._values)
 
     def batches(
         self, starts: FloatArray, ends: FloatArray, cells: Any, size: int
@@ -1398,7 +1421,7 @@ class Run:
                     flat = self.flat[z][name]
                     has = (zone_of == z) & (cell_of >= 0)
                     if flat is not None and has.any():
-                        out[has] = flat[cell_of[has]].astype(np.float64)
+                        out[has] = flat.take(cell_of[has])
             else:
                 # Point by point as found, each part of the trace its own width
                 at = 0
@@ -1412,7 +1435,7 @@ class Run:
                         if flat is None:
                             continue
                         rows = np.flatnonzero(zones == z)
-                        gathered = flat[nodes[rows]].astype(np.float64)
+                        gathered = flat.take(nodes[rows])
                         w = weights[rows]
                         # A weight of 0 takes nothing, not even a NaN
                         out[at + rows] = np.where(w != 0.0, gathered * w, 0.0).sum(

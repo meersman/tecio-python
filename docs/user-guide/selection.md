@@ -299,6 +299,52 @@ such as a wall surface under a line along it, is kept whole for the other, so
 the line is found on the surface. Name the surface zones with `zones=`, as the
 volumes are cut otherwise.
 
+### Many lines
+
+{meth}`~tecio.Dataset.slice_lines` follows many lines at once, such as the
+normals of a wall for boundary-layer profiles, a rake in a wake, or lines of
+sight to integrate along. Each line steps from its cell to the one behind the
+face it leaves by, so the cost grows with the cells it crosses, not with the
+size of the zones, and the lines of a batch step together. Thousands of lines
+through a zone of millions of nodes take seconds.
+
+The lines come in batches, {class}`~tecio.LineBatch`, so each can be reduced
+and dropped. A batch holds the points of all its lines in flat arrays, line
+`l` at `offsets[l]:offsets[l + 1]`:
+
+```python
+starts = wall_points  # (n, 3)
+ends = wall_points + 0.01 * wall_normals
+for batch in ds.slice_lines(starts, ends, variables=["uvel", "temp"]):
+    for l in range(len(batch)):
+        points = batch.line(l)
+        u = batch.values["uvel"][points]
+        height = batch.distance[points]
+        ...  # a thickness, a maximum, an integral
+profiles = next(ds.slice_lines(starts[:10], ends[:10])).to_dataset()
+```
+
+- The points and nodal values are those of
+  {meth}`~tecio.Dataset.slice_line`: one point where the line crosses a face,
+  with values linear along the edges of that face, and the start and end. A
+  cell-centered value is that of the cell, per piece between two points,
+  `batch.piece(l)`. Where a line goes through a node, `slice_line` gives the
+  point twice; a line here gives it once, so the distance always increases.
+- A line goes on into other zones, and out of the zones and back in, around a
+  concave wall: the piece outside has no cell, and NaN cell-centered values.
+  `batch.status` tells how each line ended: `"end"`, `"left"` the zones first,
+  or `"outside"`, no cell at its start.
+- A start on a curved wall can be just outside its cell, by rounding or by the
+  curve of the face. The line then starts on the wall: its first distance is
+  not 0, but a little more.
+- A line along a face or edge goes through the cells on one side of it. Along
+  the boundary of the zones, `slice_line` may take the cells of the other side.
+- `cells=` gives the cell of each start when it is known, such as the cell at a
+  wall face, and saves the search. `batch.extend(new_ends)` takes lines on from
+  where they ended, from the cell they ended in.
+- `batch=` bounds the memory: about 200 bytes a point found, the values aside.
+  The cells and neighbors of a grid are made once, and kept with the dataset.
+
 ## Probing points
 
 {meth}`~tecio.Dataset.probe` returns the values at points, one I-ordered zone of

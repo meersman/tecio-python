@@ -85,6 +85,7 @@
       ~Dataset.share_variables
       ~Dataset.slice
       ~Dataset.slice_line
+      ~Dataset.slice_lines
       ~Dataset.stack_time
       ~Dataset.time_series
       ~Dataset.to_fe

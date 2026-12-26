@@ -13,6 +13,17 @@
   memory can be reduced. A `.plt` output warns that it stores the NaN of points
   outside the zones as 0.
 
+- **`Dataset.slice_lines`** follows many straight lines through the zones at
+  once, stepping from each cell to the one behind the face a line leaves by, so
+  the cost grows with the cells crossed rather than with the zones. The points
+  and values are those of `Dataset.slice_line`, in ordered, classic, FEMIXED,
+  polygon and polyhedron zones; lines go on into other zones and back in
+  around concave walls. Lines come in batches (`LineBatch`): flat arrays of
+  points, distances and values with offsets per line, how each line ended,
+  `extend()` to take the lines on from where they ended, and `to_dataset()`
+  for a zone per line. 3,507 wall-normal lines through a 3529 x 525 zone take
+  3 s, where probing their points took 21.5 s.
+
 - **Normals of curves.** `Zone.normals` gives the normals of FELINESEG
   zones, FEMIXED zones of segments and ORDERED zones of one dimension in a grid
   of two coordinates, such as the wall of a 2-D flow: the tangent turned by 90
