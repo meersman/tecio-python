@@ -5059,8 +5059,10 @@ class Dataset:
         around a concave wall, into the first zone ahead; the piece in the gap
         has no cell. A line on a face or along an edge goes through the cells on
         one side of it, as ``slice_line`` does, and along the boundary of the
-        zones through the cells there.
-        A start on a face between zones goes on in the zone ahead.
+        zones through the cells there, from its start and into the zones it
+        goes on into. A start on a face between zones goes on in the zone
+        ahead. At a point between zones, a nodal value is the first finite one
+        of the two zones, as for ``slice_line``.
 
         The cells and neighbors are made once a call, for its batches and their
         ``extend``: coordinates changed in place between calls are taken as

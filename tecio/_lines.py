@@ -54,6 +54,10 @@ END = "end"  # reached its end
 LEFT = "left"  # left the zones before its end
 OUTSIDE = "outside"  # no cell holds its start
 
+# The sides of the planes a line along the boundary tries after its own, by the
+# number of planes: its plane turned in a 2-D grid, either or both in 3-D
+_TURNS = {1: ([-1.0],), 2: ([-1.0, 1.0], [1.0, -1.0], [-1.0, -1.0])}
+
 _QUAD_EDGES = ((0, 1), (1, 2), (2, 3), (3, 0))
 # The face across each face of an ordered cell, and the index it steps along
 _ORDERED_STEP = {
@@ -423,6 +427,12 @@ class _Lines:
     normals: FloatArray  # (m, planes, d)
     offsets: FloatArray  # (m, planes)
 
+    def turn(self, rows: IntArray, turn: Sequence[float]) -> None:
+        """Turn the sides of the planes of lines *rows*: ``-1`` turns a plane."""
+        sign = np.asarray(turn, dtype=np.float64)
+        self.normals[rows] *= sign[None, :, None]
+        self.offsets[rows] *= sign[None, :]
+
     def take(self, rows: IntArray) -> _Lines:
         return _Lines(
             self.start[rows],
@@ -625,7 +635,12 @@ def _pairs_along(
 
 @dataclass
 class _Trace:
-    """The points found so far, in the order found."""
+    """The points found so far, in the order found.
+
+    A point where a line goes from one zone into the next is found in the zone it
+    leaves; the same point in the zone it enters is kept as an alternate, for the
+    values the first zone does not have.
+    """
 
     line: list[IntArray] = field(default_factory=list)
     t: list[FloatArray] = field(default_factory=list)
@@ -633,14 +648,34 @@ class _Trace:
     cell: list[IntArray] = field(default_factory=list)  # cell of the piece ending here
     nodes: list[IntArray] = field(default_factory=list)
     weights: list[FloatArray] = field(default_factory=list)
+    size: int = 0  # the points so far
+    last: dict[int, int] = field(default_factory=dict)  # each line's last point
+    # Alternates: the point they are of, and the point in the zone entered
+    other: list[IntArray] = field(default_factory=list)
+    other_zone: list[IntArray] = field(default_factory=list)
+    other_nodes: list[IntArray] = field(default_factory=list)
+    other_weights: list[FloatArray] = field(default_factory=list)
 
     def add(self, line, t, zone, cell, nodes, weights) -> None:
-        self.line.append(np.atleast_1d(line))
+        line = np.atleast_1d(line)
+        self.line.append(line)
         self.t.append(np.atleast_1d(t))
-        self.zone.append(np.broadcast_to(zone, np.shape(np.atleast_1d(line))).copy())
-        self.cell.append(np.broadcast_to(cell, np.shape(np.atleast_1d(line))).copy())
+        self.zone.append(np.broadcast_to(zone, line.shape).copy())
+        self.cell.append(np.broadcast_to(cell, line.shape).copy())
         self.nodes.append(np.atleast_2d(nodes))
         self.weights.append(np.atleast_2d(weights))
+        self.last.update(
+            zip(line.tolist(), range(self.size, self.size + len(line)), strict=True)
+        )
+        self.size += len(line)
+
+    def add_other(self, point, zone, nodes, weights) -> None:
+        """Keep the point in the zone entered as an alternate of points *point*."""
+        point = np.atleast_1d(point)
+        self.other.append(point)
+        self.other_zone.append(np.broadcast_to(zone, point.shape).copy())
+        self.other_nodes.append(np.atleast_2d(nodes))
+        self.other_weights.append(np.atleast_2d(weights))
 
 
 def _blend(a_nodes, a_weights, b_nodes, b_weights, w):
@@ -863,21 +898,19 @@ def walk(
         The points, the status of each line, and the zone and cell it ended in.
     """
     trace, status, zone, cell, located = _walk(meshes, lines, zones, cells)
-    planes = lines.normals.shape[1]
-    turns = [[-1.0]] if planes == 1 else [[-1.0, 1.0], [1.0, -1.0], [-1.0, -1.0]]
-    for turn in turns:
+    for turn in _TURNS[lines.normals.shape[1]]:
         rows = np.flatnonzero((status == OUTSIDE) & located)
         if not len(rows):
             break
         turned = lines.take(rows)
-        turned.normals *= np.asarray(turn)[None, :, None]
-        turned.offsets *= np.asarray(turn)[None, :]
+        turned.turn(np.arange(len(rows)), turn)
         again, status_of, zone_of, cell_of, _ = _walk(
             meshes,
             turned,
             None if zones is None else zones[rows],
             None if cells is None else np.asarray(cells)[rows],
         )
+        offset = trace.size
         for k, line in enumerate(again.line):
             trace.add(
                 rows[line],
@@ -886,6 +919,13 @@ def walk(
                 again.cell[k],
                 again.nodes[k],
                 again.weights[k],
+            )
+        for k, point in enumerate(again.other):
+            trace.add_other(
+                point + offset,
+                again.other_zone[k],
+                again.other_nodes[k],
+                again.other_weights[k],
             )
         status[rows], zone[rows], cell[rows] = status_of, zone_of, cell_of
     return trace, status, zone, cell
@@ -1187,9 +1227,68 @@ def _reenter(
     A line goes on through the first boundary face ahead of it, of any zone, whose
     cell holds a piece of it past the face: at the point where it left, into a
     zone next to the one it left, or further on, around a concave wall. A point
-    is added where it comes in again; the piece outside has no cell.
+    is added where it comes in again; the piece outside has no cell. Where it
+    comes in with no gap, the point in the zone entered is kept as an alternate
+    of the point where it left.
+
+    A line along the boundary of the zone ahead, where the sides of its planes
+    have no cell, comes in with them turned, and keeps them turned.
     """
     state.pending[rows] = False
+    best, zone, cell, face, nodes, weights, slack = _ahead(meshes, lines, state, rows)
+    for turn in _TURNS[lines.normals.shape[1]]:
+        lost = np.flatnonzero(zone < 0)
+        if not len(lost):
+            break
+        lines.turn(rows[lost], turn)
+        found = _ahead(meshes, lines, state, rows[lost])
+        ok = found[1] >= 0
+        lines.turn(rows[lost[~ok]], turn)  # back as they were
+        for whole, part in zip(
+            (best, zone, cell, face, nodes, weights, slack), found, strict=True
+        ):
+            whole[lost[ok]] = part[ok]
+    found = zone >= 0
+    gone = rows[~found]
+    state.status[gone] = LEFT
+    i = np.flatnonzero(found)
+    if not len(i):
+        return
+    moved = rows[i]
+    gap = best[i] > state.t[moved] + slack[i]
+    if gap.any():
+        g = i[gap]
+        for z in np.unique(zone[g]):
+            at = g[zone[g] == z]
+            trace.add(rows[at], best[at], int(z), -1, nodes[at], weights[at])
+    state.hops[moved] = np.where(gap, 0, state.hops[moved] + 1)
+    stuck = moved[state.hops[moved] > _HOPS]
+    state.status[stuck] = LEFT
+    keep = state.hops[moved] <= _HOPS
+    go = moved[keep]
+    pick = i[keep]
+    # The point where it left, in the zone it comes into
+    joined = pick[~gap[keep]]
+    joined = joined[[rows[j] in trace.last for j in joined]]
+    for z in np.unique(zone[joined]):
+        at = joined[zone[joined] == z]
+        point = np.array([trace.last[int(r)] for r in rows[at]], dtype=np.int64)
+        trace.add_other(point, int(z), nodes[at], weights[at])
+    state.zone[go], state.cell[go], state.face[go] = zone[pick], cell[pick], face[pick]
+    state.t[go] = np.maximum(best[pick], state.t[go])
+    state.nodes[go], state.weights[go] = nodes[pick], weights[pick]
+    state.active[go] = True
+
+
+def _ahead(
+    meshes: list[Mesh], lines: _Lines, state: _State, rows: IntArray
+) -> tuple[FloatArray, IntArray, IntArray, IntArray, IntArray, FloatArray, FloatArray]:
+    """Return the first boundary face ahead of each line whose cell holds it after.
+
+    Returns:
+        For each line: the distance of the point there, the zone, cell and face,
+        -1 for none, the point's nodes and weights, and its slack.
+    """
     count = len(rows)
     a = lines.start[rows] + state.t[rows][:, None] * lines.unit[rows]
     b = lines.start[rows] + lines.length[rows][:, None] * lines.unit[rows]
@@ -1232,28 +1331,7 @@ def _reenter(
         face[line] = faces[c.row[k]]
         nodes[line], weights[line] = _pad8(c.nodes[k]), _pad8(c.weights[k])
         slack[line] = c.slack[k]
-    found = zone >= 0
-    gone = rows[~found]
-    state.status[gone] = LEFT
-    i = np.flatnonzero(found)
-    if not len(i):
-        return
-    moved = rows[i]
-    gap = best[i] > state.t[moved] + slack[i]
-    if gap.any():
-        g = i[gap]
-        for z in np.unique(zone[g]):
-            at = g[zone[g] == z]
-            trace.add(rows[at], best[at], int(z), -1, nodes[at], weights[at])
-    state.hops[moved] = np.where(gap, 0, state.hops[moved] + 1)
-    stuck = moved[state.hops[moved] > _HOPS]
-    state.status[stuck] = LEFT
-    go = moved[state.hops[moved] <= _HOPS]
-    pick = i[state.hops[moved] <= _HOPS]
-    state.zone[go], state.cell[go], state.face[go] = zone[pick], cell[pick], face[pick]
-    state.t[go] = np.maximum(best[pick], state.t[go])
-    state.nodes[go], state.weights[go] = nodes[pick], weights[pick]
-    state.active[go] = True
+    return best, zone, cell, face, nodes, weights, slack
 
 
 def _pad8(a: npt.NDArray[Any]) -> npt.NDArray[Any]:
@@ -1527,6 +1605,21 @@ class Run:
         trace, status, zone, cell = walk(self.meshes, lines, zones, cells)
         return self._batch(trace, status, zone, cell, lines, ends, index)
 
+    def _nodal(
+        self, name: str, zones: IntArray, nodes: IntArray, weights: FloatArray
+    ) -> FloatArray:
+        """Return nodal variable *name* at points of zones *zones*, NaN if passive."""
+        out = np.full(len(nodes), np.nan)
+        for z in np.unique(zones):
+            flat = self.flat[int(z)][name]
+            if flat is None:
+                continue
+            rows = np.flatnonzero(zones == z)
+            w = weights[rows]
+            # A weight of 0 takes nothing, not even a NaN
+            out[rows] = np.where(w != 0.0, flat.take(nodes[rows]) * w, 0.0).sum(axis=1)
+        return out
+
     def _batch(self, trace, status, zone, cell, lines, ends, index) -> LineBatch:
         count = len(lines.length)
         if trace.line:
@@ -1555,23 +1648,21 @@ class Run:
             else:
                 # Point by point as found, each part of the trace its own width
                 at = 0
-                for part, (nodes, weights) in enumerate(
-                    zip(trace.nodes, trace.weights, strict=True)
+                for zones, nodes, weights in zip(
+                    trace.zone, trace.nodes, trace.weights, strict=True
                 ):
-                    size = len(nodes)
-                    zones = trace.zone[part]
-                    for z in np.unique(zones):
-                        flat = self.flat[int(z)][name]
-                        if flat is None:
-                            continue
-                        rows = np.flatnonzero(zones == z)
-                        gathered = flat.take(nodes[rows])
-                        w = weights[rows]
-                        # A weight of 0 takes nothing, not even a NaN
-                        out[at + rows] = np.where(w != 0.0, gathered * w, 0.0).sum(
-                            axis=1
-                        )
-                    at += size
+                    out[at : at + len(nodes)] = self._nodal(name, zones, nodes, weights)
+                    at += len(nodes)
+                # A point between zones: the first finite value, as slice_line
+                for point, zones, nodes, weights in zip(
+                    trace.other,
+                    trace.other_zone,
+                    trace.other_nodes,
+                    trace.other_weights,
+                    strict=True,
+                ):
+                    other = self._nodal(name, zones, nodes, weights)
+                    out[point] = np.where(np.isfinite(out[point]), out[point], other)
             values[name] = out[order][~first[order]] if centered else out[order]
             set_state(values[name], self.states[name])
         line, t = line[order], t[order]

@@ -537,6 +537,49 @@ class TestBoundary:
         np.testing.assert_allclose(batch.points[batch.line(0)][:, 0], [0.8, 1.0])
         np.testing.assert_allclose(batch.points[batch.line(1)][:, 0], [0.8, 0.5, 0.0])
 
+    @pytest.mark.parametrize("dimension", [2, 3])
+    @pytest.mark.parametrize("fe", [False, True])
+    @pytest.mark.parametrize("below", [False, True])
+    def test_into_block_along_boundary(
+        self, dimension: int, fe: bool, below: bool
+    ) -> None:
+        """A line inside one block, along the boundary of the next, both ways.
+
+        Demonstrates:
+        - Blocks x = 0 to 1, y = -1 to 1 and x = 1 to 2, y = 0 to 1 (or -1 to 0):
+          a line along y = 0 goes on into the second block with the sides of its
+          planes turned there, as ``slice_line`` takes the cells along the boundary
+        - In 3-D along a face and a grid line in it, and along an edge
+        """
+        ds = Dataset()
+        names = ("x", "y", "z")[:dimension]
+        for x0, y0, y1 in ((0.0, -1.0, 1.0), (1.0, -float(below), float(not below))):
+            axes = [np.linspace(x0, x0 + 1, 3), np.linspace(y0, y1, 3 if x0 else 5)]
+            if dimension == 3:
+                axes.append(np.linspace(0, 1, 3))
+            nodes = np.meshgrid(*axes, indexing="ij")
+            ds.create_ordered_zone(
+                data={**dict(zip(names, nodes, strict=True)), "f": _linear(*nodes)}
+            )
+        ds.set_grid(*names)
+        if fe:
+            ds = ds.to_fe()
+        if dimension == 2:
+            pairs = [([0.2, 0.0], [1.8, 0.0])]
+        else:
+            pairs = [
+                ([0.2, 0.0, 0.3], [1.8, 0.0, 0.3]),
+                ([0.2, 0.0, 0.5], [1.8, 0.0, 0.5]),
+                ([0.2, 0.0, 0.0], [1.8, 0.0, 0.0]),
+            ]
+        starts = np.array([a for a, b in pairs] + [b for a, b in pairs])
+        ends = np.array([b for a, b in pairs] + [a for a, b in pairs])
+        batch = _check_lines(ds, starts, ends, _linear, compared=len(starts))
+        assert (batch.status == "end").all()
+        np.testing.assert_allclose(
+            batch.points[batch.line(0)][:, 0], [0.2, 0.5, 1.0, 1.5, 1.8]
+        )
+
 
 class TestZones:
     """Lines go on into other zones, and back in around a concave wall."""
@@ -922,6 +965,37 @@ class TestBatches:
         x = np.asarray(both["x"])
         assert np.isnan(h[x < 1]).all()
         np.testing.assert_allclose(h[x > 1], 2 * x[x > 1])
+
+    @pytest.mark.parametrize("fe", [False, True])
+    def test_passive_at_interface(self, fe: bool) -> None:
+        """The point between a block without a variable and one with it has it.
+
+        Demonstrates:
+        - ``p`` passive in the first block and x + 10 in the second: 11 at x = 1,
+          either way, as ``slice_line`` takes the first finite value there
+        """
+        ds = Dataset()
+        for x0 in (0.0, 1.0):
+            x, y = np.meshgrid(
+                np.linspace(x0, x0 + 1, 3), np.linspace(0, 1, 3), indexing="ij"
+            )
+            data = {"x": x, "y": y}
+            if x0:
+                data["p"] = x + 10
+            ds.create_ordered_zone(data=data)
+        ds.set_grid("x", "y")
+        if fe:
+            ds = ds.to_fe()
+        batch = _batch(ds, [[0.2, 0.5], [1.8, 0.5]], [[1.8, 0.5], [0.2, 0.5]])
+        for k in range(2):
+            x = batch.points[batch.line(k)][:, 0]
+            p = batch.values["p"][batch.line(k)]
+            np.testing.assert_allclose(p[x >= 1], x[x >= 1] + 10)
+            assert np.isnan(p[x < 1]).all()
+            assert 1.0 in x
+        reference = ds.slice_line([0.2, 0.5], [1.8, 0.5], group="all").zones[0]
+        x = np.asarray(reference["x"])
+        assert np.asarray(reference["p"])[x == 1.0] == pytest.approx(11.0)
 
     def test_normalized_in_one_zone(self) -> None:
         """A variable normalized in one zone and not the next is an error."""
