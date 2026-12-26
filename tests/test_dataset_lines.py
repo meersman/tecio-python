@@ -548,6 +548,12 @@ class TestZones:
         batch = _check_lines(ds, starts, ends, _linear, compared=3)
         assert batch.status.tolist() == ["end"] * 3
         np.testing.assert_allclose(batch.points[batch.line(0)][:, 0], [1, 1.5, 1.7])
+        # A line ending on that face goes on into the next block
+        to_face = _batch(ds, [[0.3, 0.5, *z]], [[1.0, 0.5, *z]])
+        on = to_face.extend([[1.7, 0.5, *z]])
+        assert on.status.tolist() == ["end"]
+        np.testing.assert_allclose(on.points[:, 0], [1, 1.5, 1.7])
+        np.testing.assert_allclose(on.values["f"], _linear(*on.points.T))
 
     def test_outside(self) -> None:
         """A start in no cell gives no point."""
