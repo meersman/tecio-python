@@ -1543,6 +1543,183 @@ class TestNormalsPlane:
         )
 
 
+class TestNormalsCurve:
+    """Normals of curves in a grid of two coordinates: the tangent turned."""
+
+    @staticmethod
+    def _curve(x, y, kind: str = "ordered", axes=("x", "y")) -> tuple[Dataset, Zone]:
+        ds = Dataset()
+        data = {axes[0]: np.asarray(x, float), axes[1]: np.asarray(y, float)}
+        if kind == "ordered":
+            zone = ds.create_ordered_zone(title="c", data=data)
+        else:
+            n = len(data[axes[0]])
+            pairs = np.column_stack([np.arange(n - 1), np.arange(1, n)])
+            if kind == "lineseg":
+                zone = ds.create_fe_zone(
+                    zone_type="FELINESEG", title="c", data=data, node_map=pairs
+                )
+            else:
+                zone = ds.create_femixed_zone(
+                    title="c", data=data, cell_shapes=["BAR"], node_maps=[pairs]
+                )
+        ds.set_grid(**dict(zip(axes, axes, strict=True)))
+        return ds, zone
+
+    @pytest.mark.parametrize("kind", ["ordered", "lineseg", "femixed"])
+    def test_circle(self, kind: str) -> None:
+        """Around a circle counterclockwise, the normals point out of it.
+
+        Demonstrates:
+        - Each segment's normal is its tangent turned clockwise, as long as it
+        - The nodal normals are radial, each node half of each segment beside it
+        - The area vectors of a closed curve add up to zero
+        """
+        angle = np.linspace(0, 2 * np.pi, 13)
+        _, zone = self._curve(np.cos(angle), np.sin(angle), kind)
+        middle = (angle[:-1] + angle[1:]) / 2
+        n = zone.normals().stack()
+        np.testing.assert_allclose(n[:, :2], np.c_[np.cos(middle), np.sin(middle)])
+        np.testing.assert_array_equal(n[:, 2], 0.0)
+        length = 2 * np.sin(np.pi / 12)
+        area = zone.normals(area=True).stack()
+        np.testing.assert_allclose(np.linalg.norm(area, axis=1), length)
+        np.testing.assert_allclose(area.sum(axis=0), 0.0, atol=1e-15)
+        nodal = zone.normals("nodal").stack()[1:-1]
+        np.testing.assert_allclose(
+            nodal[:, :2], np.c_[np.cos(angle), np.sin(angle)][1:-1], atol=1e-15
+        )
+        nodal_area = zone.normals("nodal", area=True).stack()
+        np.testing.assert_allclose(nodal_area.sum(axis=0), area.sum(axis=0), atol=1e-15)
+
+    @pytest.mark.parametrize(
+        ("axes", "normal"),
+        [(("x", "y"), [0, -1, 0]), (("x", "z"), [0, 0, -1]), (("y", "z"), [0, 0, -1])],
+    )
+    def test_grid_axes(self, axes: tuple[str, str], normal: list[int]) -> None:
+        """Along the first grid variable, the normal is minus the second's axis."""
+        _, zone = self._curve([0.0, 1.0, 3.0], [0.0, 0.0, 0.0], axes=axes)
+        np.testing.assert_allclose(zone.normals().stack(), [normal] * 2)
+
+    def test_needs_plane(self) -> None:
+        """A curve in a 3-D grid has no one normal."""
+        ds = Dataset()
+        zone = ds.create_ordered_zone(
+            data={"x": np.arange(3.0), "y": np.zeros(3), "z": np.zeros(3)}
+        )
+        ds.set_grid("x", "y", "z")
+        with pytest.raises(ValueError, match="two coordinates"):
+            zone.normals()
+
+
+class TestNormalsToward:
+    """Normals turned into the cells of a volume, whatever the node order."""
+
+    @staticmethod
+    def _flow_2d() -> tuple[Dataset, Zone]:
+        """A 5 x 4 volume over 0 <= x <= 2, 0 <= y <= 1."""
+        ds = Dataset()
+        x, y = np.meshgrid(np.linspace(0, 2, 5), np.linspace(0, 1, 4), indexing="ij")
+        volume = ds.create_ordered_zone(title="volume", data={"x": x, "y": y})
+        ds.set_grid("x", "y")
+        return ds, volume
+
+    def test_walls_2d(self) -> None:
+        """Walls at y = 0 written either way, or segment by segment, turn up.
+
+        Demonstrates:
+        - An ordered wall along +x has its normal down, into the body; toward
+          the volume it turns up, as does the wall along -x, already up
+        - Segments in alternating directions, whose nodal normals cancel, all
+          turn up, and so do their nodal normals
+        """
+        ds, volume = self._flow_2d()
+        x = np.linspace(0, 2, 5)
+        along = ds.create_ordered_zone(title="+x", data={"x": x, "y": 0 * x})
+        back = ds.create_ordered_zone(title="-x", data={"x": x[::-1], "y": 0 * x})
+        mixed = ds.create_fe_zone(
+            zone_type="FELINESEG",
+            title="mixed",
+            data={"x": x, "y": 0 * x},
+            node_map=np.array([[1, 0], [1, 2], [3, 2], [3, 4]]),
+        )
+        np.testing.assert_array_equal(along.normals()["Y"], -1.0)
+        np.testing.assert_array_equal(mixed.normals()["Y"], [1, -1, 1, -1])
+        for wall in (along, back, mixed):
+            np.testing.assert_array_equal(wall.normals(toward=volume)["Y"], 1.0)
+            nodal = wall.normals("nodal", toward=[volume])
+            np.testing.assert_allclose(nodal["Y"], 1.0)
+
+    def test_surfaces_3d(self) -> None:
+        """Faces of an ordered and of an FE volume turn into them.
+
+        The bottom of a brick, its corners in either order, as quadrilaterals and
+        as triangles, turns up into the brick; its top turns down.
+        """
+        ds = Dataset()
+        x, y, z = np.meshgrid([0.0, 1], [0.0, 1], [0.0, 1], indexing="ij")
+        ordered = ds.create_ordered_zone(title="ordered", data={"x": x, "y": y, "z": z})
+        corners = [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]]
+        top = [[0, 0, 1], [0, 1, 1], [1, 1, 1], [1, 0, 1]]
+        brick = np.array(corners + [[c[0], c[1], 1] for c in corners], float)
+        fe = ds.create_fe_zone(
+            zone_type="FEBRICK",
+            title="fe",
+            data=dict(zip("xyz", brick.T, strict=True)),
+            node_map=[list(range(8))],
+        )
+        faces = {
+            "up": (corners, [[0, 1, 2, 3]], 1.0),
+            "down": (corners, [[0, 3, 2, 1]], 1.0),
+            "triangles": (corners, [[0, 1, 2], [0, 3, 2]], 1.0),
+            "top": (top, [[0, 1, 2, 3]], -1.0),
+        }
+        made = {}
+        for title, (points, cells, _) in faces.items():
+            points = np.array(points, float)
+            made[title] = ds.create_fe_zone(
+                zone_type="FEQUADRILATERAL" if len(cells[0]) == 4 else "FETRIANGLE",
+                title=title,
+                data=dict(zip("xyz", points.T, strict=True)),
+                node_map=cells,
+            )
+        ds.set_grid("x", "y", "z")
+        for title, (_, _, sign) in faces.items():
+            for volume in (ordered, fe):
+                n = made[title].normals(toward=volume).stack()
+                np.testing.assert_allclose(n[:, 2], sign, err_msg=title)
+
+    def test_no_volume_cell(self) -> None:
+        """Cells whose nodes are in no volume cell keep their way, with a warning."""
+        ds, volume = self._flow_2d()
+        x = np.linspace(0, 2, 5)
+        below = ds.create_ordered_zone(title="below", data={"x": x, "y": 0 * x - 1})
+        with pytest.warns(UserWarning, match="4 of 4 cells"):
+            n = below.normals(toward=volume)
+        np.testing.assert_array_equal(n["Y"], -1.0)
+
+    def test_float32_wall_layer(self) -> None:
+        """Nodes match within the rounding of single precision, not the layer.
+
+        A first cell 1e-5 high at a wall 1000 long: the wall's nodes match the
+        volume's, not those 1e-5 above, in either precision.
+        """
+        for dtype in (np.float32, np.float64):
+            ds = Dataset()
+            x, y = np.meshgrid(
+                np.linspace(0, 1000, 11), [0.0, 1e-5, 1.0], indexing="ij"
+            )
+            volume = ds.create_ordered_zone(
+                title="v", data={"x": x.astype(dtype), "y": y.astype(dtype)}
+            )
+            wall = ds.create_ordered_zone(
+                title="w",
+                data={"x": x[::-1, 0].astype(dtype), "y": y[:, 0].astype(dtype)},
+            )
+            ds.set_grid("x", "y")
+            np.testing.assert_array_equal(wall.normals(toward=volume)["Y"], 1.0)
+
+
 class TestGuessGrid:
     @pytest.mark.parametrize(
         "names",

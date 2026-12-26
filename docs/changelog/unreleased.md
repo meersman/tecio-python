@@ -13,6 +13,14 @@
   memory can be reduced. A `.plt` output warns that it stores the NaN of points
   outside the zones as 0.
 
+- **Normals of curves.** `Zone.normals` gives the normals of FELINESEG
+  zones, FEMIXED zones of segments and ORDERED zones of one dimension in a grid
+  of two coordinates, such as the wall of a 2-D flow: the tangent turned by 90
+  degrees in the grid's plane, per cell, or per node weighted by length.
+- **Normals toward a volume.** `Zone.normals(toward=volume)` turns each normal
+  of a surface or curve into the volume cell at it, whose nodes include all of
+  the cell's, so walls point into the flow whatever the order of their nodes.
+
 ### Changed
 
 - **`Dataset.nondimensionalize` is renamed `Dataset.normalize`**, and
@@ -26,3 +34,10 @@
   back the same.
 - **ParaView reader:** the `Redimensionalize` property is renamed `Denormalize`.
   ParaView state files that set the old property need it set again.
+
+### Fixed
+
+- **Memory of probes.** `Dataset.probe` locates the points 32,768 at a time:
+  the pairs of points and boxes of cells of all points at once took memory in
+  proportion to the points, 16.7 GiB for a million points in a stretched
+  ordered zone. A million points in a 3529 x 525 zone now take 0.4 GiB.

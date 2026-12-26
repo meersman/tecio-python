@@ -73,6 +73,7 @@ _TOLERANCE = 1e-9
 _ROUNDINGS = 8.0  # roundings of float64 a computed distance may be off
 _EPS64 = float(np.finfo(np.float64).eps)
 _CHUNK = 2**18
+_POINTS = 2**15  # points located at a time
 
 
 @dataclass
@@ -318,11 +319,20 @@ class Locator:
         inside = np.all(
             (points >= low - 1e-9 * span) & (points <= high + 1e-9 * span), axis=1
         )
-        todo = np.flatnonzero(inside)
-        if self.src.zone.zone_type is ZoneType.ORDERED and len(todo):
+        # The points in parts: the pairs of points and boxes, or candidate cells, of
+        # all of them at once can take many times the memory of the grid
+        candidates = np.flatnonzero(inside)
+        for first in range(0, len(candidates), _POINTS):
+            self._locate(points, candidates[first : first + _POINTS], found)
+        cell = found.cell
+        return cell >= 0, found.weights(self.src.num_nodes), cell, found.settled
+
+    def _locate(self, points: FloatArray, todo: IntArray, found: _Found) -> None:
+        """Find the points *todo*, by the blocks of an ordered zone or the tree."""
+        if self.src.zone.zone_type is ZoneType.ORDERED:
             self._locate_ordered(points, todo, found)
-            todo = np.zeros(0, dtype=np.int64)
-        if self._tree is None and len(todo):
+            return
+        if self._tree is None:
             self._tree = KDTree(self.coords)
         for k in _NEAREST:
             if not len(todo):
@@ -338,8 +348,6 @@ class Locator:
             todo = todo[~found.settled[todo]]
         if len(todo):
             self._scan(points, todo, found)
-        cell = found.cell
-        return cell >= 0, found.weights(self.src.num_nodes), cell, found.settled
 
     def _locate_ordered(self, points, todo, found: _Found) -> None:
         """Find points in an ordered zone through the boxes of blocks of cells.

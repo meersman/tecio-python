@@ -254,6 +254,50 @@ class TestZones:
         centres = _cell_centres(ds)
         np.testing.assert_allclose(_values(ds.probe(centres)), _linear(*centres.T))
 
+    @pytest.mark.parametrize("kind", ["ordered", "polyhedra"])
+    def test_points_in_parts(self, kind: str, monkeypatch) -> None:
+        """Points located a few at a time take the weights of all at once.
+
+        Demonstrates:
+        - Each part is searched alone, so memory does not grow with the points
+        - Every point keeps its cell and values, in and outside the zone
+        """
+        import tecio._probe
+
+        ds = _cube() if kind == "ordered" else _polyhedra(create_polyhedron_cube_pair)
+        rng = np.random.default_rng(5)
+        points = rng.uniform(-0.2, 1.2, (300, 3))
+        whole = _values(ds.probe(points))
+        monkeypatch.setattr(tecio._probe, "_POINTS", 7)
+        parts = _values(ds.probe(points))
+        np.testing.assert_array_equal(parts, whole)
+        assert np.isfinite(whole).sum() > 50 and np.isnan(whole).sum() > 50
+
+    def test_memory_bounded(self) -> None:
+        """The memory of a probe does not grow with the number of points.
+
+        On a ramp clustered at its wall, as a boundary layer is, the boxes of
+        blocks of cells overlap, and the pairs of points and boxes of all the
+        points at once took 3 times the memory of a quarter of them.
+        """
+        import tracemalloc
+
+        xi, eta = np.linspace(0, 1, 600), np.linspace(0, 1, 120) ** 3 * 0.1
+        x, y = np.meshgrid(xi, eta, indexing="ij")
+        ds = Dataset()
+        ds.create_ordered_zone(data={"x": x, "y": y + 0.05 * x, "u": x + 2 * y})
+        ds.set_grid("x", "y")
+        peaks = []
+        for count in (2**15, 2**17):
+            rng = np.random.default_rng(0)
+            px = rng.uniform(0, 1, count)
+            points = np.column_stack([px, 0.05 * px + rng.uniform(0, 0.1, count)])
+            tracemalloc.start()
+            ds.probe(points)
+            peaks.append(tracemalloc.get_traced_memory()[1])
+            tracemalloc.stop()
+        assert peaks[1] < 1.5 * peaks[0]  # four times the points
+
     def test_polygons(self) -> None:
         """Polygons hold points of a 2-D grid."""
         x, y, faces, left, right = create_poly_bconn_fine()

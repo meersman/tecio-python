@@ -2143,28 +2143,45 @@ class Zone:
         location: ValueLocation | str = "cell",
         *,
         area: bool = False,
+        toward: Zone | Sequence[Zone] | None = None,
     ) -> Vector:
-        """Return the normals of a surface zone, a 3-D :class:`~tecio.Vector`.
+        """Return the normals of a surface or curve zone, a 3-D :class:`~tecio.Vector`.
 
-        For FETRIANGLE and FEQUADRILATERAL zones, FEMIXED zones of triangles and
-        quadrilaterals, and ORDERED zones with two dimensions more than 1. A grid of
-        two coordinates is the plane ``z = 0``. The direction follows the
+        Surfaces are FETRIANGLE and FEQUADRILATERAL zones, FEMIXED zones of triangles
+        and quadrilaterals, and ORDERED zones with two dimensions more than 1. A grid
+        of two coordinates is the plane ``z = 0``. The direction follows the
         right-hand rule around the corners of each cell, for an ORDERED zone the
         first grid direction (I, or J for a JK zone) crossed with the second.
 
+        Curves, such as the wall of a 2-D flow, are FELINESEG zones, FEMIXED zones
+        of segments, and ORDERED zones with one dimension more than 1, in a grid of
+        two coordinates. Their normal is in the grid's plane, the tangent from node
+        to node turned by 90 degrees: ``(t1, -t0)`` in the grid's coordinates,
+        outward of a curve that goes counterclockwise around a body.
+
+        The direction thus follows the order of the nodes, which may point into a
+        body, and differ from zone to zone. *toward* turns each cell's normal into
+        the volume cell at it, whose nodes include all of the cell's.
+
         Args:
             location: ``"cell"`` for one normal per cell, ``"nodal"`` for one per node,
-                from the cells around it weighted by their area.
+                from the cells around it weighted by their area (length).
             area: Return area vectors instead of unit normals: the area of each cell,
                 or the share of each node of the cells around it (a quarter of each
-                quadrilateral, a third of each triangle), so their sum is the area
-                vector of the surface.
+                quadrilateral, a third of each triangle, half of each segment), so
+                their sum is the area vector of the surface. A curve's are as long
+                as its segments.
+            toward: The volume zones, or one, the normals turn into, of cells of
+                one dimension more than this zone's. Nodes are matched by their
+                coordinates; a cell whose nodes are in no volume cell keeps its
+                direction, with a warning.
 
         Returns:
             Vector: Located arrays, a zero normal where the area is zero.
 
         Raises:
-            ValueError: If the zone is not such a surface, or has no grid.
+            ValueError: If the zone is not such a surface or curve, has no grid, or a
+                curve's grid has other than two coordinates.
 
         Example:
             >>> n = zone.normals()
@@ -2173,9 +2190,20 @@ class Zone:
             ... )
         """
         from ._geometry import area_vectors, nodal_area_vectors
+        from ._geometry import toward as turn_toward
 
         loc = as_value_location(location)
         cell = area_vectors(self)
+        if toward is not None:
+            volumes = [toward] if isinstance(toward, Zone) else list(toward)
+            cell, missing = turn_toward(self, cell, volumes)
+            if missing.any():
+                warnings.warn(
+                    f"{int(missing.sum())} of {missing.size} cells of zone "
+                    f"{self._title!r} have their nodes in no cell of the volume "
+                    "zones given, and keep their direction.",
+                    stacklevel=2,
+                )
         if loc is ValueLocation.NODAL:
             parts = nodal_area_vectors(self, cell)
             shape = self.shape

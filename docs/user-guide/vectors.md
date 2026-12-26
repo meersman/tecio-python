@@ -99,7 +99,7 @@ zone.set_tensor("Deviator", stress.deviatoric())
 existing vector, or makes a new one with variables `<name>_X`, `<name>_Y`,
 `<name>_Z` (`<name>_XX`, ... for a tensor).
 
-## Surface normals
+## Surface and curve normals
 
 {meth}`Zone.normals <tecio.Zone.normals>` gives the unit normals of a surface
 zone of triangles or quadrilaterals (FE, FEMIXED or a 2-D ORDERED zone), per
@@ -114,6 +114,20 @@ zone["u_n"] = zone.vector("Velocity").dot(zone.normals("nodal"))
 
 The direction follows the corner order by the right-hand rule, for an ORDERED
 zone the first grid direction crossed with the second.
+
+A curve in a grid of two coordinates, such as the wall of a 2-D flow (FELINESEG,
+FEMIXED of segments, or an ORDERED zone of one dimension), has normals in the
+grid's plane: the tangent from node to node turned by 90 degrees, `(t1, -t0)` in
+the grid's coordinates, which points out of a curve going counterclockwise
+around a body. With `area=True` they are as long as the segments.
+
+The node order may make normals point into the body, and differ from zone to
+zone. `toward=` turns each one into the cell of a volume at it, matching the
+nodes by their coordinates:
+
+```python
+n = wall.normals("nodal", toward=ds.zones["fluid"])  # into the flow
+```
 
 ## Rotating a dataset
 

@@ -22,9 +22,15 @@ Gradients
 Normals
     The area vector of a triangle is ``(p1 - p0) x (p2 - p0) / 2``, of a quadrilateral
     ``(p2 - p0) x (p3 - p1) / 2`` (its diagonals, exact for a planar quadrilateral and
-    for a triangle given as a quadrilateral with a repeated corner). The normal of a
-    node sums the area vectors of the cells around it, each shared out over its
-    corners.
+    for a triangle given as a quadrilateral with a repeated corner). A segment of a
+    curve in a grid of two coordinates has the tangent ``p1 - p0`` turned by 90
+    degrees, ``(t1, -t0)`` in the grid's coordinates: the tangent crossed with the
+    normal of the grid's plane, as long as the segment. The normal of a node sums
+    the vectors of the cells around it, each shared out over its corners.
+
+    Turned toward a volume, each cell's vector takes the sign that points into the
+    volume cell holding all of its nodes, found by matching the nodes by their
+    coordinates, before it is shared out to the nodes.
 """
 
 from __future__ import annotations
@@ -305,12 +311,51 @@ def _surface_blocks(zone: Zone) -> list[tuple[int, list[Array]]]:
     return blocks
 
 
+def _curve_blocks(zone: Zone) -> list[tuple[int, list[Array]]] | None:
+    """Return the segments of a zone of lines, ``None`` if its cells are not lines."""
+    zone_type = zone.zone_type
+    if zone_type is ZoneType.ORDERED:
+        if sum(n > 1 for n in zone.dimensions) != 1:
+            return None
+    elif zone_type is ZoneType.FEMIXED:
+        if set(zone.section_shapes or ()) != {FeCellShape.BAR}:
+            return None
+    elif zone_type is not ZoneType.FELINESEG:
+        return None
+    zone._require_connectivity()
+    blocks = _blocks(zone)
+    assert blocks is not None  # narrowed: lines are not poly zones
+    return blocks
+
+
+def _boundary_blocks(zone: Zone) -> list[tuple[int, list[Array]]]:
+    """Return the cells of a curve or a surface as corner loops.
+
+    Raises:
+        ValueError: If the zone is neither, or a curve in a grid of other than two
+            coordinates.
+    """
+    curve = _curve_blocks(zone)
+    if curve is None:
+        return _surface_blocks(zone)
+    if len(grid_names(zone)) != 2:
+        raise ValueError(
+            f"Normals of the curve {zone.title!r} need a grid of two coordinates, the "
+            f"plane they turn in; the grid is {grid_names(zone)}. Set a 2-D grid "
+            "with Dataset.set_grid()."
+        )
+    return curve
+
+
 def area_vectors(zone: Zone) -> list[Array]:
-    """Return the area vector of each cell of a surface zone, 3 flat arrays.
+    """Return the area vector of each cell of a surface or curve zone, 3 flat arrays.
 
     The direction follows the right-hand rule around the corners, for an ORDERED zone
-    the first grid direction crossed with the second.
+    the first grid direction crossed with the second. A curve has its tangent turned
+    by 90 degrees, in its grid's plane, as long as the segment.
     """
+    if _curve_blocks(zone) is not None:
+        return _curve_vectors(zone)
     p = positions(zone, 3)
     out = [np.empty(zone.num_elements) for _ in range(3)]
     for first, corners in _surface_blocks(zone):
@@ -327,11 +372,31 @@ def area_vectors(zone: Zone) -> list[Array]:
     return out
 
 
+def _curve_vectors(zone: Zone) -> list[Array]:
+    """Return each segment's tangent turned by 90 degrees in the grid plane, 3 arrays.
+
+    Raises:
+        ValueError: If the grid is not of two coordinates.
+    """
+    blocks = _boundary_blocks(zone)
+    g0, g1 = positions(zone, 2)
+    turned = [np.empty(zone.num_elements) for _ in range(2)]
+    for first, (a, b) in blocks:
+        part = slice(first, first + a.size)
+        turned[0][part] = g1[b] - g1[a]
+        turned[1][part] = g0[a] - g0[b]
+    out = [np.zeros(zone.num_elements) for _ in range(3)]
+    dataset = cast("Dataset", zone.dataset)
+    for axis, values in zip(dataset._grid_axes(), turned, strict=True):
+        out[axis] = values
+    return out
+
+
 def nodal_area_vectors(zone: Zone, cell: list[Array]) -> list[Array]:
     """Return the share of the cell area vectors *cell* of each node."""
     count = zone.num_nodes
     out = [np.zeros(count) for _ in range(3)]
-    for first, corners in _surface_blocks(zone):
+    for first, corners in _boundary_blocks(zone):
         part = slice(first, first + corners[0].size)
         share = 1.0 / len(corners)
         for corner in corners:
@@ -340,3 +405,92 @@ def nodal_area_vectors(zone: Zone, cell: list[Array]) -> list[Array]:
                     corner, weights=cell[axis][part] * share, minlength=count
                 )
     return out
+
+
+def _rounding(zone: Zone) -> float:
+    """Return the machine epsilon of the zone's grid as stored, 0 if integer."""
+    eps = 0.0
+    for name in grid_names(zone):
+        values = zone.variables[name]._values
+        if values is not None and np.issubdtype(values.dtype, np.floating):
+            eps = max(eps, float(np.finfo(values.dtype).eps))
+    return eps
+
+
+def toward(
+    zone: Zone, cell: list[Array], volumes: list[Zone]
+) -> tuple[list[Array], npt.NDArray[np.bool_]]:
+    """Return the cell vectors *cell* turned into the cells of *volumes* at them.
+
+    The nodes of each cell of *zone* are matched to nodes of a volume at the same
+    place, within a millionth of the zone's shortest edge or the rounding of the
+    coordinates as stored; the volume cell that holds them all decides the sign, the vector
+    pointing from the cell's center toward that cell's. A cell inside a volume, between
+    two of its cells, turns toward the first.
+
+    Returns:
+        The vectors, and a mask of the cells no volume cell was found at, which are
+        left as they were.
+    """
+    from scipy import sparse
+    from scipy.spatial import KDTree
+
+    from ._convert import _pairs
+
+    blocks = _boundary_blocks(zone)
+    p = np.column_stack(positions(zone, 3))
+    corner_lists = [np.column_stack(corners) for _, corners in blocks]
+    width = max(c.shape[1] for c in corner_lists)
+    cells_nodes = np.concatenate([
+        np.pad(c, ((0, 0), (0, width - c.shape[1])), mode="edge") for c in corner_lists
+    ])
+    edges = np.linalg.norm(p[cells_nodes] - p[np.roll(cells_nodes, 1, axis=1)], axis=2)
+    shortest = edges[edges > 0].min() if (edges > 0).any() else 1.0
+    eps = max([_rounding(zone), *(_rounding(v) for v in volumes)])
+    tol = max(1e-6 * shortest, 8 * eps * np.abs(p).max())
+    count = zone.num_elements
+    centre = p[cells_nodes].mean(axis=1)
+    sign = np.zeros(count)
+    for volume in volumes:
+        q = np.column_stack(positions(volume, 3))
+        distance, match = KDTree(q).query(p)
+        found = distance <= tol
+        vol_cells, vol_nodes = _pairs(volume)
+        incidence = sparse.csr_array(
+            (np.ones(len(vol_cells)), (vol_nodes, vol_cells)),
+            shape=(volume.num_nodes, volume.num_elements),
+        )
+        open_ = (sign == 0) & found[cells_nodes].all(axis=1)
+        rows = np.flatnonzero(open_)
+        if not len(rows):
+            continue
+        # The distinct nodes of each open cell, as volume nodes
+        mapped = match[cells_nodes[rows]]
+        mapped.sort(axis=1)
+        distinct = np.ones(mapped.shape, dtype=bool)
+        distinct[:, 1:] = mapped[:, 1:] != mapped[:, :-1]
+        faces = sparse.csr_array(
+            (
+                np.ones(int(distinct.sum())),
+                (np.nonzero(distinct)[0], mapped[distinct]),
+            ),
+            shape=(len(rows), volume.num_nodes),
+        )
+        shared = (faces @ incidence).tocoo()
+        need = distinct.sum(axis=1)
+        holds = shared.data == need[shared.row]
+        face_of, cell_of = shared.row[holds], shared.col[holds]
+        face_of, first = np.unique(face_of, return_index=True)
+        cell_of = cell_of[first]
+        weights = np.bincount(vol_cells, minlength=volume.num_elements)
+        vol_centre = np.column_stack([
+            np.bincount(vol_cells, weights=q[vol_nodes, k], minlength=volume.num_elements)
+            for k in range(3)
+        ]) / np.maximum(weights, 1)[:, None]
+        into = vol_centre[cell_of] - centre[rows[face_of]]
+        vectors = np.column_stack([c[rows[face_of]] for c in cell])
+        dot = np.einsum("ij,ij->i", vectors, into)
+        sign[rows[face_of]] = np.where(dot < 0, -1.0, 1.0)
+    missing = sign == 0
+    flip = np.where(missing, 1.0, sign)
+    return [c * flip for c in cell], missing
