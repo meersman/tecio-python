@@ -22,12 +22,11 @@ plane counts as on its positive side, as for slices, so a line along a face goes
 through the cells on the negative side of its first plane.
 
 Neighbors come from the index in ordered zones and from one pass over the faces of
-other zones, once per grid.
+other zones, once per grid and call.
 """
 
 from __future__ import annotations
 
-import weakref
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -38,6 +37,7 @@ import numpy.typing as npt
 from ._constants import ValueLocation, ZoneType
 from ._cut import IntArray, Source, source_of, var_position
 from ._elements import _BRICK_FACES
+from ._nondim import NondimState, set_state
 from ._probe import Locator
 
 if TYPE_CHECKING:
@@ -388,24 +388,23 @@ def _segment_boxes(
     return np.concatenate(segs), np.concatenate(boxes)
 
 
-# The meshes of each dataset, by grid
-_MESHES: weakref.WeakKeyDictionary[Dataset, dict[tuple[Any, ...], Mesh]] = (
-    weakref.WeakKeyDictionary()
-)
+def meshes_of(zones: Sequence[Zone], grid: Sequence[str]) -> list[Mesh]:
+    """Return the cells of each zone for lines, made once for zones sharing a grid.
 
-
-def mesh_of(ds: Dataset, zone: Zone, grid: Sequence[str]) -> Mesh:
-    """Return the cells of *zone* for lines, made once for its grid arrays.
-
-    The meshes are kept with the dataset, and go with it.
+    They are made for one call of ``slice_lines``, its batches and their
+    ``extend``, and go with them: the coordinates may change in place between
+    calls, and the cells with them.
     """
     from ._slicing import _grid_key
 
-    cache = _MESHES.setdefault(ds, {})
-    key = _grid_key(zone, grid)
-    if key not in cache:
-        cache[key] = Mesh(zone, grid)
-    return cache[key]
+    made: dict[tuple[Any, ...], Mesh] = {}
+    out = []
+    for zone in zones:
+        key = _grid_key(zone, grid)
+        if key not in made:
+            made[key] = Mesh(zone, grid)
+        out.append(made[key])
+    return out
 
 
 # ======================================================================================
@@ -494,8 +493,12 @@ def crossings(
         rings = mesh.rings(cells)
     x = mesh.xyz(rings)  # (r, faces, ring, d)
     n1 = lines.normals[which, 0]
+    # The sides of the first plane as slice_line takes them, the same at a node
+    # from every cell; the points from the line's start, so that their rounding
+    # is of their distance from it, not of the size of the coordinates
     f1 = np.einsum("rfkd,rd->rfk", x, n1) + lines.offsets[which, 0][:, None, None]
     pos1 = f1 >= 0.0
+    x -= lines.start[which][:, None, None, :]
     if mesh.dimension == 2:
         u, v = rings[..., 0], rings[..., 1]
         cut = pos1[..., 0] != pos1[..., 1]
@@ -508,11 +511,10 @@ def crossings(
         r, fc, nodes, weights, p = _face_pieces(
             rings, x, f1, pos1, lines, which, along=mesh.poly
         )
-    a = lines.start[which[r]]
-    t = np.einsum("kd,kd->k", p - a, lines.unit[which[r]])
-    scale = np.maximum(
-        np.abs(p).max(axis=1, initial=0.0), np.abs(a).max(axis=1, initial=0.0)
-    )
+    t = np.einsum("kd,kd->k", p, lines.unit[which[r]])
+    # The same point from the cells on either side of the face differs by the
+    # rounding of the face's nodes from the start
+    scale = np.abs(x[r, fc]).max(axis=(1, 2), initial=0.0)
     return _Crossings(r, fc, t, nodes, weights, _ROUNDING * (scale + np.abs(t)))
 
 
@@ -525,14 +527,16 @@ def _face_pieces(rings, x, f1, pos1, lines: _Lines, which: IntArray, *, along: b
     (*along*), between the first and second crossing along the cut, the third and
     fourth, and so on, as :func:`tecio._cut.pair_crossings` does.
 
+    *x* is from the start of each line, so the second plane passes through 0.
+
     Returns:
-        The row and face of each point, its nodes, weights and coordinates.
+        The row and face of each point, its nodes, weights and coordinates from
+        the start of its line.
     """
     width = rings.shape[2]
     cross = pos1 != np.roll(pos1, -1, axis=2)
     count = cross.sum(axis=2)
     n2 = lines.normals[which, 1]
-    d2 = lines.offsets[which, 1]
     parts: list[tuple[Any, ...]] = []
     for many in np.unique(count[count >= 2]):
         many = int(many)
@@ -552,8 +556,8 @@ def _face_pieces(rings, x, f1, pos1, lines: _Lines, which: IntArray, *, along: b
             first = np.tile(np.arange(0, many, 2), len(r))
             pairs = (rows, first, first + 1)
         rows, ia, ib = pairs
-        f2a = np.einsum("kd,kd->k", xe[rows, ia], n2[r[rows]]) + d2[r[rows]]
-        f2b = np.einsum("kd,kd->k", xe[rows, ib], n2[r[rows]]) + d2[r[rows]]
+        f2a = np.einsum("kd,kd->k", xe[rows, ia], n2[r[rows]])
+        f2b = np.einsum("kd,kd->k", xe[rows, ib], n2[r[rows]])
         cut = (f2a >= 0.0) != (f2b >= 0.0)
         if not cut.any():
             continue
@@ -696,27 +700,40 @@ class _State:
 
 
 def _first_cells(
-    meshes: list[Mesh], lines: _Lines, zones: IntArray | None, cells: IntArray | None
+    meshes: list[Mesh],
+    lines: _Lines,
+    zones: IntArray | None,
+    cells: IntArray | None,
+    tried: BoolArray | None = None,
 ) -> tuple[IntArray, IntArray]:
-    """Return the zone and cell holding the start of each line, -1 for none."""
+    """Return the zone and cell holding the start of each line, -1 for none.
+
+    Zones ``tried[line, zone]`` are not looked in.
+    """
     count = len(lines.length)
     if cells is not None:
         zone = np.zeros(count, dtype=np.int64) if zones is None else zones.copy()
         return zone, np.asarray(cells, dtype=np.int64).copy()
+    if tried is None:
+        tried = np.zeros((count, len(meshes)), dtype=bool)
     zone = np.full(count, -1, dtype=np.int64)
     cell = np.full(count, -1, dtype=np.int64)
     loose = np.zeros(count, dtype=bool)
     for z, mesh in enumerate(meshes):
+        open_ = ~tried[:, z]
+        if not open_.any():
+            continue
         found, _, where, exact = mesh.locator.locate(lines.start)
+        found &= open_
         take = found & ((zone < 0) | (loose & exact))
         zone[take], cell[take], loose[take] = z, where[take], ~exact[take]
     # A probe splits cells into tetrahedra, which leaves gaps where neighbors
     # split a warped face along other diagonals: test the cells around the
     # nearest nodes as the line cuts them instead
     for z, mesh in enumerate(meshes):
-        lost = np.flatnonzero(zone < 0)
+        lost = np.flatnonzero((zone < 0) & ~tried[:, z])
         if not len(lost):
-            break
+            continue
         near = _near_cells(mesh, lines, lost)
         if near is None:
             continue
@@ -869,6 +886,25 @@ def walk(
             selected = np.zeros(count, dtype=bool)
             selected[rows] = True
             _start(meshes, lines, state, trace, selected)
+    # A start on a face between zones may be in a cell of the zone behind it: the
+    # line goes on in the next zone holding a piece of it from the start
+    tried = np.zeros((count, len(meshes)), dtype=bool)
+    for _ in range(len(meshes) - 1):
+        retry = (state.status == OUTSIDE) & (state.zone >= 0)
+        tried[np.flatnonzero(retry), state.zone[retry]] = True
+        retry &= ~tried.all(axis=1)
+        if not retry.any():
+            break
+        rows = np.flatnonzero(retry)
+        zone_found, cell_found = _first_cells(
+            meshes, lines.take(rows), None, None, tried[rows]
+        )
+        state.zone[rows], state.cell[rows] = zone_found, cell_found
+        ok = cell_found >= 0
+        state.active[rows[ok]], state.status[rows[ok]] = True, LEFT
+        selected = np.zeros(count, dtype=bool)
+        selected[rows[ok]] = True
+        _start(meshes, lines, state, trace, selected)
     while state.active.any() or state.pending.any():
         for z, mesh in enumerate(meshes):
             mine = np.flatnonzero(state.active & (state.zone == z))
@@ -1276,27 +1312,44 @@ class LineBatch:
         cells = np.where(reached, self._cell, -1)
         return self._run(self._ends, ends, self._zone, cells, self.lines)
 
-    def to_dataset(self) -> Dataset:
+    def to_dataset(self, *, distance: str = "distance") -> Dataset:
         """Return the lines as a dataset of one I-ordered zone per line.
 
-        A zone has the grid variables, ``distance`` from the start of its line,
-        and the values; cell-centered ones per piece between two points. A line
-        with fewer than two points gives no zone. Zones are titled ``line <n>``,
-        *n* the index of the line among all those given.
+        A zone has the grid variables, the values, and the distance from the start
+        of its line, a new variable named *distance*; cell-centered values are per
+        piece between two points. A line with fewer than two points gives no zone,
+        so a batch of no such line gives a dataset of the variables and no zone.
+        Zones are titled ``line <n>``, *n* the index of the line among all those
+        given.
+
+        The dataset keeps the metadata of the one the lines are from, as
+        :meth:`Dataset.select` does: the grid and its axes, units, reference
+        state and vectors. Values keep the normalized state of the variables
+        they are from.
+
+        Args:
+            distance: Name of the variable of the distance along the lines.
 
         Returns:
-            A new dataset, its grid set.
-        """
-        from ._dataset import Dataset
+            A new dataset.
 
+        Raises:
+            ValueError: If *distance* names a variable of the lines.
+        """
         run = self._run
-        out = Dataset()
+        if distance in run.states:
+            raise ValueError(
+                f"Variable {distance!r} exists, pick another distance= for the "
+                "distance along the lines."
+            )
+        out = run.header.select(zones=[])
+        out.add_variable(distance)
         for k in range(len(self)):
             points, pieces = self.line(k), self.piece(k)
             if points.stop - points.start < 2:
                 continue
             data = {name: self.points[points, j] for j, name in enumerate(run.grid)}
-            data["distance"] = self.distance[points]
+            data[distance] = self.distance[points]
             locations = {}
             for name in run.variables:
                 if name in data:
@@ -1305,10 +1358,12 @@ class LineBatch:
                 data[name] = self.values[name][pieces if cell else points]
                 if cell:
                     locations[name] = "cell"
-            out.create_ordered_zone(
+            zone = out.create_ordered_zone(
                 title=f"line {int(self.lines[k])}", data=data, locations=locations
             )
-        out.set_grid(*run.grid)
+            for var in zone._vars:
+                if var._values is not None:
+                    set_state(var._values, run.states.get(var._name))
         return out
 
 
@@ -1339,9 +1394,20 @@ class Run:
     def __init__(
         self, ds: Dataset, zones: list[Zone], grid: Sequence[str], variables: list[str]
     ) -> None:
+        from ._slicing import _state_of
+
         self.grid = tuple(grid)
-        self.meshes = [mesh_of(ds, z, grid) for z in zones]
         self.variables = variables
+        # The normalized state of each variable, the same in every zone
+        self.states: dict[str, NondimState | None] = {
+            name: _state_of(
+                name, [zone._vars[var_position(zone, name)] for zone in zones]
+            )
+            for name in dict.fromkeys([*grid, *variables])
+        }
+        # The dataset's metadata, for to_dataset: units, reference, vectors, grid
+        self.header = ds.select(zones=[], variables=list(self.states))
+        self.meshes = meshes_of(zones, grid)
         self.locations: dict[str, ValueLocation] = {}
         # Values as stored, not copied
         self.flat: list[dict[str, _Stored | None]] = [{} for _ in zones]
@@ -1443,6 +1509,7 @@ class Run:
                         )
                     at += size
             values[name] = out[order][~first[order]] if centered else out[order]
+            set_state(values[name], self.states[name])
         line, t = line[order], t[order]
         points = lines.start[line] + t[:, None] * lines.unit[line]
         return LineBatch(

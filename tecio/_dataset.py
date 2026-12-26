@@ -5060,6 +5060,11 @@ class Dataset:
         has no cell. A line on a face or along an edge goes through the cells on
         one side of it, as ``slice_line`` does inside a zone. Where a line runs
         along the boundary of the zones, ``slice_line`` may take the other side.
+        A start on a face between zones goes on in the zone ahead.
+
+        The cells and neighbors are made once a call, for its batches and their
+        ``extend``: coordinates changed in place between calls are taken as
+        they are. Values keep the normalized state of their variables.
 
         Without *zones*, the zones whose cells have the dimension of the grid, as
         :meth:`probe`: volumes in 3-D. They must be of one time.
@@ -5082,7 +5087,8 @@ class Dataset:
 
         Raises:
             ValueError: If the points do not fit the grid, a start is its end, the
-                zones are of more than one time, or a variable is unknown.
+                zones are of more than one time, a variable is unknown, or a
+                variable is normalized in some zones and not in others.
 
         Example:
             >>> for part in ds.slice_lines(wall, wall + 0.01 * normals):

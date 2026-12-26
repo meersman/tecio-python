@@ -23,7 +23,8 @@
   around concave walls. Lines come in batches (`LineBatch`): flat arrays of
   points, distances and values with offsets per line, how each line ended,
   `extend()` to take the lines on from where they ended, and `to_dataset()`
-  for a zone per line. 3,507 wall-normal lines through a 3529 x 525 zone take
+  for a zone per line, with the metadata and normalized state of the dataset.
+  3,507 wall-normal lines through a 3529 x 525 zone take
   3 s, where probing their points took 21.5 s.
 
 - **Normals of curves.** `Zone.normals` gives the normals of FELINESEG

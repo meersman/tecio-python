@@ -10,7 +10,8 @@ A line steps from cell to cell, so it is right when it gives the points and valu
 * Lines into other zones, and out and back in around a concave wall.
 * Lines from a curved wall of high aspect ratio cells in single precision.
 * Batches, ``extend``, ``to_dataset``, start cells, and errors.
-* The cells of a grid are made once, and go with their dataset.
+* Thin cells, and coordinates far from 0.
+* The cells of a grid are made once a call, and go with its batches.
 
 Run directly:
 
@@ -218,9 +219,11 @@ def _batch(ds: Dataset, starts, ends, **kwargs) -> LineBatch:
 
 
 def _reference(
-    ds: Dataset, start, end, names: tuple[str, ...]
+    ds: Dataset, start, end, names: tuple[str, ...], atol: float = 1e-12
 ) -> tuple[npt.NDArray[np.float64], dict[str, npt.NDArray[np.float64]]] | None:
     """Return the points and values of ``slice_line``, pieces of no length dropped.
+
+    Points within *atol* are one point.
 
     Returns:
         ``None`` when ``slice_line`` does not start at *start*: no cell holds it.
@@ -237,9 +240,9 @@ def _reference(
         np.subtract(end, start) / np.linalg.norm(np.subtract(end, start))
     )
     order = np.argsort(distance, kind="stable")
-    keep = np.r_[True, np.diff(distance[order]) > 1e-12]
+    keep = np.r_[True, np.diff(distance[order]) > atol]
     points = points[order][keep]
-    if np.linalg.norm(points[0] - start) > 1e-12:
+    if np.linalg.norm(points[0] - start) > atol:
         return None
     values = {}
     for name in names:
@@ -516,6 +519,36 @@ class TestZones:
         # A line that leaves for good ends where it leaves
         np.testing.assert_allclose(batch.points[batch.line(3)][-1], [1, 2, *z])
 
+    @pytest.mark.parametrize("dimension", [2, 3])
+    @pytest.mark.parametrize("fe", [False, True])
+    def test_start_between_zones(self, dimension: int, fe: bool) -> None:
+        """A start on the face between two blocks goes into the block ahead.
+
+        Demonstrates:
+        - From the face x = 1 into either block, as ``slice_line``
+        - From a node of that face, slanted into the second block
+        """
+        ds = Dataset()
+        z = [0.5] if dimension == 3 else []
+        for x0 in (0.0, 1.0):
+            axes = [
+                np.linspace(x0, x0 + 1, 3),
+                *[np.linspace(0, 1, 3)] * (dimension - 1),
+            ]
+            nodes = np.meshgrid(*axes, indexing="ij")
+            names = ("x", "y", "z")[:dimension]
+            ds.create_ordered_zone(
+                data={**dict(zip(names, nodes, strict=True)), "f": _linear(*nodes)}
+            )
+        ds.set_grid(*("x", "y", "z")[:dimension])
+        if fe:
+            ds = ds.to_fe()
+        starts = np.array([[1.0, 0.5, *z], [1.0, 0.5, *z], [1.0, 0.5, *z]])
+        ends = np.array([[1.7, 0.5, *z], [0.3, 0.5, *z], [1.8, 0.9, *z]])
+        batch = _check_lines(ds, starts, ends, _linear, compared=3)
+        assert batch.status.tolist() == ["end"] * 3
+        np.testing.assert_allclose(batch.points[batch.line(0)][:, 0], [1, 1.5, 1.7])
+
     def test_outside(self) -> None:
         """A start in no cell gives no point."""
         batch = _batch(_u_blocks(2), [[1.5, 2.0], [-1, 0.5]], [[2.5, 2.5], [0.5, 0.5]])
@@ -593,6 +626,107 @@ class TestWall:
         np.testing.assert_allclose(batch.points[0], [5.0, 0.3], atol=1e-6)
 
 
+class TestThin:
+    """Thin cells and coordinates far from 0, as for slices and probes."""
+
+    @pytest.mark.parametrize("ulps", [1, 4, 16])
+    @pytest.mark.parametrize("dimension", [2, 3])
+    def test_cells_ulps_wide(self, ulps: int, dimension: int) -> None:
+        """Cells a few roundings of x = 1e6 wide are each crossed, as ``slice_line``."""
+        x0 = 1e6
+        x = x0 + np.arange(5) * ulps * np.spacing(x0)
+        axes = [x, *[np.array([0.0, 1.0])] * (dimension - 1)]
+        nodes = np.meshgrid(*axes, indexing="ij")
+        names = ("x", "y", "z")[:dimension]
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={**dict(zip(names, nodes, strict=True)), "f": np.arange(nodes[0].size)}
+        )
+        ds.set_grid(*names)
+        rest = [0.5] * (dimension - 1)
+        for fe in (False, True):
+            here = ds.to_fe() if fe else ds
+            batch = _batch(here, [[x[1], *rest]], [[x[3], *rest]])
+            assert batch.status.tolist() == ["end"]
+            np.testing.assert_array_equal(batch.points[:, 0], x[1:4])
+            (zone,) = here.slice_line([x[1], *rest], [x[3], *rest]).zones
+            np.testing.assert_array_equal(np.unique(np.asarray(zone["x"])), x[1:4])
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_translated_wall(self, dtype: type) -> None:
+        """Lines across a block far along x, and above it, as at the origin.
+
+        A line 0.1 above the block misses it, though the rounding of x in single
+        precision there is 0.06.
+        """
+        x, y = np.meshgrid(1e6 + np.linspace(0, 2, 5), [0.0, 1.0], indexing="ij")
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={"x": x.astype(dtype), "y": y.astype(dtype), "f": np.ones(x.shape)}
+        )
+        ds.set_grid("x", "y")
+        x0 = float(np.asarray(ds.zones[0]["x"])[0, 0])
+        batch = _batch(
+            ds, [[x0, 0.5], [x0, 1.1]], [[x0 + 2, 0.5], [x0 + 2, 1.1]], variables=["f"]
+        )
+        assert batch.status.tolist() == ["end", "outside"]
+        np.testing.assert_array_equal(batch.points[:, 1], 0.5)
+        np.testing.assert_allclose(batch.distance, np.linspace(0, 2, 5), atol=1e-9)
+        np.testing.assert_array_equal(batch.values["f"], 1.0)
+
+    @pytest.mark.parametrize("x0", [0.0, 1e6])
+    @pytest.mark.parametrize("kind", ["ordered", "fe", "poly"])
+    def test_translated_mesh(self, x0: float, kind: str) -> None:
+        """Random lines through the warped cube far along x, as ``slice_line``."""
+        ds = _mesh(kind, 3)
+        for zone in ds.zones:
+            zone["x"] = np.asarray(zone["x"]) + x0
+        starts, ends = _random_lines(20, [0.1] * 3, [0.9] * 3)
+        starts[:, 0] += x0
+        ends[:, 0] += x0
+        batch = _batch(ds, starts, ends, variables=["f"])
+        assert (batch.status == "end").all()
+        for k in range(len(batch)):
+            reference = _reference(ds, starts[k], ends[k], ("f",), atol=1e-9)
+            assert reference is not None
+            # within the rounding of x, 1.2e-10 at 1e6
+            np.testing.assert_allclose(
+                batch.points[batch.line(k)], reference[0], rtol=0, atol=4e-10
+            )
+
+    @pytest.mark.parametrize("fe", [False, True])
+    def test_boundary_layer(self, fe: bool) -> None:
+        """Wall-normal lines through cells from 1e-8 high, as ``slice_line``."""
+        spacing = 1e-8 * 1.6 ** np.arange(30)
+        wall = np.r_[0.0, np.cumsum(spacing)]
+        i, j, k = np.meshgrid(
+            np.linspace(0, 1, 5), wall, np.linspace(0, 1, 3), indexing="ij"
+        )
+        x, y, z = i + 0.02 * k, j, k
+        ds = Dataset()
+        ds.create_ordered_zone(data={"x": x, "y": y, "z": z, "f": _linear(x, y, z)})
+        ds.set_grid("x", "y", "z")
+        ds = ds.to_fe() if fe else ds
+        rng = np.random.default_rng(6)
+        starts = np.column_stack([
+            rng.uniform(0.1, 0.9, 10),
+            np.zeros(10),
+            rng.uniform(0.1, 0.9, 10),
+        ])
+        ends = starts + [0.0, 0.01, 0.0]
+        batch = _batch(ds, starts, ends, variables=["f"])
+        assert (batch.status == "end").all()
+        for k in range(len(batch)):
+            points = batch.points[batch.line(k)]
+            np.testing.assert_allclose(points[1:-1, 1], wall[1 : len(points) - 1])
+            reference = _reference(ds, starts[k], ends[k], ("f",))
+            assert reference is not None
+            np.testing.assert_allclose(points, reference[0], rtol=0, atol=1e-15)
+            np.testing.assert_allclose(
+                batch.values["f"][batch.line(k)], _linear(*points.T), atol=1e-12
+            )
+
+
 # ======================================================================================
 # Batches
 # ======================================================================================
@@ -648,6 +782,65 @@ class TestBatches:
         np.testing.assert_array_equal(np.asarray(zone["distance"]), batch.distance)
         np.testing.assert_array_equal(np.asarray(zone["c"]), batch.values["c"])
 
+    def test_to_dataset_distance_name(self) -> None:
+        """The distance takes another name, not that of a variable of the lines."""
+        ds = _mesh("ordered", 2)
+        ds.zones[0]["distance"] = np.asarray(ds.zones[0]["f"]) * 0 + 7.0
+        batch = _batch(ds, [[0.1, 0.2]], [[0.9, 0.7]])
+        with pytest.raises(ValueError, match="pick another distance="):
+            batch.to_dataset()
+        out = batch.to_dataset(distance="s")
+        np.testing.assert_array_equal(np.asarray(out.zones[0]["s"]), batch.distance)
+        np.testing.assert_array_equal(np.asarray(out.zones[0]["distance"]), 7.0)
+        with pytest.raises(ValueError, match="pick another distance="):
+            batch.to_dataset(distance="x")
+        # A variable the lines do not take is no clash
+        few = _batch(ds, [[0.1, 0.2]], [[0.9, 0.7]], variables=["f"])
+        assert few.to_dataset().variable_names == ["x", "y", "f", "distance"]
+
+    def test_to_dataset_empty(self) -> None:
+        """A batch of lines all outside gives the variables and no zone."""
+        ds = _mesh("ordered", 2)
+        out = _batch(ds, [[5.0, 5.0]], [[6.0, 6.0]]).to_dataset()
+        assert len(out.zones) == 0
+        assert out.variable_names == ["x", "y", "f", "c", "distance"]
+        assert out.grid == ("x", "y")
+
+    def test_to_dataset_metadata(self) -> None:
+        """Units, the grid's axes and the reference state come with the lines."""
+        ds = Dataset()
+        x, z = np.meshgrid(np.linspace(0, 1, 4), np.linspace(0, 1, 3), indexing="ij")
+        ds.create_ordered_zone(data={"x": x, "z": z, "p": 100.0 + x})
+        ds.set_grid(x="x", z="z")
+        ds.units.update({"x": "m", "p": "Pa"})
+        ds.set_reference_variable(pressure="p")
+        ds.set_reference_constant(pressure=100.0)
+        ds.normalize(["p"])
+        batch = _batch(ds, [[0.1, 0.2]], [[0.9, 0.7]])
+        out = batch.to_dataset()
+        assert out.grid == ("x", "z")
+        assert out._grid_axes() == (0, 2)
+        assert dict(out.units) == {"x": "m", "p": "Pa"}
+        p = np.asarray(out.zones[0]["p"]).copy()
+        np.testing.assert_allclose(p, 1.0 + batch.points[:, 0] / 100.0)
+        assert out.denormalize() == ["p"]
+        np.testing.assert_allclose(out.zones[0]["p"], 100.0 * p)
+
+    def test_normalized_in_one_zone(self) -> None:
+        """A variable normalized in one zone and not the next is an error."""
+        ds = Dataset()
+        for x0 in (0.0, 1.0):
+            x, y = np.meshgrid(
+                np.linspace(x0, x0 + 1, 3), np.linspace(0, 1, 3), indexing="ij"
+            )
+            ds.create_ordered_zone(data={"x": x, "y": y, "p": 100.0 + 0 * x})
+        ds.set_grid("x", "y")
+        ds.select(zones=[0]).normalize(["p"], by=100.0, inplace=True)
+        with pytest.raises(ValueError, match="normalized in some zones"):
+            next(ds.slice_lines([[0.2, 0.5]], [[1.8, 0.5]]))
+        batch = _batch(ds, [[0.2, 0.5]], [[1.8, 0.5]], variables=[])
+        assert batch.status.tolist() == ["end"]
+
     def test_cells(self) -> None:
         """Start cells given are used; a wrong one, or -1, is searched for."""
         ds = _u_blocks(2)
@@ -695,26 +888,64 @@ class TestBatches:
 
 
 class TestCells:
-    """The cells of a grid are made once, and go with their dataset."""
+    """The cells of a grid are made once a call, and go with its batches."""
 
-    def test_made_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A second call uses the cells and neighbors of the first."""
+    def test_made_once_a_call(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Zones of one grid share cells; extend uses them, a new call makes them."""
         from tecio import _lines
 
         made = []
         mesh = _lines.Mesh
         monkeypatch.setattr(_lines, "Mesh", lambda *a: made.append(1) or mesh(*a))
         ds = _mesh("fe", 3)
+        ds.create_fe_zone(
+            zone_type=ds.zones[0].zone_type,
+            data={"f": np.asarray(ds.zones[0]["f"]) + 1, "c": ds.zones[0]["c"]},
+            node_map=ds.zones[0].node_map,
+            locations={"c": "cell"},
+        )
+        ds.zones[1].share_variables(["x", "y", "z"], ds.zones[0])
+        ds.zones[1].share_connectivity(ds.zones[0])
         starts, ends = _random_lines(5, [0.1] * 3, [0.9] * 3)
-        _batch(ds, starts, ends)
-        _batch(ds, starts, ends)
+        middle = (starts + ends) / 2
+        first = _batch(ds, starts, middle)
         assert len(made) == 1
+        first.extend(ends)
+        assert len(made) == 1
+        _batch(ds, starts, ends)
+        assert len(made) == 2
+
+    @pytest.mark.parametrize("fe", [False, True])
+    def test_moved_in_place(self, fe: bool) -> None:
+        """Coordinates changed in place between calls move the lines' cells."""
+        ds = _mesh("fe" if fe else "ordered", 2)
+        starts, ends = _random_lines(5, [0.1] * 2, [0.9] * 2)
+        before = _batch(ds, starts, ends)
+        x = ds.zones[0]._vars[0]._values
+        x += 10.0
+        after = _batch(ds, starts + [10.0, 0.0], ends + [10.0, 0.0])
+        assert (after.status == "end").all()
+        np.testing.assert_allclose(after.points, before.points + [10.0, 0.0])
 
     def test_released(self) -> None:
-        """The cells go with the dataset, and its arrays with them."""
+        """The cells hold no arrays once the batches are gone.
+
+        Demonstrates:
+        - The dataset's arrays go with it
+        - Coordinates replaced between calls go when the batches are gone
+        """
         ds = _mesh("fe", 3)
-        _batch(ds, *_random_lines(5, [0.1] * 3, [0.9] * 3))
+        batch = _batch(ds, *_random_lines(5, [0.1] * 3, [0.9] * 3))
+        old = weakref.ref(ds.zones[0]._vars[0]._values)
+        for _ in range(3):
+            ds.zones[0]["x"] = np.asarray(ds.zones[0]["x"]) + 0.0
+            _batch(ds, *_random_lines(5, [0.1] * 3, [0.9] * 3))
+        assert old() is not None  # the batch still holds its cells
+        del batch
+        gc.collect()
+        assert old() is None
         grid = weakref.ref(ds.zones[0]._vars[0]._values)
+        _batch(ds, *_random_lines(5, [0.1] * 3, [0.9] * 3))
         del ds
         gc.collect()
         assert grid() is None

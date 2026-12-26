@@ -334,6 +334,7 @@ profiles = next(ds.slice_lines(starts[:10], ends[:10])).to_dataset()
   concave wall: the piece outside has no cell, and NaN cell-centered values.
   `batch.status` tells how each line ended: `"end"`, `"left"` the zones first,
   or `"outside"`, no cell at its start.
+- A start on the face between two zones goes on in the zone ahead of it.
 - A start on a curved wall can be just outside its cell, by rounding or by the
   curve of the face. The line then starts on the wall: its first distance is
   not 0, but a little more.
@@ -343,7 +344,12 @@ profiles = next(ds.slice_lines(starts[:10], ends[:10])).to_dataset()
   wall face, and saves the search. `batch.extend(new_ends)` takes lines on from
   where they ended, from the cell they ended in.
 - `batch=` bounds the memory: about 200 bytes a point found, the values aside.
-  The cells and neighbors of a grid are made once, and kept with the dataset.
+  The cells and neighbors of a grid are made once a call, for all its batches
+  and their `extend`, and go with them: coordinates may change in between.
+- `to_dataset()` keeps the units, reference state, vectors and grid axes of the
+  dataset, and the normalized state of the values; the distance is a new
+  variable, `distance=` names it. A variable normalized in some zones and not
+  in others is an error, as for `slice_line`.
 
 ## Probing points
 
