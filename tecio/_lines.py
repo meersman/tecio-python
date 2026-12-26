@@ -25,8 +25,8 @@ turned, and turned back where that side has a cell again: the cells
 ``slice_line`` takes. A first plane that only touches the cells at a line's
 start, as along the edge of a box turned 45 degrees about it, gives way to other
 planes through the line; so does one that only touches a zone ahead, where the
-line passes through a node of its boundary. A node within the rounding of float64 of a plane is on
-it.
+line passes through a node of its boundary. A node within the rounding of
+float64 of a plane is on it.
 
 Neighbors come from the index in ordered zones and from one pass over the faces of
 other zones, once per grid and call.
