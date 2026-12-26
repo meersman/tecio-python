@@ -137,7 +137,7 @@ COMPRESSIBLE_VARIABLES = ("density", "mach_number")
 # The variables of which two are written, in order of preference within a tier
 TWO_OF_FIVE = ("pressure", "temperature", "density", "stagnation_energy", "mach_number")
 
-# Variable aux items that hold the nondimensional state of a variable
+# Variable aux items that hold the normalized state of a variable
 NONDIM_SCALE = "NondimScale"
 NONDIM_METHOD = "NondimMethod"
 
@@ -479,13 +479,27 @@ class DatasetReference:
             "set_reference_property",
         )
 
-    def nondimensional(self) -> dict[str, tuple[float, str]]:
-        """Return the variables that are nondimensional, with their scale and method.
+    def normalized(self) -> dict[str, tuple[float, str]]:
+        """Return the variables that are normalized, with their scale and method.
 
         The state belongs to the data, so a variable counts only if it is
-        nondimensional in every zone that has data for it.
+        normalized in every zone that has data for it.
         """
         return self._dataset._nondim
+
+    def nondimensional(self) -> dict[str, tuple[float, str]]:
+        """Deprecated name of :meth:`normalized`, to be removed in a future release.
+
+        Returns:
+            What :meth:`normalized` returns.
+        """
+        warnings.warn(
+            "reference.nondimensional() is renamed normalized(); the old name will be "
+            "removed in a future release.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.normalized()
 
     def available(self) -> dict[str, dict[str, str]]:
         """Return the items that are not set, with a one-line description each.
@@ -542,9 +556,7 @@ class DatasetReference:
                 [name, repr(scale), method]
                 for name, (scale, method) in ds._nondim.items()
             ]
-            parts.append(
-                "nondimensional\n" + _table(["variable", "scale", "method"], rows)
-            )
+            parts.append("normalized\n" + _table(["variable", "scale", "method"], rows))
         return "\n\n".join(parts) if parts else "No reference items set."
 
     def _constant_name(self, key: str) -> str:

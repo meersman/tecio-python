@@ -377,11 +377,11 @@ class TestBuild:
         with pytest.raises(ValueError, match="no data of their own"):
             ds.validate(writable=True, format=ext)
 
-        # A variable in two nondimensional states is inconsistent, so not writable
+        # A variable in two normalized states is inconsistent, so not writable
         other = Dataset()
         other.create_ordered_zone(title="a", data={"x": np.arange(3.0)})
         other.create_ordered_zone(title="b", data={"x": np.arange(3.0)})
-        other.nondimensionalize("x", by=2.0)
+        other.normalize("x", by=2.0)
         other.zones[0]["x"] = np.arange(3.0)
         for writable in (False, True):
             found = other.validate(raise_errors=False, writable=writable)
@@ -883,8 +883,8 @@ class TestSharing:
         left.set_grid("x")
         zone = left.zones[0]
         right = Dataset({"x": x, "p": x})
-        right.nondimensionalize("p", by=100.0)
-        with pytest.raises(ValueError, match="nondimensional"):
+        right.normalize("p", by=100.0)
+        with pytest.raises(ValueError, match="normalized"):
             left.merge(right, join="inner")
         assert list(left.variable_names) == ["x", "p", "q"]
         assert left.zones[0] is zone and len(left.zones) == 1
@@ -892,7 +892,7 @@ class TestSharing:
         np.testing.assert_array_equal(zone["q"], x * 2)
         assert left.grid == ("x",)
 
-        right.redimensionalize("p")
+        right.denormalize("p")
         left.merge(right, join="inner")
         assert list(left.variable_names) == ["x", "p"] and len(left.zones) == 2
 

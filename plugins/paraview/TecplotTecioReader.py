@@ -107,8 +107,8 @@ Vector components
     (``Common.VectorVarsAreVelocity``), else ``"Momentum"``.
 
 Options
-    * ``Redimensionalize`` multiplies the variables a solver wrote nondimensional by
-      the scale it gives for them, see :meth:`tecio.Dataset.redimensionalize`.
+    * ``Denormalize`` multiplies the variables a solver wrote normalized by
+      the scale it gives for them, see :meth:`tecio.Dataset.denormalize`.
     * ``CellDataToPointData`` gives cell-centered variables as point data, the average
       of the cells around each point, see :meth:`tecio.Located.as_nodal`.
     * ``ReportValidation`` prints what :meth:`tecio.Dataset.validate` finds wrong with
@@ -909,7 +909,7 @@ class TecplotReader(VTKPythonAlgorithmBase):
         self._v_override: str | None = None
         self._w_override: str | None = None
 
-        self._redimensionalize = False
+        self._denormalize = False
         self._cell_to_point = False
         self._report_validation = False
 
@@ -1095,19 +1095,19 @@ class TecplotReader(VTKPythonAlgorithmBase):
     # -- Options ----------------------------------------------------------------------
 
     @smproperty.xml("""
-        <IntVectorProperty name="Redimensionalize" command="SetRedimensionalize"
+        <IntVectorProperty name="Denormalize" command="SetDenormalize"
                            number_of_elements="1" default_values="0">
           <BooleanDomain name="bool"/>
           <Documentation>
-            Multiply the variables the file holds nondimensional by the scale it
+            Multiply the variables the file holds normalized by the scale it
             gives for them.
           </Documentation>
         </IntVectorProperty>
     """)
-    def SetRedimensionalize(self, value: int) -> None:
-        """Give nondimensional variables in the units of the scale they came with."""
-        if self._redimensionalize != bool(value):
-            self._redimensionalize = bool(value)
+    def SetDenormalize(self, value: int) -> None:
+        """Give normalized variables in the units of the scale they came with."""
+        if self._denormalize != bool(value):
+            self._denormalize = bool(value)
             self._vtk_cache.clear()  # the coordinates may change
             self.Modified()
 
@@ -1600,15 +1600,15 @@ class TecplotReader(VTKPythonAlgorithmBase):
             self._points_key(item, grid, index, coords) in self._vtk_cache
             for index in indices
         )
-        if not cached or self._redimensionalize:
+        if not cached or self._denormalize:
             wanted |= {name for name in coords if name is not None}
         variables = [name for name in self._header.variable_names if name in wanted]
         variables = [name for name in variables if name in names]
 
         sources = [item.reader] if grid is None else [grid.reader, item.reader]
         ds = tecio.Dataset(sources, zones=indices, variables=variables)
-        if self._redimensionalize:
-            ds.redimensionalize()
+        if self._denormalize:
+            ds.denormalize()
         if self._report_validation:
             for problem in ds.validate(raise_errors=False):
                 print(f"[TecplotTecioReader] {item.path}: {problem}")

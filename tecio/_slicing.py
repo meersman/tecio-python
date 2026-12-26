@@ -762,7 +762,7 @@ def _zone(
 
 
 def _state_of(name: str, variables: Sequence[Any]) -> NondimState | None:
-    """Return the nondimensional state the arrays of *variables* share.
+    """Return the normalized state the arrays of *variables* share.
 
     Raises:
         ValueError: If the arrays are in different states.
@@ -770,8 +770,8 @@ def _state_of(name: str, variables: Sequence[Any]) -> NondimState | None:
     found = {get_state(v._values) for v in variables if v._values is not None}
     if len(found) > 1:
         raise ValueError(
-            f"Variable {name!r} is nondimensional in some zones and not in others, "
-            "or by other scales: redimensionalize() it first."
+            f"Variable {name!r} is normalized in some zones and not in others, "
+            "or by other scales: denormalize() it first."
         )
     return found.pop() if found else None
 
@@ -973,7 +973,7 @@ def probe_dataset(
             solution_time=0.0 if static_group else time,
             strand_id=0 if static_group else (strand_id or 1),
         )
-        # The values keep the nondimensional state of the arrays they come from,
+        # The values keep the normalized state of the arrays they come from,
         # the points that of the grid they are given in
         for var in zone._vars:
             if var._values is not None:

@@ -1,4 +1,4 @@
-"""Scales for nondimensionalizing the variables of a dataset."""
+"""Scales for normalizing the variables of a dataset."""
 
 from __future__ import annotations
 
@@ -34,14 +34,14 @@ VELOCITY = ("u", "v", "w")
 # The scale a variable was divided by and how it was chosen
 NondimState = tuple[float, str]
 
-# State of arrays that are nondimensional, by id. The state belongs to the array, so
+# State of arrays that are normalized, by id. The state belongs to the array, so
 # zones, datasets and shallow copies that hold it agree, and an array that replaces
-# it is dimensional. An entry goes when its array does.
+# it is not normalized. An entry goes when its array does.
 _STATES: dict[int, tuple[weakref.ref[Any], NondimState]] = {}
 
 
 def get_state(values: npt.NDArray[Any] | None) -> NondimState | None:
-    """Return the nondimensional state of *values*, ``None`` if dimensional."""
+    """Return the normalized state of *values*, ``None`` if not normalized."""
     if values is None:
         return None
     entry = _STATES.get(id(values))
@@ -51,7 +51,7 @@ def get_state(values: npt.NDArray[Any] | None) -> NondimState | None:
 
 
 def set_state(values: npt.NDArray[Any] | None, state: NondimState | None) -> None:
-    """Make *values* nondimensional with *state*, or dimensional if ``None``."""
+    """Make *values* normalized with *state*, or not normalized if ``None``."""
     if values is None:
         return
     key = id(values)

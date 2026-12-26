@@ -130,7 +130,7 @@ html_extra_path = ["_static/googlec97c014dabffcdf6.html"]
 
 def _standalone_changelog_headings(app, docname, source):
     """Promote release headings only on standalone changelog pages."""
-    if docname.startswith("changelog/v"):
+    if docname.startswith(("changelog/v", "changelog/unreleased")):
         source[0] = re.sub(r"^#(?=#{1,5} )", "", source[0], flags=re.MULTILINE)
 
 

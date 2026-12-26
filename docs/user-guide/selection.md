@@ -54,7 +54,7 @@ A slice is specified in terms of node indices.
   an array share the slice of it, the zone alone cannot know of the others.
 - The title, solution time, strand, auxiliary data and the properties of the zone,
   such as `is_boundary` and its boundary condition, are copied. A slice at another
-  boundary needs them set again. The nondimensional state of the data comes along.
+  boundary needs them set again. The normalized state of the data comes along.
   Ordered zones have no connectivity to cut.
 
 ## Filtering by value
@@ -198,7 +198,7 @@ xt.write("wall_time.szplt")
   the same dimensions or numbers of nodes and cells, the same connectivity in
   the same order (set, for finite-element zones), and each variable passive in
   all of them or none, at one value location, of one shape and in one
-  nondimensional state. Coordinates
+  normalized state. Coordinates
   may change, as on a moving or deforming mesh: what matters is that a node or
   cell index is the same node or cell at every time. Solution times must be
   finite and distinct. {meth}`~tecio.Dataset.time_series` checks the same, for
@@ -345,12 +345,12 @@ A probe of one point scales the dataset by the state there, such as the free
 stream:
 
 ```python
-ds.nondimensionalize(by=ds.probe(x=-10.0, y=0.0, z=0.0))
+ds.normalize(by=ds.probe(x=-10.0, y=0.0, z=0.0))
 ```
 
 Every variable with a value other than zero at the point is divided by it, the
 grid left out and the reference velocity components by the speed. The method
-is recorded as `point`, so {meth}`~tecio.Dataset.redimensionalize` undoes it.
+is recorded as `point`, so {meth}`~tecio.Dataset.denormalize` undoes it.
 A mapping `{name: value}` scales by values given directly.
 
 ## Scope of selection

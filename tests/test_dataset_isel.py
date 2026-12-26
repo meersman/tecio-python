@@ -200,7 +200,7 @@ class TestWhatComesAlong:
         Demonstrates:
         - A slice is a view, so it changes the zone it was cut from
         - ``deep=True`` makes independent contiguous arrays
-        - The nondimensional state, auxiliary data and boundary properties follow
+        - The normalized state, auxiliary data and boundary properties follow
         - Passive variables stay passive
         """
         ds, zone, nodes, _ = _block()
@@ -208,14 +208,14 @@ class TestWhatComesAlong:
         with pytest.warns(tecio.ReferenceWarning):
             zone.set_reference_property(is_boundary=True, boundary_condition="Wall")
         ds.set_passive("c")
-        ds.nondimensionalize("n", by=10.0)
+        ds.normalize("n", by=10.0)
 
         copy = zone.isel(i=slice(0, 4, 2), deep=True)
         assert not np.shares_memory(copy["n"], zone["n"])
         assert copy["n"].flags.c_contiguous
         piece = Dataset()
         piece.add_zone(copy)
-        assert piece.reference.nondimensional() == {"n": (10.0, "value")}
+        assert piece.reference.normalized() == {"n": (10.0, "value")}
         np.testing.assert_allclose(copy["n"], nodes[0:4:2] / 10.0)
 
         view = zone.isel(i=slice(1, 3))

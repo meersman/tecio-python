@@ -407,15 +407,15 @@ class TestZoneTypes:
         np.testing.assert_array_equal(c[(x > 1.0) & (x <= 2.0)], 2.0)
         assert np.isnan(c[x >= 3.0]).all()
 
-    def test_nondimensional(self) -> None:
-        """Slices keep the nondimensional state of the values they come from."""
+    def test_normalized(self) -> None:
+        """Slices keep the normalized state of the values they come from."""
         ds = _cube()
         ds.set_reference_variable(pressure="f")
         ds.set_reference_constant(pressure=2.0)
-        ds.nondimensionalize()
+        ds.normalize()
         for group in ("zone", "all"):
             out = ds.slice(x=0.5, group=group)
-            assert out.reference.nondimensional() == {"f": (2.0, "reference")}
+            assert out.reference.normalized() == {"f": (2.0, "reference")}
 
     def test_cell_values(self) -> None:
         """A cut cell keeps the value of the cell it was cut from.

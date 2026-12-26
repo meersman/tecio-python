@@ -26,9 +26,9 @@
       ~TecplotReader.RequestData
       ~TecplotReader.RequestInformation
       ~TecplotReader.SetCellDataToPointData
+      ~TecplotReader.SetDenormalize
       ~TecplotReader.SetFileName
       ~TecplotReader.SetGridFileName
-      ~TecplotReader.SetRedimensionalize
       ~TecplotReader.SetReportValidation
       ~TecplotReader.SetUArray
       ~TecplotReader.SetVArray

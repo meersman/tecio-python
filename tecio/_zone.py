@@ -3472,7 +3472,7 @@ class Zone:
             A new zone that belongs to no dataset. The title, solution time, strand
             and auxiliary data are copied, as are the boundary properties, which
             are those of the whole zone, set them again for a slice at another
-            boundary. Passive variables stay passive. The nondimensional state of
+            boundary. Passive variables stay passive. The normalized state of
             the data is kept.
 
         Raises:

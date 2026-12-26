@@ -9,7 +9,7 @@ doubles as a reference:
 * Which two of pressure, temperature, density, stagnation energy and Mach number
   a file holds.
 * Boundary properties of zones, units and labels of variables.
-* Nondimensionalizing and redimensionalizing, with the scale kept and written.
+* Normalizing and denormalizing, with the scale kept and written.
 * Writing the grid apart, selecting a part of a dataset, and ``load_tecplot``.
 
 Run directly:
@@ -456,7 +456,7 @@ class TestUnitsAndLabels:
         ds.add_variable("q", 1.0)
         ds.set_reference_variable(pressure="P")
         ds.set_reference_constant(pressure=2.0)
-        ds.nondimensionalize()
+        ds.normalize()
         assert ds.units["P"] == "Pa"
 
         path = output_path(f"units.{ext}")
@@ -493,11 +493,11 @@ class TestUnitsAndLabels:
 
 
 # ======================================================================================
-# Nondimensionalization
+# Normalization
 # ======================================================================================
 
 
-class TestNondimensional:
+class TestNormalized:
     """Divide by a scale, remember it, and undo it."""
 
     def _setup(self) -> Dataset:
@@ -523,6 +523,23 @@ class TestNondimensional:
         ds.set_reference_constant(pressure=100.0, u=3.0, v=4.0)
         return ds
 
+    def test_old_names(self) -> None:
+        """The names of 0.5.3 warn and do the same as the new ones.
+
+        Demonstrates:
+        - nondimensionalize(), redimensionalize() and reference.nondimensional()
+          forward to normalize(), denormalize() and reference.normalized()
+        """
+        ds = self._setup()
+        with pytest.warns(DeprecationWarning, match="normalize"):
+            assert ds.nondimensionalize("p", by=10.0) == ["p"]
+        with pytest.warns(DeprecationWarning, match="normalized"):
+            assert ds.reference.nondimensional() == {"p": (10.0, "value")}
+        with pytest.warns(DeprecationWarning, match="denormalize"):
+            assert ds.redimensionalize() == ["p"]
+        assert ds.reference.normalized() == {}
+        np.testing.assert_allclose(ds.zones[0]["p"], [100.0, 200.0, 300.0])
+
     def test_by_reference(self, ext: str, output_path: Callable) -> None:
         """Scale by the reference constants, and persist the state.
 
@@ -532,43 +549,41 @@ class TestNondimensional:
         - The sources and the sharing between zones are kept, float32 stays float32
         - The scale is stored, shown, written, read back and used to undo it
         - A variable that was scaled cannot be scaled again, nor can an unscaled one
-          be redimensionalized
+          be denormalized
         """
         ds = self._setup()
         a, b = ds.zones
         source_p = a.get_array("p")
         original = source_p.copy()
-        assert ds.nondimensionalize() == ["p", "U", "V"]
-        assert ds.nondimensionalize() == []
+        assert ds.normalize() == ["p", "U", "V"]
+        assert ds.normalize() == []
         np.testing.assert_allclose(a["p"], [1.0, 2.0, 3.0])
         np.testing.assert_allclose(a["U"], np.array([3.0, 6.0, 9.0]) / 5.0)
         np.testing.assert_allclose(b["V"], np.ones(3) / 5.0)
         assert a["p"].dtype == np.float32
         np.testing.assert_array_equal(source_p, original)  # not modified
         assert b.variables["p"].sharing.source is a  # still shared, one new array
-        assert "nondimensional" in repr(ds.reference) and "reference" in repr(
-            ds.reference
-        )
+        assert "normalized" in repr(ds.reference) and "reference" in repr(ds.reference)
 
         with pytest.raises(ValueError, match="already"):
-            ds.nondimensionalize("p")
-        with pytest.raises(ValueError, match="not nondimensional"):
-            ds.redimensionalize("n")
+            ds.normalize("p")
+        with pytest.raises(ValueError, match="not normalized"):
+            ds.denormalize("n")
 
         path = output_path(f"nondim.{ext}")
         ds.write(path)
         back = Dataset(path)
         assert back.reference._dataset._nondim == ds._nondim
         assert "NondimScale" not in dict(back.var_auxdata[1])
-        assert back.redimensionalize() == ["p", "U", "V"]
+        assert back.denormalize() == ["p", "U", "V"]
         np.testing.assert_allclose(back.zones[0]["p"].ravel(), original, rtol=1e-6)
         np.testing.assert_allclose(
             back.zones[0]["U"].ravel(), [3.0, 6.0, 9.0], rtol=1e-12
         )
 
-        assert ds.redimensionalize(["pressure"]) == ["p"]  # by reference keyword
+        assert ds.denormalize(["pressure"]) == ["p"]  # by reference keyword
         np.testing.assert_allclose(a["p"], original, rtol=1e-6)
-        assert ds.nondimensionalize("p", by=50) == ["p"]
+        assert ds.normalize("p", by=50) == ["p"]
 
     def test_statistics_numbers_and_errors(self) -> None:
         """Other scales, dtypes, in-place changes, renames and merges.
@@ -582,30 +597,30 @@ class TestNondimensional:
         ds = self._setup()
         a, b = ds.zones
         ds.units["p"] = "Pa"
-        assert ds.nondimensionalize("n", by="max") == ["n"]
+        assert ds.normalize("n", by="max") == ["n"]
         assert a["n"].dtype == np.float64
         np.testing.assert_allclose(a["n"], [1 / 3, 2 / 3, 1.0])
-        ds.redimensionalize("n")
+        ds.denormalize("n")
 
-        assert ds.nondimensionalize(["U"], by="mean") == ["U"]
+        assert ds.normalize(["U"], by="mean") == ["U"]
         assert ds._nondim["U"] == (pytest.approx(4.0), "mean")
-        ds.redimensionalize()
-        ds.nondimensionalize(["U"], by="median")
+        ds.denormalize()
+        ds.normalize(["U"], by="median")
         assert ds._nondim["U"][0] == pytest.approx(2.5)
-        ds.redimensionalize()
-        ds.nondimensionalize(["U"], by="min")
+        ds.denormalize()
+        ds.normalize(["U"], by="min")
         assert ds._nondim["U"][0] == 2.0
-        ds.redimensionalize()
+        ds.denormalize()
 
         with pytest.raises(ValueError, match="finite and not zero"):
-            ds.nondimensionalize("U", by=0.0)
+            ds.normalize("U", by=0.0)
         with pytest.raises(ValueError, match="no reference constant"):
-            ds.nondimensionalize("n")
+            ds.normalize("n")
         with pytest.raises(TypeError, match="by must be"):
-            ds.nondimensionalize("U", by=True)
+            ds.normalize("U", by=True)
 
         raw = a.get_array("p")
-        ds.nondimensionalize("p", inplace=True)
+        ds.normalize("p", inplace=True)
         assert a.get_array("p") is raw and raw[0] == 1.0  # scaled once, shared
         np.testing.assert_allclose(b["p"], [1.0, 2.0, 3.0])
         ds.rename_variable("p", "P")
@@ -615,84 +630,84 @@ class TestNondimensional:
         other = Dataset({"P": np.arange(3.0)})
         with pytest.raises(ValueError, match="Make them match"):
             ds.merge(other)
-        assert ds.redimensionalize() == ["P"]
+        assert ds.denormalize() == ["P"]
         ds.merge(other, merge_grids=False) if False else None
 
         no_scale = Dataset({"x": np.arange(3.0), "p": np.ones(3)})
         no_scale.set_reference_variable(pressure="p")
-        assert no_scale.nondimensionalize() == []
+        assert no_scale.normalize() == []
         with pytest.raises(ValueError, match="set_reference_constant"):
-            no_scale.nondimensionalize("p")
+            no_scale.normalize("p")
 
     def test_state_belongs_to_the_arrays(self, ext: str, output_path: Callable) -> None:
         """The scale is kept with the arrays, wherever they go.
 
         Demonstrates:
-        - Data that replaces nondimensional data is dimensional
+        - Data that replaces normalized data is dimensional
         - Datasets that share arrays agree, also when they are scaled in place
         - Copies, selections and files carry the state with the data
-        - A variable that is nondimensional in some zones only cannot be scaled
+        - A variable that is normalized in some zones only cannot be scaled
           back or written until the zones agree
         """
         ds = Dataset()
         z = ds.create_ordered_zone(
             title="z", data={"x": np.arange(3.0), "p": np.array([10.0, 20, 30])}
         )
-        ds.nondimensionalize("p", by=10.0)
+        ds.normalize("p", by=10.0)
         np.testing.assert_array_equal(z["p"], [1.0, 2.0, 3.0])
 
-        # Replaced data is dimensional, so there is nothing to scale back
+        # Replaced data is not normalized, so there is nothing to scale back
         z["p"] = np.array([10.0, 20, 30])
-        with pytest.raises(ValueError, match="not nondimensional"):
-            ds.redimensionalize("p")
-        ds.nondimensionalize("p", by=10.0)
+        with pytest.raises(ValueError, match="not normalized"):
+            ds.denormalize("p")
+        ds.normalize("p", by=10.0)
 
         # A shallow copy shares the arrays and so the state, also in place
         other = ds.copy()
-        ds.redimensionalize("p")
-        assert other.reference.nondimensional() == {"p": (10.0, "value")}
-        other.redimensionalize("p")
+        ds.denormalize("p")
+        assert other.reference.normalized() == {"p": (10.0, "value")}
+        other.denormalize("p")
         np.testing.assert_array_equal(other.zones[0]["p"], [10.0, 20, 30])
         shared = ds.copy()
-        ds.nondimensionalize("p", by=5.0, inplace=True)
-        assert shared.reference.nondimensional() == {"p": (5.0, "value")}
+        ds.normalize("p", by=5.0, inplace=True)
+        assert shared.reference.normalized() == {"p": (5.0, "value")}
         np.testing.assert_array_equal(shared.zones[0]["p"], [2.0, 4.0, 6.0])
 
         # Selecting, deep copies and files keep the state
         for part in (ds.select(variables=["p"]), ds.copy(deep=True)):
-            assert part.reference.nondimensional() == {"p": (5.0, "value")}
+            assert part.reference.normalized() == {"p": (5.0, "value")}
         path = output_path(f"state.{ext}")
         ds.write(path)
-        assert Dataset(path).reference.nondimensional() == {"p": (5.0, "value")}
+        assert Dataset(path).reference.normalized() == {"p": (5.0, "value")}
 
         # Zones that disagree
         ds.create_ordered_zone(
             title="y", data={"x": np.arange(3.0), "p": np.array([10.0, 20, 30])}
         )
         with pytest.raises(ValueError, match="not in one state"):
-            ds.redimensionalize("p")
+            ds.denormalize("p")
         with pytest.raises(ValueError, match="not in one state"):
             ds.write(path)
         with pytest.raises(ValueError, match="not in one state"):
             ds.merge(ds.select(zones=[0]), join="outer")
         ds.write(path, zones=["z"])
         ds.write(path, zones=["y"])
-        assert Dataset(path).reference.nondimensional() == {}
+        assert Dataset(path).reference.normalized() == {}
 
     def test_passive_data_has_no_state(self, ext: str, output_path: Callable) -> None:
         """A variable without data in a zone does not disagree with data elsewhere.
 
         Demonstrates:
-        - Merging a nondimensional variable into zones where it is passive, and the
+        - Merging a normalized variable into zones where it is passive, and the
           other way round, adds the zones with their own state
         - The same holds for files, whether the variable is passive in the file or
           in the dataset
-        - Data that is dimensional in one place and nondimensional in another still
+        - Data that is dimensional in one place and normalized in another still
           raises
         """
         x = np.arange(3.0)
         scaled = Dataset({"x": x, "p": np.array([10.0, 20, 30])})
-        scaled.nondimensionalize("p", by=10.0)
+        scaled.normalize("p", by=10.0)
         passive = Dataset({"x": x, "p": x})
         passive.set_passive("p")
 
@@ -702,7 +717,7 @@ class TestNondimensional:
             assert ds.num_zones == 2
         both = scaled.copy()
         both.merge(passive)
-        assert both.reference.nondimensional() == {"p": (10.0, "value")}
+        assert both.reference.normalized() == {"p": (10.0, "value")}
         assert both.validate(raise_errors=False) == []
 
         path = output_path(f"passive.{ext}")
@@ -712,11 +727,11 @@ class TestNondimensional:
         assert files.num_zones == 2
         files_first = Dataset(path)
         files_first.merge(scaled)
-        assert files_first.reference.nondimensional() == {"p": (10.0, "value")}
+        assert files_first.reference.normalized() == {"p": (10.0, "value")}
 
-        dimensional = Dataset({"x": x, "p": np.array([10.0, 20, 30])})
-        with pytest.raises(ValueError, match="nondimensional"):
-            scaled.copy().merge(dimensional)
+        plain = Dataset({"x": x, "p": np.array([10.0, 20, 30])})
+        with pytest.raises(ValueError, match="normalized"):
+            scaled.copy().merge(plain)
 
     def test_statistics_skip_zones_without_values(self) -> None:
         """A zone of missing values does not decide the scale, whatever its place."""
@@ -729,7 +744,7 @@ class TestNondimensional:
             scales = {}
             for method in ("min", "max", "mean", "median"):
                 copy = ds.copy(deep=True)
-                copy.nondimensionalize("p", by=method)
+                copy.normalize("p", by=method)
                 scales[method] = copy._nondim["p"][0]
             assert scales == {"min": 5.0, "max": 7.0, "mean": 6.0, "median": 6.0}
 
