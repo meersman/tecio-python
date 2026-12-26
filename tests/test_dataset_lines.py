@@ -840,9 +840,14 @@ class TestThin:
         for k in range(len(batch)):
             reference = _reference(ds, starts[k], ends[k], ("f",), atol=1e-9)
             assert reference is not None
-            # within the rounding of x, 1.2e-10 at 1e6
+            # within the rounding of x, 1.2e-10 at 1e6: slice_line cuts the cells
+            # where they are, and its points are a few of those off, up to 14 in
+            # 200 random lines
             np.testing.assert_allclose(
-                batch.points[batch.line(k)], reference[0], rtol=0, atol=4e-10
+                batch.points[batch.line(k)],
+                reference[0],
+                rtol=0,
+                atol=32 * np.spacing(x0 + 1.0),
             )
 
     @pytest.mark.parametrize("fe", [False, True])
