@@ -8,9 +8,11 @@
   zone, with a variable `t` of the times. `--group mesh` stacks files that
   write each step as its own strand. Volumes are left out with a warning;
   `--point`, `--line` and `--plane` extract from them at every step instead,
-  repeatable and mixed, one output zone per extraction in the order given. The
-  volume is read a few steps at a time (`--memory`), so files larger than
-  memory can be reduced. A `.plt` output warns that it stores the NaN of points
+  repeatable and mixed, one output zone per extraction in the order given;
+  `--samples N` takes each line at N points, for moving meshes. The volume is
+  read a few steps at a time (`--memory`, about the GiB of values to read at
+  once), so files larger than memory can be reduced. The output is written to a
+  temporary file first, so an error leaves an existing output as it was. A `.plt` output warns that it stores the NaN of points
   outside the zones as 0.
 
 - **`Dataset.slice_lines`** follows many straight lines through the zones at
@@ -31,6 +33,8 @@
 - **Normals toward a volume.** `Zone.normals(toward=volume)` turns each normal
   of a surface or curve into the volume cell at it, whose nodes include all of
   the cell's, so walls point into the flow whatever the order of their nodes.
+  The volume zones must have cells of one dimension more; cells stored with
+  repeated nodes, such as prisms as bricks, are matched by their distinct nodes.
 
 ### Changed
 

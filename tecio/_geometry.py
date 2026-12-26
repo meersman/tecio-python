@@ -424,9 +424,10 @@ def toward(
 
     The nodes of each cell of *zone* are matched to nodes of a volume at the same
     place, within a millionth of the zone's shortest edge or the rounding of the
-    coordinates as stored; the volume cell that holds them all decides the sign, the vector
-    pointing from the cell's center toward that cell's. A cell inside a volume, between
-    two of its cells, turns toward the first.
+    coordinates as stored; the volume cell that holds them all decides the sign, the
+    vector pointing from the cell's center toward that cell's, the mean of its
+    distinct nodes. A cell inside a volume, between two of its cells, turns toward
+    the first.
 
     Returns:
         The vectors, and a mask of the cells no volume cell was found at, which are
@@ -456,6 +457,10 @@ def toward(
         distance, match = KDTree(q).query(p)
         found = distance <= tol
         vol_cells, vol_nodes = _pairs(volume)
+        # A node repeated in a cell (a triangle stored as a quadrilateral, a prism
+        # as a brick) counts once, in the match and in the cell's center
+        pair = np.unique(vol_cells.astype(np.int64) * volume.num_nodes + vol_nodes)
+        vol_cells, vol_nodes = np.divmod(pair, volume.num_nodes)
         incidence = sparse.csr_array(
             (np.ones(len(vol_cells)), (vol_nodes, vol_cells)),
             shape=(volume.num_nodes, volume.num_elements),

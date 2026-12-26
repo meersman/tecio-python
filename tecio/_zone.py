@@ -2180,8 +2180,10 @@ class Zone:
             Vector: Located arrays, a zero normal where the area is zero.
 
         Raises:
-            ValueError: If the zone is not such a surface or curve, has no grid, or a
-                curve's grid has other than two coordinates.
+            ValueError: If the zone is not such a surface or curve, has no grid, a
+                curve's grid has other than two coordinates, or a zone of *toward*
+                has cells of another dimension than one more than this zone's.
+            TypeError: If *toward* holds other than zones.
 
         Example:
             >>> n = zone.normals()
@@ -2196,6 +2198,16 @@ class Zone:
         cell = area_vectors(self)
         if toward is not None:
             volumes = [toward] if isinstance(toward, Zone) else list(toward)
+            for volume in volumes:
+                if not isinstance(volume, Zone):
+                    raise TypeError(f"toward takes zones, not {type(volume).__name__}.")
+                if volume.cell_dimension != self.cell_dimension + 1:
+                    raise ValueError(
+                        f"toward: zone {volume._title!r} has "
+                        f"{volume.cell_dimension}-D cells; the normals of the "
+                        f"{self.cell_dimension}-D cells of zone {self._title!r} "
+                        f"turn into zones of {self.cell_dimension + 1}-D cells."
+                    )
             cell, missing = turn_toward(self, cell, volumes)
             if missing.any():
                 warnings.warn(

@@ -123,7 +123,8 @@ around a body. With `area=True` they are as long as the segments.
 
 The node order may make normals point into the body, and differ from zone to
 zone. `toward=` turns each one into the cell of a volume at it, matching the
-nodes by their coordinates:
+nodes by their coordinates. The zones given must have cells of one dimension
+more, volumes for a surface and 2-D zones for a curve:
 
 ```python
 n = wall.normals("nodal", toward=ds.zones["fluid"])  # into the flow

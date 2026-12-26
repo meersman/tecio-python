@@ -1698,6 +1698,86 @@ class TestNormalsToward:
             n = below.normals(toward=volume)
         np.testing.assert_array_equal(n["Y"], -1.0)
 
+    def test_degenerate_cells(self) -> None:
+        """A volume of repeated nodes, a triangle as a quadrilateral, a prism and a
+        tetrahedron as bricks, still holds the faces at them.
+
+        Demonstrates:
+        - The edge through the repeated node of the triangle turns into it
+        - The faces of a prism and a tetrahedron through their repeated nodes turn
+          into them
+        """
+        ds = Dataset()
+        tri = ds.create_fe_zone(
+            zone_type="FEQUADRILATERAL",
+            title="triangle",
+            data={"x": np.array([0.0, 1, 0]), "y": np.array([0.0, 0, 1])},
+            node_map=[[0, 1, 2, 2]],
+        )
+        edge = ds.create_fe_zone(
+            zone_type="FELINESEG",
+            title="edge",
+            data={"x": np.array([0.0, 1]), "y": np.array([1.0, 0])},
+            node_map=[[0, 1]],
+        )
+        ds.set_grid("x", "y")
+        n = edge.normals(toward=tri).stack()
+        assert n[0, :2] @ [-1.0, -1.0] > 0  # toward the triangle's center
+        ds = Dataset()
+        # Prism: triangle (0, 1, 2) at z = 0 and (3, 4, 5) at z = 1
+        xyz = np.array([
+            [0, 0, 0],
+            [1, 0, 0],
+            [0, 1, 0],
+            [0, 0, 1],
+            [1, 0, 1],
+            [0, 1, 1],
+        ])
+        prism = ds.create_fe_zone(
+            zone_type="FEBRICK",
+            title="prism",
+            data=dict(zip("xyz", xyz.T.astype(float), strict=True)),
+            node_map=[[0, 1, 2, 2, 3, 4, 5, 5]],
+        )
+        tet_xyz = xyz[:4].astype(float) + [5.0, 0, 0]
+        tet = ds.create_fe_zone(
+            zone_type="FEBRICK",
+            title="tet",
+            data=dict(zip("xyz", tet_xyz.T, strict=True)),
+            node_map=[[0, 1, 2, 2, 3, 3, 3, 3]],
+        )
+        slanted = ds.create_fe_zone(  # the prism's face x + y = 1, outward
+            zone_type="FEQUADRILATERAL",
+            title="slanted",
+            data=dict(zip("xyz", xyz[[1, 2, 5, 4]].T.astype(float), strict=True)),
+            node_map=[[0, 1, 2, 3]],
+        )
+        lid = ds.create_fe_zone(  # the tetrahedron's face x + y + z = 1
+            zone_type="FETRIANGLE",
+            title="lid",
+            data=dict(zip("xyz", tet_xyz[[1, 2, 3]].T, strict=True)),
+            node_map=[[0, 1, 2]],
+        )
+        ds.set_grid("x", "y", "z")
+        for face, volume in ((slanted, prism), (lid, tet)):
+            for flip in (False, True):
+                if flip:
+                    face.node_map[:] = face.node_map[:, ::-1]
+                n = face.normals(toward=volume).stack()
+                assert n[0] @ [1.0, 1.0, 0.0] < 0, face.title
+
+    def test_toward_dimension(self) -> None:
+        """The zones *toward* must have cells of one dimension more."""
+        ds, volume = self._flow_2d()
+        x = np.linspace(0, 2, 5)
+        wall = ds.create_ordered_zone(title="wall", data={"x": x, "y": 0 * x})
+        with pytest.raises(ValueError, match="1-D cells"):
+            wall.normals(toward=wall)
+        with pytest.raises(ValueError, match="'wall' has 1-D cells"):
+            wall.normals(toward=[volume, wall])
+        with pytest.raises(TypeError, match="takes zones"):
+            wall.normals(toward=["volume"])  # type: ignore[list-item]
+
     def test_float32_wall_layer(self) -> None:
         """Nodes match within the rounding of single precision, not the layer.
 
