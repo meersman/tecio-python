@@ -37,6 +37,19 @@ See {doc}`../user-guide/selection`.
    Criterion
 ```
 
+## Lines
+
+Many lines at once, see {doc}`../user-guide/selection`.
+
+```{eval-rst}
+.. currentmodule:: tecio
+
+.. autosummary::
+   :toctree: dataset
+
+   LineBatch
+```
+
 ## Vectors and tensors
 
 See {doc}`../user-guide/vectors`.
