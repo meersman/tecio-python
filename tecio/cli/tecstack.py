@@ -25,9 +25,9 @@ are transient, all blocks of a time together.
   zones its values are NaN. A ``.plt`` file stores NaN as 0, with a warning: write
   ``.szplt`` or ``.dat`` to keep it.
 * A line gives the points where it crosses the cell faces
-  (:meth:`tecio.Dataset.slice_line`), or with a third value ``N``, ``N`` points
-  evenly along it, probed. A moving mesh can change the crossings between steps,
-  which cannot be stacked: give ``N`` then.
+  (:meth:`tecio.Dataset.slice_line`), or with ``--samples N``, ``N`` points evenly
+  along it, probed. A moving mesh can change the crossings between steps, which
+  cannot be stacked: give ``--samples`` then.
 * A plane is a slice (:meth:`tecio.Dataset.slice`), all blocks joined into one zone.
 
 :Usage:
@@ -35,7 +35,7 @@ are transient, all blocks of a time together.
 .. code:: bash
 
     tecstack [-h] [--group {strand,mesh,all}] [--axis {i,j,k}] [--name NAME]
-             [--point X,Y[,Z]] [--line X0,Y0[,Z0] X1,Y1[,Z1] [N]]
+             [--point X,Y[,Z]] [--line X0,Y0[,Z0] X1,Y1[,Z1]] [--samples N]
              [--plane {x|y|z}=VALUE | A,B,C[,D]] [-v NAMES] [--memory GIB]
              [-o PATH] [-f] PATH
 
@@ -58,22 +58,28 @@ are transient, all blocks of a time together.
     ``--point X,Y[,Z]``
         Extract the values at a point, one coordinate per grid variable. Repeatable.
 
-    ``--line X0,Y0[,Z0] X1,Y1[,Z1] [N]``
-        Extract the straight line between two points, at the cell faces it crosses,
-        or at ``N`` points evenly along it. Repeatable.
+    ``--line X0,Y0[,Z0] X1,Y1[,Z1]``
+        Extract the straight line between two points, at the cell faces it crosses.
+        Repeatable.
+
+    ``--samples N``
+        Extract every ``--line`` at ``N`` points evenly along it instead, 2 or more.
 
     ``--plane {x|y|z}=VALUE``, ``--plane A,B,C[,D]``
         Extract the plane where the first (``x``), second (``y``) or third (``z``)
         grid variable has a value, or the plane ``A x + B y + C z + D = 0`` (in a 2-D
-        grid, ``A,B,D`` gives a line). Repeatable.
+        grid, ``A,B,D`` gives a line). ``D`` may be left out for 0. Repeatable.
 
     ``-v NAMES``, ``--variables NAMES``
         Comma-separated variables to keep, names or 0-based indices. The grid is
         always kept. Defaults to all.
 
     ``--memory GIB``
-        Memory for the volume data read at a time, in GiB, which sets how many time
-        steps are extracted together. Defaults to 2.
+        About how much volume data, in GiB, to read at a time, which sets how many
+        time steps are extracted together. It counts the values of the variables
+        read, not the connectivity, the extractions nor what the reader library
+        holds, so the process takes more; at least one step is read at a time.
+        Defaults to 2.
 
     ``-o PATH``, ``--output PATH``
         Output file path; the extension sets the format (``.szplt``, ``.plt`` or
@@ -85,7 +91,9 @@ are transient, all blocks of a time together.
 :Returns:
     A new Tecplot file of the stacked zones. Exit code ``0`` on success and ``1`` if
     the file cannot be read, nothing can be stacked, a series does not match from step
-    to step, or the output file exists and ``--force`` is not set.
+    to step, or the output file exists and ``--force`` is not set. The output is
+    written to a temporary file first: on an error, an existing output file is left
+    as it was.
 
 Examples:
     Stack every strand of a transient wall::
@@ -102,7 +110,7 @@ Examples:
 
     A line of 200 points through a moving mesh::
 
-        $ tecstack --line 0,0,0 1,0,0 200 flow.szplt
+        $ tecstack --line 0,0,0 1,0,0 --samples 200 flow.szplt
 
     Call directly from a Python session::
 
@@ -167,19 +175,14 @@ class _Extraction:
                 )
         if self.axis and "xyz".index(self.axis) >= dimension:
             raise ValueError(f"--plane {self.text}: the grid has {dimension} axes.")
-        if (
-            not self.axis
-            and self.plane
-            and len(self.plane)
-            not in (
-                dimension,
-                dimension + 1,
-            )
-        ):
-            raise ValueError(
-                f"--plane {self.text}: give {dimension} or {dimension + 1} "
-                "coefficients."
-            )
+        if not self.axis and self.plane:
+            if len(self.plane) not in (dimension, dimension + 1):
+                raise ValueError(
+                    f"--plane {self.text}: give {dimension} or {dimension + 1} "
+                    "coefficients."
+                )
+            if not any(self.plane[:dimension]):
+                raise ValueError(f"--plane {self.text}: the normal is zero.")
 
     def extract(self, ds: Dataset, zones: list[int]) -> Dataset:
         """Return the extraction from *zones* of *ds*, a zone per time."""
@@ -238,21 +241,6 @@ class _Extract(argparse.Action):
         if kind == "point":
             return _Extraction("point", text, point=_numbers(values[0], "--point"))
         if kind == "line":
-            if len(values) not in (2, 3):
-                raise argparse.ArgumentTypeError(
-                    f"--line {text!r}: give a start, an end and maybe a number of "
-                    "points."
-                )
-            samples = 0
-            if len(values) == 3:
-                try:
-                    samples = int(values[2])
-                except ValueError:
-                    samples = 0
-                if samples < 2:
-                    raise argparse.ArgumentTypeError(
-                        f"--line {text!r}: the number of points must be 2 or more."
-                    )
             start, end = _numbers(values[0], "--line"), _numbers(values[1], "--line")
             if len(start) != len(end):
                 raise argparse.ArgumentTypeError(
@@ -260,7 +248,7 @@ class _Extract(argparse.Action):
                 )
             if start == end:
                 raise argparse.ArgumentTypeError(f"--line {text!r}: the ends are one.")
-            return _Extraction("line", text, point=start, end=end, samples=samples)
+            return _Extraction("line", text, point=start, end=end)
         spec = values[0].replace(" ", "")
         if "=" in spec:
             axis, _, value = spec.partition("=")
@@ -270,11 +258,14 @@ class _Extract(argparse.Action):
                     f"--plane {text!r}: name the axis x, y or z (the first, second "
                     "or third grid variable)."
                 )
-            return _Extraction(
-                "plane", text, axis=axis, plane=_numbers(value, "--plane")[:1]
-            )
+            number = _numbers(value, "--plane")
+            if len(number) != 1:
+                raise argparse.ArgumentTypeError(
+                    f"--plane {text!r}: give one value after {axis}=."
+                )
+            return _Extraction("plane", text, axis=axis, plane=number)
         plane = _numbers(spec, "--plane")
-        if not any(plane[:-1]) or len(plane) < 2:
+        if len(plane) < 2 or not any(plane):
             raise argparse.ArgumentTypeError(f"--plane {text!r}: no normal.")
         return _Extraction("plane", text, plane=plane)
 
@@ -284,7 +275,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         prog="tecstack",
         usage=(
             "%(prog)s [-h] [--group {strand,mesh,all}] [--axis {i,j,k}]\n"
-            "       [--name NAME] [--point X,Y[,Z]] [--line P0 P1 [N]]\n"
+            "       [--name NAME] [--point X,Y[,Z]] [--line P0 P1] [--samples N]\n"
             "       [--plane {x|y|z}=VALUE | A,B,C[,D]] [-v NAMES]\n"
             "       [--memory GIB] [-o PATH] [-f] filename"
         ),
@@ -302,7 +293,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "  Histories of a point and of a plane, two zones\n"
             "    $ tecstack --point 0.4,0.07,0 --plane z=0 <file>\n"
             "  A line of 200 points\n"
-            "    $ tecstack --line 0,0,0 1,0,0 200 <file>\n"
+            "    $ tecstack --line 0,0,0 1,0,0 --samples 200 <file>\n"
         ),
         formatter_class=lambda prog: argparse.RawDescriptionHelpFormatter(
             prog, width=70, max_help_position=24
@@ -333,10 +324,16 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--line",
         action=_Extract,
-        nargs="+",
-        metavar="P",
-        help="Extract the line X0,Y0[,Z0] X1,Y1[,Z1], at N points if given. "
-        "Repeatable.",
+        nargs=2,
+        metavar=("P0", "P1"),
+        help="Extract the line X0,Y0[,Z0] X1,Y1[,Z1]. Repeatable.",
+    )
+    parser.add_argument(
+        "--samples",
+        type=int,
+        default=0,
+        metavar="N",
+        help="Extract each line at N points evenly along it.",
     )
     parser.add_argument(
         "--plane",
@@ -356,7 +353,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=float,
         default=2.0,
         metavar="GIB",
-        help="Volume data read at a time, in GiB (default: 2).",
+        help="About how much volume data to read at a time, in GiB (default: 2).",
     )
     parser.add_argument(
         "-o", "--output", default=None, metavar="PATH", help="Output file path."
@@ -368,6 +365,14 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if not args.memory > 0:
         parser.error("--memory must be positive.")
+    if args.samples:
+        if args.samples < 2:
+            parser.error("--samples must be 2 or more.")
+        lines = [e for e in args.extractions if e.kind == "line"]
+        if not lines:
+            parser.error("--samples is for --line.")
+        for item in lines:
+            item.samples = args.samples
     return args
 
 
@@ -380,7 +385,14 @@ def _cell_dimension(zone: Any) -> int:
     return _CELL_DIMENSION[zone.zone_type]
 
 
-def _variables(spec: str | None, names: list[str], grid: Sequence[str]) -> list[str]:
+def _grid(ds: Dataset) -> dict[str, str]:
+    """Return the grid variables of *ds* by axis keyword: ``{"x": "x", "z": "z"}``."""
+    return {
+        "xyz"[axis]: name for axis, name in zip(ds._grid_axes(), ds.grid, strict=True)
+    }
+
+
+def _variables(spec: str | None, names: list[str], grid: dict[str, str]) -> list[str]:
     """Return the variables to read: those named, and the grid.
 
     Raises:
@@ -402,12 +414,12 @@ def _variables(spec: str | None, names: list[str], grid: Sequence[str]) -> list[
         if not match:
             raise ValueError(f"variable {item!r} not found. Available: {names}")
         picked.append(match[0])
-    keep = set(picked) | set(grid)
+    keep = set(picked) | set(grid.values())
     return [n for n in names if n in keep]
 
 
 def _stack_zones(
-    reader: Any, args: argparse.Namespace, grid: Sequence[str], names: list[str]
+    reader: Any, args: argparse.Namespace, grid: dict[str, str], names: list[str]
 ) -> Dataset:
     """Return the transient zones that are not volumes, stacked.
 
@@ -430,7 +442,7 @@ def _stack_zones(
         )
     ds = Dataset(reader, zones=zones, variables=names)
     if grid:
-        ds.set_grid(*grid)
+        ds.set_grid(**grid)
     try:
         return ds.stack_time(name=args.name, axis=args.axis, group=args.group)
     except ValueError as exc:
@@ -455,7 +467,7 @@ def _batches(reader: Any, zones: list[int], names: list[str], budget: float):
 
 
 def _extract(
-    reader: Any, args: argparse.Namespace, grid: Sequence[str], names: list[str]
+    reader: Any, args: argparse.Namespace, grid: dict[str, str], names: list[str]
 ) -> Dataset:
     """Return each extraction from the volume zones, stacked, a zone each.
 
@@ -483,7 +495,7 @@ def _extract(
     found: list[Dataset] = [Dataset() for _ in args.extractions]
     for zones in _batches(reader, volumes, names, args.memory * _GIB):
         ds = Dataset(reader, zones=zones, variables=names)
-        ds.set_grid(*grid)
+        ds.set_grid(**grid)
         picked = list(range(len(ds.zones)))
         for item, into in zip(args.extractions, found, strict=True):
             part = item.extract(ds, picked)
@@ -500,7 +512,7 @@ def _extract(
             raise ValueError(f"{item.title}: {exc}") from exc
         stacked.zones[0].title = item.title
         out.merge(stacked)
-    out.set_grid(*grid)
+    out.set_grid(**grid)
     return out
 
 
@@ -568,7 +580,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     try:
         with tecio_open(str(src), "r") as reader:
-            grid = Dataset(reader, zones=[]).grid
+            grid = _grid(Dataset(reader, zones=[]))
             names = _variables(args.variables, list(reader.variable_names), grid)
             if args.extractions:
                 out = _extract(reader, args, grid, names)
@@ -578,7 +590,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         out.write(dst)
     except Exception as exc:  # noqa: BLE001
         print(f"Error: {exc}", file=sys.stderr)
-        dst.unlink(missing_ok=True)
         return 1
     print(f"Done. {len(out.zones)} zone(s) written to: {dst}")
     return 0

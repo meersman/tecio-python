@@ -4794,8 +4794,8 @@ class TestTecstack:
             *("--plane", "z=0.5"),
             *("--point", "1.5,0.5,0.25"),
             *("--line", "0.1,0.5,0.5", "1.9,0.5,0.5"),
-            *("--line", "0.1,0.5,0.5", "1.9,0.5,0.5", "11"),
             *("--plane", "1,0,0,-0.6"),
+            *("--plane", "0,0,1"),
         ]
         assert tecstack([*args, "-o", str(dst), str(src)]) == 0
         zones = self._zones(dst)
@@ -4803,11 +4803,12 @@ class TestTecstack:
             "plane z=0.5",
             "point 1.5,0.5,0.25",
             "line 0.1,0.5,0.5 1.9,0.5,0.5",
-            "line 0.1,0.5,0.5 1.9,0.5,0.5 11",
             "plane 1,0,0,-0.6",
+            "plane 0,0,1",
         ]
         assert zones[1].dimensions == (4, 1, 1)
-        assert zones[3].dimensions == (11, 4, 1)
+        assert zones[2].dimensions[1:] == (4, 1)
+        np.testing.assert_array_equal(zones[4]["z"], 0.0)  # no D: the plane z = 0
         assert zones[0].num_nodes == 9 * 4 * 4  # both blocks, the x = 1 face once
         for zone in zones:
             assert zone.strand_id == 0
@@ -4841,13 +4842,14 @@ class TestTecstack:
         line = ["--line", "0.1,0.5,0.5", "1.9,0.5,0.5"]
         assert tecstack([*line, "-o", str(tmp_path / "a.szplt"), str(src)]) == 1
         assert "line 0.1,0.5,0.5 1.9,0.5,0.5" in capsys.readouterr().err
-        assert tecstack([*line, "6", "-o", str(tmp_path / "b.szplt"), str(src)]) == 0
+        line += ["--samples", "6"]
+        assert tecstack([*line, "-o", str(tmp_path / "b.szplt"), str(src)]) == 0
         assert "NaN" not in capsys.readouterr().err
         (zone,) = self._zones(tmp_path / "b.szplt")
         p = np.asarray(zone["p"])
         assert np.isnan(p[-1, 0]) and np.isfinite(p[-1, -1])  # outside at first
         self._exact(zone)
-        assert tecstack([*line, "6", "-o", str(tmp_path / "c.plt"), str(src)]) == 0
+        assert tecstack([*line, "-o", str(tmp_path / "c.plt"), str(src)]) == 0
         assert "5 value(s) are NaN" in capsys.readouterr().err
 
     def test_variables(self, tmp_path: Path) -> None:
@@ -4867,10 +4869,12 @@ class TestTecstack:
         "bad",
         [
             ["--line", "0,0,0"],
-            ["--line", "0,0,0", "1,1,1", "1"],
+            ["--line", "0,0,0", "1,1,1", "--samples", "1"],
+            ["--point", "0,0,0", "--samples", "5"],
             ["--line", "0,0,0", "0,0,0"],
             ["--plane", "w=1"],
-            ["--plane", "0,0,0,1"],
+            ["--plane", "x=1,2"],
+            ["--plane", "0,0,0"],
             ["--point", "a,b,c"],
             ["--memory", "0", "--point", "0,0,0"],
         ],
@@ -4881,14 +4885,59 @@ class TestTecstack:
             tecstack([*bad, str(tmp_path / "none.plt")])
 
     def test_coordinates_fit_grid(self, tmp_path: Path, capsys) -> None:
-        """A point of two coordinates in a 3-D grid is an error."""
+        """Points and planes are checked against the grid's dimension."""
         src = tmp_path / "flow.plt"
         _write_volume(src)
+        for bad, text in [
+            ("--point=0.5,0.5", "give 3 coordinates"),
+            ("--plane=1,0", "give 3 or 4 coefficients"),
+            ("--plane=0,0,0,1", "the normal is zero"),
+        ]:
+            assert tecstack([bad, "-o", str(tmp_path / "o.plt"), str(src)]) == 1
+            assert text in capsys.readouterr().err
+
+    def test_line_before_input(self, tmp_path: Path) -> None:
+        """--line takes two points, so the input may follow it, as documented."""
+        src = tmp_path / "flow.plt"
+        _write_volume(src)
+        line = ["--line", "0.1,0.5,0.5", "1.9,0.5,0.5"]
+        assert tecstack(["-o", str(tmp_path / "a.plt"), *line, str(src)]) == 0
         assert (
-            tecstack(["--point", "0.5,0.5", "-o", str(tmp_path / "o.plt"), str(src)])
-            == 1
+            tecstack(["-o", str(tmp_path / "b.plt"), *line, "--samples", "7", str(src)])
+            == 0
         )
-        assert "give 3 coordinates" in capsys.readouterr().err
+        (zone,) = self._zones(tmp_path / "b.plt")
+        assert zone.dimensions == (7, 4, 1)
+        self._exact(zone)
+
+    def test_grid_axes_kept(self, tmp_path: Path) -> None:
+        """A grid of x and z keeps z the third axis, stacked or extracted."""
+        src = tmp_path / "xz.plt"
+        ds = tecio.Dataset()
+        x, z = np.meshgrid(np.linspace(0, 2, 5), np.linspace(0, 1, 3), indexing="ij")
+        for t in _STEPS:
+            ds.create_ordered_zone(
+                data={"x": x, "z": z, "p": x + z + t}, solution_time=t, strand_id=1
+            )
+        ds.set_grid(x="x", z="z")
+        ds.write(src)
+        for n, extra in enumerate([[], ["--point", "0.5,0.5"]]):
+            dst = tmp_path / f"out{n}.plt"
+            assert tecstack([*extra, "-o", str(dst), str(src)]) == 0
+            out = tecio.Dataset(str(dst))
+            assert out.grid == ("x", "z")
+            assert out._grid_axes() == (0, 2)
+
+    def test_failure_keeps_output(self, tmp_path: Path) -> None:
+        """An error with --force leaves an existing output file as it was."""
+        src, dst = tmp_path / "wall.plt", tmp_path / "out.plt"
+        _write_wall(src, strand_per_step=False)
+        dst.write_bytes(b"results")
+        assert tecstack(["-v", "nonexistent", "-f", "-o", str(dst), str(src)]) == 1
+        assert dst.read_bytes() == b"results"
+        assert tecstack(["--group", "strand", "-f", "-o", str(dst), str(src)]) == 0
+        assert dst.read_bytes() != b"results"
+        assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".")] == []
 
     def test_no_output_over_input(self, tmp_path: Path) -> None:
         """The output may not be the input, nor an existing file without -f."""
