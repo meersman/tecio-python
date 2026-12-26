@@ -45,6 +45,7 @@ See {doc}`../installation` to install the tools with pip or pipx.
 
    tecextract
    tecslice
+   tecstack
    tecmerge
    tecscale
    tecfix

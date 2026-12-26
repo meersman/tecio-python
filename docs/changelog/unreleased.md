@@ -1,5 +1,43 @@
 ## [Unreleased]
 
+### Added
+
+- **`tecstack`**, a command-line tool that stacks the time steps of a transient
+  file into zones with time as their last dimension, as
+  `Dataset.stack_time` does: an I x J wall over T steps becomes an I x J x T
+  zone, with a variable `t` of the times. `--group mesh` stacks files that
+  write each step as its own strand. Volumes are left out with a warning;
+  `--point`, `--line` and `--plane` extract from them at every step instead,
+  repeatable and mixed, one output zone per extraction in the order given;
+  `--samples N` takes each line at N points, for moving meshes. The volume is
+  read a few steps at a time (`--memory`, about the GiB of values to read at
+  once), so files larger than memory can be reduced. The output is written to a
+  temporary file first, so an error leaves an existing output as it was. A `.plt` output warns that it stores the NaN of points
+  outside the zones as 0.
+
+- **`Dataset.slice_lines`** follows many straight lines through the zones at
+  once, stepping from each cell to the one behind the face a line leaves by, so
+  the cost grows with the cells crossed rather than with the zones. The points
+  and values are those of `Dataset.slice_line`, in ordered, classic, FEMIXED,
+  polygon and polyhedron zones; lines go on into other zones and back in
+  around concave walls. Lines come in batches (`LineBatch`): flat arrays of
+  points, distances and values with offsets per line, how each line ended,
+  `extend()` to take the lines on from where they ended, and `to_dataset()`
+  for a zone per line, with the metadata and normalized state of the dataset.
+  3,507 wall-normal lines through a 3529 x 525 zone take
+  3 s, where probing their points took 21.5 s.
+
+- **Normals of curves.** `Zone.normals` gives the normals of FELINESEG
+  zones, FEMIXED zones of segments and ORDERED zones of one dimension in a grid
+  of two coordinates, such as the wall of a 2-D flow: the tangent turned by 90
+  degrees in the grid's plane, per cell, or per node weighted by length.
+- **Normals toward a volume.** `Zone.normals(toward=volume)` turns each normal
+  of a surface or curve into the volume cell at it, whose nodes include all of
+  the cell's, so walls point into the flow whatever the order of their nodes.
+  The volume zones must have cells of one dimension more; cells stored with
+  repeated nodes, such as prisms as bricks, are matched by their distinct nodes,
+  and volumes joined without merging their nodes by every node at a place.
+
 ### Changed
 
 - **`Dataset.nondimensionalize` is renamed `Dataset.normalize`**, and
@@ -16,6 +54,10 @@
 
 ### Fixed
 
+- **Memory of probes.** `Dataset.probe` locates the points 32,768 at a time:
+  the pairs of points and boxes of cells of all points at once took memory in
+  proportion to the points, 16.7 GiB for a million points in a stretched
+  ordered zone. A million points in a 3529 x 525 zone now take 0.4 GiB.
 - **ASCII zones without a data packing are read point by point**, as Tecplot
   360 reads them. A `.dat` zone header with none of `DATAPACKING`, `F` and
   `ZONETYPE`, such as a bare `ZONE T="..."` or one with only `I=`, is of the

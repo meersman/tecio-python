@@ -56,6 +56,7 @@ from tecio.cli.tecmerge import main as tecmerge
 from tecio.cli.teconvert import main as teconvert
 from tecio.cli.tecscale import main as tecscale
 from tecio.cli.tecslice import main as tecslice
+from tecio.cli.tecstack import main as tecstack
 from tecio.cli.tecstats import main as tecstats
 from tecio.cli.tectable import main as tectable
 
@@ -4656,3 +4657,311 @@ def test_teconvert_dat_keeps_double(tmp_path: Path) -> None:
         p = reader.zones[0].variables[1]
         assert p.data_type is DataType.DOUBLE
         np.testing.assert_array_equal(p.values.ravel(), [0.1, 1 / 3, 7])
+
+
+# ======================================================================================
+# tecstack
+# ======================================================================================
+
+_STEPS = (0.0, 1.0, 2.0, 3.0)
+
+
+def _field(x: np.ndarray, y: np.ndarray, z: np.ndarray, t: float) -> np.ndarray:
+    """Return a field linear in space at each time, which slices reproduce exactly."""
+    return x + 2.0 * y + 3.0 * z + 10.0 * t
+
+
+def _write_volume(path: Path, *, wall: bool = False, moving: bool = False) -> None:
+    """Write two transient blocks, x 0 to 1 and 1 to 2, their grid shared over time.
+
+    With *wall*, a transient I x J surface at z = 0 too; with *moving*, one block
+    whose length grows with time instead.
+    """
+    ds = tecio.Dataset()
+    blocks = [(0.0, 1.0)] if moving else [(0.0, 1.0), (1.0, 2.0)]
+    for t in _STEPS:
+        for b, (x0, x1) in enumerate(blocks):
+            stretch = 1.0 + 0.5 * t if moving else 1.0
+            x, y, z = np.meshgrid(
+                np.linspace(x0, x1 * stretch, 5),
+                np.linspace(0.0, 1.0, 4),
+                np.linspace(0.0, 1.0, 3),
+                indexing="ij",
+            )
+            zone = ds.create_ordered_zone(
+                title=f"block {b} t={t:g}",
+                data={"x": x, "y": y, "z": z, "p": _field(x, y, z, t)},
+                solution_time=t,
+                strand_id=b + 1,
+            )
+            first = ds.zones[b]
+            if t and not moving:
+                zone.share_variables(["x", "y", "z"], first)
+        if wall:
+            x, y = np.meshgrid(
+                np.linspace(0, 2, 6), np.linspace(0, 1, 4), indexing="ij"
+            )
+            ds.create_ordered_zone(
+                title=f"wall t={t:g}",
+                data={"x": x, "y": y, "z": np.zeros_like(x), "p": _field(x, y, 0, t)},
+                solution_time=t,
+                strand_id=9,
+            )
+    ds.set_grid("x", "y", "z")
+    ds.write(path)
+
+
+def _write_wall(path: Path, *, strand_per_step: bool) -> None:
+    """Write a transient 6 x 4 surface, one strand, or a strand per step."""
+    ds = tecio.Dataset()
+    x, y = np.meshgrid(np.linspace(0, 2, 6), np.linspace(0, 1, 4), indexing="ij")
+    for n, t in enumerate(_STEPS):
+        ds.create_ordered_zone(
+            title=f"wall t={t:g}",
+            data={"x": x, "y": y, "z": np.zeros_like(x), "p": _field(x, y, 0, t)},
+            solution_time=t,
+            strand_id=n + 1 if strand_per_step else 1,
+        )
+    ds.set_grid("x", "y", "z")
+    ds.write(path)
+
+
+class TestTecstack:
+    """Tests for tecstack - stacks time steps, or extractions from volumes."""
+
+    @staticmethod
+    def _zones(path: Path) -> list[tecio.Zone]:
+        ds = tecio.Dataset(str(path))
+        ds.set_grid("x", "y", "z")
+        return list(ds.zones)
+
+    @staticmethod
+    def _exact(zone: tecio.Zone) -> None:
+        """Assert the zone's p is the linear field at its nodes and times."""
+        x, y, z, t = (np.asarray(zone[n], dtype=np.float64) for n in "xyzt")
+        p = np.asarray(zone["p"], dtype=np.float64)
+        good = np.isfinite(p)
+        assert good.any()
+        np.testing.assert_allclose(p[good], _field(x, y, z, t)[good], atol=1e-9)
+
+    @pytest.mark.parametrize("fmt", ["plt", "szplt"])
+    def test_surface(self, tmp_path: Path, fmt: str) -> None:
+        """A transient I x J surface becomes one I x J x T zone, t its times."""
+        src, dst = tmp_path / f"wall.{fmt}", tmp_path / f"out.{fmt}"
+        _write_wall(src, strand_per_step=False)
+        assert tecstack(["-o", str(dst), str(src)]) == 0
+        (zone,) = self._zones(dst)
+        assert zone.dimensions == (6, 4, 4)
+        np.testing.assert_array_equal(np.asarray(zone["t"])[0, 0], _STEPS)
+        self._exact(zone)
+
+    def test_strand_per_step(self, tmp_path: Path, capsys) -> None:
+        """Steps of their own strands need --group mesh, which the error says."""
+        src, dst = tmp_path / "wall.plt", tmp_path / "out.plt"
+        _write_wall(src, strand_per_step=True)
+        assert tecstack(["-o", str(dst), str(src)]) == 1
+        err = capsys.readouterr().err
+        assert "--group mesh" in err and "group='mesh'" not in err
+        assert not dst.exists()
+        assert tecstack(["--group", "mesh", "-o", str(dst), str(src)]) == 0
+        (zone,) = self._zones(dst)
+        assert zone.dimensions == (6, 4, 4)
+
+    def test_volume_left_out(self, tmp_path: Path, capsys) -> None:
+        """Volumes warn and are left out; with nothing else, it is an error."""
+        both, alone = tmp_path / "both.plt", tmp_path / "alone.plt"
+        _write_volume(both, wall=True)
+        _write_volume(alone)
+        assert tecstack(["-o", str(tmp_path / "a.plt"), str(both)]) == 0
+        assert "volume zone(s)" in capsys.readouterr().err
+        (zone,) = self._zones(tmp_path / "a.plt")
+        assert zone.title.startswith("wall")
+        assert tecstack(["-o", str(tmp_path / "b.plt"), str(alone)]) == 1
+        assert "other than volumes" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("fmt", ["plt", "szplt"])
+    def test_extractions_in_order(self, tmp_path: Path, fmt: str) -> None:
+        """Each extraction is one zone, in the order given, across both blocks.
+
+        Demonstrates:
+        - A point gives a T line, a line an I x T surface, a plane a surface in time
+        - The plane z = 0.5 crosses both blocks and is one zone
+        - Values are the linear field at every node and time
+        """
+        src, dst = tmp_path / f"flow.{fmt}", tmp_path / f"out.{fmt}"
+        _write_volume(src)
+        args = [
+            *("--plane", "z=0.5"),
+            *("--point", "1.5,0.5,0.25"),
+            *("--line", "0.1,0.5,0.5", "1.9,0.5,0.5"),
+            *("--plane", "1,0,0,-0.6"),
+            *("--plane", "0,0,1"),
+        ]
+        assert tecstack([*args, "-o", str(dst), str(src)]) == 0
+        zones = self._zones(dst)
+        assert [z.title for z in zones] == [
+            "plane z=0.5",
+            "point 1.5,0.5,0.25",
+            "line 0.1,0.5,0.5 1.9,0.5,0.5",
+            "plane 1,0,0,-0.6",
+            "plane 0,0,1",
+        ]
+        assert zones[1].dimensions == (4, 1, 1)
+        assert zones[2].dimensions[1:] == (4, 1)
+        np.testing.assert_array_equal(zones[4]["z"], 0.0)  # no D: the plane z = 0
+        assert zones[0].num_nodes == 9 * 4 * 4  # both blocks, the x = 1 face once
+        for zone in zones:
+            assert zone.strand_id == 0
+            self._exact(zone)
+
+    def test_steps_read_in_parts(self, tmp_path: Path) -> None:
+        """Reading one step at a time gives what reading all at once gives."""
+        src = tmp_path / "flow.plt"
+        _write_volume(src)
+        args = ["--point", "0.3,0.4,0.5", "--plane", "y=0.25", str(src)]
+        assert tecstack([*args, "-o", str(tmp_path / "all.plt")]) == 0
+        assert (
+            tecstack([*args, "--memory", "1e-9", "-o", str(tmp_path / "one.plt")]) == 0
+        )
+        for a, b in zip(
+            self._zones(tmp_path / "all.plt"),
+            self._zones(tmp_path / "one.plt"),
+            strict=True,
+        ):
+            for name in ("x", "y", "z", "p", "t"):
+                np.testing.assert_array_equal(a[name], b[name])
+
+    def test_moving_mesh_line(self, tmp_path: Path, capsys) -> None:
+        """A line whose crossings change with time cannot stack; N points can.
+
+        Points outside the block at first are NaN, which a .plt file cannot keep
+        and is warned about.
+        """
+        src = tmp_path / "moving.szplt"
+        _write_volume(src, moving=True)
+        line = ["--line", "0.1,0.5,0.5", "1.9,0.5,0.5"]
+        assert tecstack([*line, "-o", str(tmp_path / "a.szplt"), str(src)]) == 1
+        assert "line 0.1,0.5,0.5 1.9,0.5,0.5" in capsys.readouterr().err
+        line += ["--samples", "6"]
+        assert tecstack([*line, "-o", str(tmp_path / "b.szplt"), str(src)]) == 0
+        assert "NaN" not in capsys.readouterr().err
+        (zone,) = self._zones(tmp_path / "b.szplt")
+        p = np.asarray(zone["p"])
+        assert np.isnan(p[-1, 0]) and np.isfinite(p[-1, -1])  # outside at first
+        self._exact(zone)
+        assert tecstack([*line, "-o", str(tmp_path / "c.plt"), str(src)]) == 0
+        assert "5 value(s) are NaN" in capsys.readouterr().err
+
+    def test_variables(self, tmp_path: Path) -> None:
+        """-v keeps the variables named, the grid and the time."""
+        src, dst = tmp_path / "flow.plt", tmp_path / "out.plt"
+        _write_volume(src)
+        assert (
+            tecstack(["--point", "1,0.5,0.5", "-v", "p", "-o", str(dst), str(src)]) == 0
+        )
+        assert tecio.Dataset(str(dst)).variable_names == ["x", "y", "z", "p", "t"]
+        assert (
+            tecstack(["--point", "1,1,1", "-v", "q", "-f", "-o", str(dst), str(src)])
+            == 1
+        )
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            ["--line", "0,0,0"],
+            ["--line", "0,0,0", "1,1,1", "--samples", "1"],
+            ["--point", "0,0,0", "--samples", "5"],
+            ["--line", "0,0,0", "0,0,0"],
+            ["--plane", "w=1"],
+            ["--plane", "x=1,2"],
+            ["--plane", "0,0,0"],
+            ["--point", "a,b,c"],
+            ["--memory", "0", "--point", "0,0,0"],
+        ],
+    )
+    def test_bad_arguments(self, tmp_path: Path, bad: list[str]) -> None:
+        """Extractions that cannot be read stop before the file is opened."""
+        with pytest.raises(SystemExit):
+            tecstack([*bad, str(tmp_path / "none.plt")])
+
+    def test_coordinates_fit_grid(self, tmp_path: Path, capsys) -> None:
+        """Points and planes are checked against the grid's dimension."""
+        src = tmp_path / "flow.plt"
+        _write_volume(src)
+        for bad, text in [
+            ("--point=0.5,0.5", "give 3 coordinates"),
+            ("--plane=1,0", "give 3 or 4 coefficients"),
+            ("--plane=0,0,0,1", "the normal is zero"),
+        ]:
+            assert tecstack([bad, "-o", str(tmp_path / "o.plt"), str(src)]) == 1
+            assert text in capsys.readouterr().err
+
+    def test_line_before_input(self, tmp_path: Path) -> None:
+        """--line takes two points, so the input may follow it, as documented."""
+        src = tmp_path / "flow.plt"
+        _write_volume(src)
+        line = ["--line", "0.1,0.5,0.5", "1.9,0.5,0.5"]
+        assert tecstack(["-o", str(tmp_path / "a.plt"), *line, str(src)]) == 0
+        assert (
+            tecstack(["-o", str(tmp_path / "b.plt"), *line, "--samples", "7", str(src)])
+            == 0
+        )
+        (zone,) = self._zones(tmp_path / "b.plt")
+        assert zone.dimensions == (7, 4, 1)
+        self._exact(zone)
+
+    def test_metadata_kept(self, tmp_path: Path) -> None:
+        """Stacked or extracted, the zones keep the file's metadata.
+
+        Demonstrates:
+        - A grid of x and z keeps z the third axis
+        - Velocity and pressure variables, units and a normalized pressure
+        """
+        src = tmp_path / "xz.plt"
+        ds = tecio.Dataset()
+        x, z = np.meshgrid(np.linspace(0, 2, 5), np.linspace(0, 1, 3), indexing="ij")
+        for t in _STEPS:
+            ds.create_ordered_zone(
+                data={"x": x, "z": z, "U": 1 + x, "W": 2 + z, "p": 100 + x + t},
+                solution_time=t,
+                strand_id=1,
+            )
+        ds.set_grid(x="x", z="z")
+        ds.set_reference_variable(u="U", w="W", pressure="p")
+        ds.set_reference_constant(pressure=100.0)
+        ds.units.update({"x": "m", "p": "Pa"})
+        ds.normalize(["p"])
+        ds.write(src)
+        for n, extra in enumerate([[], ["--point", "0.5,0.5"]]):
+            dst = tmp_path / f"out{n}.plt"
+            assert tecstack([*extra, "-o", str(dst), str(src)]) == 0
+            out = tecio.Dataset(str(dst))
+            assert out.grid == ("x", "z")
+            assert out._grid_axes() == (0, 2)
+            assert out.reference.variable == {"u": "U", "w": "W", "pressure": "p"}
+            assert dict(out.units) == {"x": "m", "p": "Pa"}
+            assert out.reference.normalized() == {"p": (100.0, "reference")}
+            p = np.asarray(out.zones[0]["p"])
+            assert out.denormalize() == ["p"]
+            np.testing.assert_allclose(out.zones[0]["p"], 100 * p)
+
+    def test_failure_keeps_output(self, tmp_path: Path) -> None:
+        """An error with --force leaves an existing output file as it was."""
+        src, dst = tmp_path / "wall.plt", tmp_path / "out.plt"
+        _write_wall(src, strand_per_step=False)
+        dst.write_bytes(b"results")
+        assert tecstack(["-v", "nonexistent", "-f", "-o", str(dst), str(src)]) == 1
+        assert dst.read_bytes() == b"results"
+        assert tecstack(["--group", "strand", "-f", "-o", str(dst), str(src)]) == 0
+        assert dst.read_bytes() != b"results"
+        assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".")] == []
+
+    def test_no_output_over_input(self, tmp_path: Path) -> None:
+        """The output may not be the input, nor an existing file without -f."""
+        src = tmp_path / "wall.plt"
+        _write_wall(src, strand_per_step=False)
+        assert tecstack(["-o", str(src), str(src)]) == 1
+        assert tecstack([str(src)]) == 0
+        assert (tmp_path / "wall_stacked.plt").exists()
+        assert tecstack([str(src)]) == 1
+        assert tecstack(["-f", str(src)]) == 0
