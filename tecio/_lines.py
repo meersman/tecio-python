@@ -473,6 +473,9 @@ class _Lines:
             pairs = (plus, minus) if kind == "half" else (minus, plus)
         for k, (n, o) in enumerate(pairs):
             self.normals[:, k], self.offsets[:, k] = n, o
+        # The planes the line is made with, as ``slice_line`` keeps them
+        self.base_normals = self.normals.copy()
+        self.base_offsets = self.offsets.copy()
 
     def take(self, rows: IntArray) -> _Lines:
         return _Lines(

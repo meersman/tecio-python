@@ -775,17 +775,17 @@ class TestSteps:
     def test_stairs(self, dimension: int, flip: bool) -> None:
         """Cells below the line every other one: the side changes at each step.
 
-        The line goes back to the side it takes where there is a cell again. In
-        3-D the planes' negative side is above the line, so the line goes
-        through the upper cells, unless mirrored.
+        The line goes back to the side it takes where there is a cell again: in
+        2-D below it forward and above it backward, in 3-D above it both ways.
+        Mirroring swaps the values above and below, not the side taken.
         """
         ds = _boxes(_STAIRS, [1, 2, 3, 4, 5, 6], dimension, flip=flip)
         z = [0.5] if dimension == 3 else []
         x = [0.2, 1.0, 2.0, 3.0, 3.8]
         below, above = [1, 4, 2, 6], [3, 4, 5, 6]
         below_back, above_back = [6, 2, 4, 1], [6, 5, 4, 3]
-        # In 2-D forward is below the line and backward above it, mirrored the
-        # other way; in 3-D both are above, mirrored both below
+        # The values on the side taken: mirrored, the cells below the line in
+        # the stairs are above it
         forward, backward = {
             (2, False): (below, above_back),
             (2, True): (above, below_back),
@@ -892,27 +892,22 @@ class TestSteps:
         assert not len(ds.slice_line([1.5, -0.5], [0.5, 0.5]).zones)
 
 
-def _turned_box(angle: float, ordered: bool, x0: float) -> Dataset:
-    """Return two bricks along x, their cross-section turned by *angle* about x."""
-    axes = [
-        np.array([0.0, 1.0, 2.0]) + x0,
-        np.array([-0.5, 0.5]),
-        np.array([-0.5, 0.5]),
-    ]
-    x, y, z = np.meshgrid(*axes, indexing="ij")
+def _turned_box(angle: float, ordered: bool, x0: float, zones: int = 1) -> Dataset:
+    """Return two bricks along x, their cross-section turned by *angle* about x.
+
+    In one zone, or a zone for each brick.
+    """
     cos, sin = np.cos(angle), np.sin(angle)
-    y, z = cos * y - sin * z, sin * y + cos * z
     ds = Dataset()
-    ds.create_ordered_zone(
-        data={
-            "x": x,
-            "y": y,
-            "z": z,
-            "f": _linear(x, y, z),
-            "c": np.array([[[1.0]], [[2.0]]]),
-        },
-        locations={"c": "cell"},
-    )
+    edges = np.array([0.0, 1.0, 2.0]) + x0
+    for k, part in enumerate([edges] if zones == 1 else [edges[:2], edges[1:]]):
+        x, y, z = np.meshgrid(part, [-0.5, 0.5], [-0.5, 0.5], indexing="ij")
+        y, z = cos * y - sin * z, sin * y + cos * z
+        c = np.arange(1.0, len(part)).reshape(-1, 1, 1) + k
+        ds.create_ordered_zone(
+            data={"x": x, "y": y, "z": z, "f": _linear(x, y, z), "c": c},
+            locations={"c": "cell"},
+        )
     ds.set_grid("x", "y", "z")
     return ds if ordered else ds.to_fe()
 
@@ -928,8 +923,10 @@ class TestTurnedBox:
     @pytest.mark.parametrize("angle", [np.pi / 4, np.pi / 6])
     @pytest.mark.parametrize("ordered", [True, False])
     @pytest.mark.parametrize("x0", [0.0, 1e6])
-    def test_edges(self, angle: float, ordered: bool, x0: float) -> None:
-        ds = _turned_box(angle, ordered, x0)
+    @pytest.mark.parametrize("zones", [1, 2])
+    def test_edges(self, angle: float, ordered: bool, x0: float, zones: int) -> None:
+        """Along every edge either way; in two zones the line goes on into the next."""
+        ds = _turned_box(angle, ordered, x0, zones)
         zone = ds.zones[0]
         xyz = np.column_stack([np.asarray(zone[k]).ravel(order="F") for k in "xyz"])
         for corner in xyz[xyz[:, 0] == x0]:
