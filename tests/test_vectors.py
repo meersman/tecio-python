@@ -1798,6 +1798,40 @@ class TestNormalsToward:
             n = zone.normals(toward=volume).stack()
             np.testing.assert_allclose(n[:, :2], [[0.0, 1.0], [0.0, 1.0]], atol=0)
 
+    @pytest.mark.parametrize("gap", [1e-4, 1e-7])
+    @pytest.mark.parametrize("x0", [0.0, 1000.0])
+    @pytest.mark.parametrize("order", [[0, 1], [1, 0]])
+    def test_nearest_cell(self, x0: float, order: list[int], gap: float) -> None:
+        """A cell near the wall does not win over the cell at it.
+
+        Demonstrates:
+        - float32 quadrilaterals at y = 0 to 1 and y = -1 to -0.0001: the wall at
+          y = 0 turns up, in either order of the cells
+        - Far from x = 0 too: x = 1000 does not widen the tolerance in y
+        - A gap of 1e-7, within the rounding of float32: both cells hold the wall,
+          and the one at it decides
+        """
+        ds = Dataset()
+        x = np.array([0, 1, 1, 0, 0, 1, 1, 0], dtype=np.float32) + np.float32(x0)
+        y = np.array([0, 0, 1, 1, -1, -1, -gap, -gap], dtype=np.float32)
+        cells = [[0, 1, 2, 3], [4, 5, 6, 7]]
+        volume = ds.create_fe_zone(
+            zone_type="FEQUADRILATERAL",
+            title="volume",
+            data={"x": x, "y": y},
+            node_map=[cells[i] for i in order],
+        )
+        wall = ds.create_ordered_zone(
+            title="wall",
+            data={
+                "x": np.array([0, 1], dtype=np.float32) + np.float32(x0),
+                "y": np.zeros(2, dtype=np.float32),
+            },
+        )
+        ds.set_grid("x", "y")
+        n = wall.normals(toward=volume).stack()
+        np.testing.assert_allclose(n[:, :2], [[0.0, 1.0]], atol=0)
+
     def test_toward_no_connectivity(self) -> None:
         """A volume whose connectivity is not assigned yet says so."""
         ds, _ = self._flow_2d()

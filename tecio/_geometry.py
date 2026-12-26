@@ -423,11 +423,11 @@ def toward(
     """Return the cell vectors *cell* turned into the cells of *volumes* at them.
 
     The nodes of each cell of *zone* are matched to nodes of a volume at the same
-    place, within a millionth of the zone's shortest edge or the rounding of the
-    coordinates as stored; the volume cell that holds them all decides the sign, the
-    vector pointing from the cell's center toward that cell's, the mean of its
-    distinct nodes. A cell inside a volume, between two of its cells, turns toward
-    the first.
+    place, within a millionth of the zone's shortest edge or, on each axis, the
+    rounding of the coordinates as stored. The volume cell that holds them all, the
+    nearest if several do, decides the sign, the vector pointing from the cell's
+    center toward that cell's, the mean of its distinct nodes. A cell inside a
+    volume, between two of its cells at it, turns toward the first.
 
     Returns:
         The vectors, and a mask of the cells no volume cell was found at, which are
@@ -449,13 +449,20 @@ def toward(
     edges = np.linalg.norm(p[cells_nodes] - p[np.roll(cells_nodes, 1, axis=1)], axis=2)
     shortest = edges[edges > 0].min() if (edges > 0).any() else 1.0
     eps = max([_rounding(zone), *(_rounding(v) for v in volumes)])
-    tol = max(1e-6 * shortest, 8 * eps * np.abs(p).max())
+    # A tolerance for each axis, so that coordinates far from 0 on one axis do not
+    # widen it on the others; distances are measured in it, within 1 matching
+    extent = np.abs(p).max(axis=0)
+    for volume in volumes:
+        extent = np.maximum(
+            extent, np.abs(np.column_stack(positions(volume, 3))).max(axis=0)
+        )
+    tol = np.maximum(1e-6 * shortest, 8 * eps * extent)
     count = zone.num_elements
     centre = p[cells_nodes].mean(axis=1)
     sign = np.zeros(count)
     # A place for each node of the zone: nodes at one place share it
-    tree = KDTree(p)
-    same = tree.query_pairs(tol, output_type="ndarray")
+    tree = KDTree(p / tol)
+    same = tree.query_pairs(1.0, output_type="ndarray")
     places, place = connected_components(
         sparse.coo_array(
             (np.ones(len(same)), (same[:, 0], same[:, 1])), shape=(len(p), len(p))
@@ -471,13 +478,21 @@ def toward(
         vol_cells, vol_nodes = np.divmod(pair, volume.num_nodes)
         # Every volume node at a place of the zone, not only the nearest: a volume
         # of meshes joined without merging their nodes has several at one place
-        near = tree.sparse_distance_matrix(KDTree(q), tol, output_type="ndarray")
+        near = tree.sparse_distance_matrix(KDTree(q / tol), 1.0, output_type="ndarray")
         found = np.zeros(len(p), dtype=bool)
         found[near["i"]] = True
         vol_place = np.full(volume.num_nodes, -1, dtype=np.int64)
         vol_place[near["j"]] = place[near["i"]]
+        # How far each volume node is from its place
+        apart = np.full(volume.num_nodes, np.inf)
+        np.minimum.at(apart, near["j"], near["v"])
         at = vol_place[vol_nodes] >= 0
-        held = np.unique(vol_cells[at] * places + vol_place[vol_nodes[at]])
+        held, held_at = np.unique(
+            vol_cells[at] * places + vol_place[vol_nodes[at]], return_inverse=True
+        )
+        # How far a cell is from a place: its nearest node there
+        error = np.full(len(held), np.inf)
+        np.minimum.at(error, held_at, apart[vol_nodes[at]])
         incidence = sparse.csr_array(
             (np.ones(len(held)), (held % places, held // places)),
             shape=(places, volume.num_elements),
@@ -502,6 +517,12 @@ def toward(
         need = distinct.sum(axis=1)
         holds = shared.data == need[shared.row]
         face_of, cell_of = shared.row[holds], shared.col[holds]
+        # Of the cells holding all of a face's places, the nearest decides: a cell
+        # within the tolerance but apart from the face does not win over one at it
+        keys = cell_of[:, None] * places + mapped[face_of]
+        off = np.where(distinct[face_of], error[np.searchsorted(held, keys)], 0.0)
+        order = np.lexsort((cell_of, off.sum(axis=1), face_of))
+        face_of, cell_of = face_of[order], cell_of[order]
         face_of, first = np.unique(face_of, return_index=True)
         cell_of = cell_of[first]
         weights = np.bincount(vol_cells, minlength=volume.num_elements)
