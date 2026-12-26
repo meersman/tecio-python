@@ -434,6 +434,7 @@ def toward(
         left as they were.
     """
     from scipy import sparse
+    from scipy.sparse.csgraph import connected_components
     from scipy.spatial import KDTree
 
     from ._convert import _pairs
@@ -452,25 +453,41 @@ def toward(
     count = zone.num_elements
     centre = p[cells_nodes].mean(axis=1)
     sign = np.zeros(count)
+    # A place for each node of the zone: nodes at one place share it
+    tree = KDTree(p)
+    same = tree.query_pairs(tol, output_type="ndarray")
+    places, place = connected_components(
+        sparse.coo_array(
+            (np.ones(len(same)), (same[:, 0], same[:, 1])), shape=(len(p), len(p))
+        ),
+        directed=False,
+    )
     for volume in volumes:
         q = np.column_stack(positions(volume, 3))
-        distance, match = KDTree(q).query(p)
-        found = distance <= tol
         vol_cells, vol_nodes = _pairs(volume)
         # A node repeated in a cell (a triangle stored as a quadrilateral, a prism
         # as a brick) counts once, in the match and in the cell's center
         pair = np.unique(vol_cells.astype(np.int64) * volume.num_nodes + vol_nodes)
         vol_cells, vol_nodes = np.divmod(pair, volume.num_nodes)
+        # Every volume node at a place of the zone, not only the nearest: a volume
+        # of meshes joined without merging their nodes has several at one place
+        near = tree.sparse_distance_matrix(KDTree(q), tol, output_type="ndarray")
+        found = np.zeros(len(p), dtype=bool)
+        found[near["i"]] = True
+        vol_place = np.full(volume.num_nodes, -1, dtype=np.int64)
+        vol_place[near["j"]] = place[near["i"]]
+        at = vol_place[vol_nodes] >= 0
+        held = np.unique(vol_cells[at] * places + vol_place[vol_nodes[at]])
         incidence = sparse.csr_array(
-            (np.ones(len(vol_cells)), (vol_nodes, vol_cells)),
-            shape=(volume.num_nodes, volume.num_elements),
+            (np.ones(len(held)), (held % places, held // places)),
+            shape=(places, volume.num_elements),
         )
         open_ = (sign == 0) & found[cells_nodes].all(axis=1)
         rows = np.flatnonzero(open_)
         if not len(rows):
             continue
-        # The distinct nodes of each open cell, as volume nodes
-        mapped = match[cells_nodes[rows]]
+        # The distinct places of each open cell
+        mapped = place[cells_nodes[rows]]
         mapped.sort(axis=1)
         distinct = np.ones(mapped.shape, dtype=bool)
         distinct[:, 1:] = mapped[:, 1:] != mapped[:, :-1]
@@ -479,7 +496,7 @@ def toward(
                 np.ones(int(distinct.sum())),
                 (np.nonzero(distinct)[0], mapped[distinct]),
             ),
-            shape=(len(rows), volume.num_nodes),
+            shape=(len(rows), places),
         )
         shared = (faces @ incidence).tocoo()
         need = distinct.sum(axis=1)

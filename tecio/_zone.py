@@ -2201,6 +2201,7 @@ class Zone:
             for volume in volumes:
                 if not isinstance(volume, Zone):
                     raise TypeError(f"toward takes zones, not {type(volume).__name__}.")
+                volume._require_connectivity()
                 if volume.cell_dimension != self.cell_dimension + 1:
                     raise ValueError(
                         f"toward: zone {volume._title!r} has "
