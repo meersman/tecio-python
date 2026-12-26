@@ -1,0 +1,1282 @@
+"""Many straight lines through the cells of zones, cell by cell.
+
+:meth:`Dataset.slice_line <tecio.Dataset.slice_line>` cuts one line through the zones
+by two planes that hold it (one in a 2-D grid), looking at every cell. Here a line
+starts in one cell and steps to the neighbor behind the face where it leaves, so the
+cost grows with the cells crossed, not with the zone. Every line of a batch takes its
+step at once.
+
+The points are those of ``slice_line``, cell by cell: with the same planes, a face is
+cut by the first plane along two of its edges (the crossings paired as
+:func:`tecio._cut._cut_rings` pairs them, so a warped face gives the same pieces to
+both its cells), and that piece by the second plane. A point is linear along the
+edges of the face, on at most four of its nodes, and the same from both cells. In a
+2-D grid the face is an edge, and the point where the line's plane crosses it. The
+start and the end are interpolated between the points of their cell around them,
+as ``slice_line`` clips its line.
+
+A line leaves a cell through the first face past where it came in. A line through a
+node or along an edge can touch a cell at one point only; it then goes on in a cell
+around the nodes of that point that holds a piece of the line after it. A node on a
+plane counts as on its positive side, as for slices, so a line along a face goes
+through the cells on the negative side of its first plane.
+
+Neighbors come from the index in ordered zones and from one pass over the faces of
+other zones, once per grid.
+"""
+
+from __future__ import annotations
+
+import weakref
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import numpy.typing as npt
+from scipy import sparse
+
+from ._constants import ValueLocation, ZoneType
+from ._cut import IntArray, Source, source_of
+from ._elements import _BRICK_FACES
+from ._probe import Locator
+
+if TYPE_CHECKING:
+    from ._dataset import Dataset
+    from ._zone import Zone
+
+FloatArray = npt.NDArray[np.float64]
+BoolArray = npt.NDArray[np.bool_]
+
+# How a line ended
+END = "end"  # reached its end
+LEFT = "left"  # left the zones before its end
+OUTSIDE = "outside"  # no cell holds its start
+
+_QUAD_EDGES = ((0, 1), (1, 2), (2, 3), (3, 0))
+# The face across each face of an ordered cell, and the index it steps along
+_ORDERED_STEP = {
+    3: ((2, -1), (2, 1), (1, -1), (0, 1), (1, 1), (0, -1)),
+    2: ((1, -1), (0, 1), (1, 1), (0, -1)),
+}
+_ORDERED_OPPOSITE = {3: (1, 0, 4, 5, 2, 3), 2: (2, 3, 0, 1)}
+_HOPS = 64  # cells tried around a node or edge before a line is given up
+# Roundings of float64 a distance along a line may be off by
+_ROUNDING = 16 * float(np.finfo(np.float64).eps)
+
+
+def line_planes(
+    start: FloatArray, end: FloatArray
+) -> tuple[FloatArray, float, list[FloatArray]]:
+    """Return the unit direction, the length and the normals of the line's planes.
+
+    In 3-D, two planes through the line, the first normal to the axis the line
+    is least along; in 2-D, the line's own plane.
+
+    Raises:
+        ValueError: If the points are the same, or not of 2 or 3 coordinates.
+    """
+    direction = np.asarray(end, dtype=np.float64) - np.asarray(start, dtype=np.float64)
+    length = float(np.linalg.norm(direction))
+    if length == 0.0:
+        raise ValueError("The line needs two different points.")
+    unit = direction / length
+    if len(unit) == 3:
+        helper = np.eye(3)[int(np.argmin(np.abs(unit)))]
+        first = np.cross(unit, helper)
+        first /= np.linalg.norm(first)
+        return unit, length, [first, np.cross(unit, first)]
+    if len(unit) == 2:
+        return unit, length, [np.array([-unit[1], unit[0]])]
+    raise ValueError(f"A line needs 2 or 3 coordinates, got {len(unit)}.")
+
+
+# ======================================================================================
+# Cells and their neighbors
+# ======================================================================================
+
+
+class Mesh:
+    """The cells of one zone, their faces and the neighbor behind each face.
+
+    The faces of a cell are rings of nodes of one width, ``(faces, ring)``:
+    classic and FEMIXED cells as bricks or quadrilaterals with repeated nodes, poly
+    cells padded with their last node, and with faces of one node to their
+    largest number of faces. A repeated node adds no crossing.
+    """
+
+    def __init__(self, zone: Zone, grid: Sequence[str]) -> None:
+        self.src: Source = source_of(zone, grid)
+        self.locator = Locator(self.src)
+        self.dimension = self.src.dimension
+        self.coords = self.src.coords()
+        self.poly = self.src.is_poly
+        self.ordered = self.src.zone.zone_type is ZoneType.ORDERED
+        self._table: tuple[IntArray, IntArray] | None = None
+        self._boundary: _Boundary | None = None
+        if self.poly:
+            self._poly_faces()
+        else:
+            self.faces_of = np.asarray(
+                _BRICK_FACES if self.dimension == 3 else _QUAD_EDGES, dtype=np.int64
+            )
+            self.width = len(self.faces_of)
+
+    @property
+    def num_cells(self) -> int:
+        return int(self.src.zone.num_elements)
+
+    def _poly_faces(self) -> None:
+        offsets, nodes, left, right = self.src.faces()
+        counts = np.diff(offsets)
+        ring = int(counts.max(initial=2))
+        last = offsets[1:] - 1
+        slot = np.minimum(offsets[:-1, None] + np.arange(ring), last[:, None])
+        self._face_rings = nodes[slot]  # (faces, ring)
+        # The faces of each cell, in a table padded with -1
+        face = np.arange(len(left), dtype=np.int64)
+        cell = np.r_[left, right]
+        both = np.r_[face, face]
+        keep = cell >= 0
+        cell, both = cell[keep], both[keep]
+        order = np.argsort(cell, kind="stable")
+        cell, both = cell[order], both[order]
+        starts = np.searchsorted(cell, np.arange(self.num_cells + 1))
+        per = np.diff(starts)
+        self.width = int(per.max(initial=1))
+        table = np.full((self.num_cells, self.width), -1, dtype=np.int64)
+        local = np.arange(len(cell)) - np.repeat(starts[:-1], per)
+        table[cell, local] = both
+        self._cell_faces = table
+        # The local index of each face in its left and right cell
+        side = np.full((len(left), 2), -1, dtype=np.int64)
+        is_left = (left[both] == cell) & ~((right[both] == cell) & (left[both] == right[both]))
+        side[both[is_left], 0] = local[is_left]
+        side[both[~is_left], 1] = local[~is_left]
+        self._left, self._right, self._side = left, right, side
+
+    def rings(self, cells: IntArray) -> IntArray:
+        """Return the node rings of the faces of *cells*, ``(cells, faces, ring)``."""
+        if not self.poly:
+            return self.locator.corners(cells)[:, self.faces_of]
+        faces = self._cell_faces[cells]
+        rings = self._face_rings[np.maximum(faces, 0)]
+        # A missing face is the first node of the cell's first face, alone
+        return np.where(faces[..., None] >= 0, rings, rings[:, :1, :1])
+
+    def cell_nodes(self, cells: IntArray) -> IntArray:
+        """Return the nodes of *cells*, some repeated."""
+        if not self.poly:
+            return self.locator.corners(cells)
+        return self.rings(cells).reshape(len(cells), -1)
+
+    def neighbors(self, cells: IntArray, faces: IntArray) -> tuple[IntArray, IntArray]:
+        """Return the cell behind each face, and its face there, -1 for none."""
+        if self.ordered:
+            return self._ordered_neighbors(cells, faces)
+        if self.poly:
+            face = self._cell_faces[cells, faces]
+            left, right = self._left[face], self._right[face]
+            from_left = left == cells
+            other = np.where(from_left, right, left)
+            local = np.where(from_left, self._side[face, 1], self._side[face, 0])
+            return np.where(other >= 0, other, -1), np.where(other >= 0, local, -1)
+        cell_of, face_of = self._face_table()
+        slot = cells * self.width + faces
+        return cell_of[slot], face_of[slot]
+
+    def _ordered_neighbors(
+        self, cells: IntArray, faces: IntArray
+    ) -> tuple[IntArray, IntArray]:
+        dims = tuple(n - 1 for n in self.src.dims or ())
+        index = np.array(np.unravel_index(cells, dims, order="F")).reshape(len(dims), -1)
+        step = np.asarray(_ORDERED_STEP[len(dims)], dtype=np.int64)[faces]
+        index[step[:, 0], np.arange(len(cells))] += step[:, 1]
+        size = np.asarray(dims)[:, None]
+        inside = np.all((index >= 0) & (index < size), axis=0)
+        other = np.ravel_multi_index(tuple(np.clip(index, 0, size - 1)), dims, order="F")
+        opposite = np.asarray(_ORDERED_OPPOSITE[len(dims)], dtype=np.int64)[faces]
+        return np.where(inside, other, -1), np.where(inside, opposite, -1)
+
+    def _face_keys(self, rings: IntArray) -> tuple[IntArray, BoolArray]:
+        """Return each face as its distinct nodes, sorted, and if it is a face."""
+        key = np.sort(rings, axis=1)
+        repeat = np.zeros(key.shape, dtype=bool)
+        repeat[:, 1:] = key[:, 1:] == key[:, :-1]
+        key = np.sort(np.where(repeat, -1, key), axis=1)
+        # A face has 3 nodes, an edge 2: fewer is a corner of a collapsed cell
+        return key, (key >= 0).sum(axis=1) >= self.dimension
+
+    def _face_table(self) -> tuple[IntArray, IntArray]:
+        """Return, by ``cell * faces + face``, the cell and face behind it."""
+        if self._table is not None:
+            return self._table
+        count, width = self.num_cells, self.width
+        rings = self.rings(np.arange(count, dtype=np.int64)).reshape(count * width, -1)
+        key, real = self._face_keys(rings)
+        order = np.lexsort(key.T[::-1])
+        same = np.all(key[order][1:] == key[order][:-1], axis=1) & real[order][1:]
+        a, b = order[:-1][same], order[1:][same]
+        behind = np.full(count * width, -1, dtype=np.int64)
+        behind[a], behind[b] = b, a
+        self._real = real
+        self._table = (
+            np.where(behind >= 0, behind // width, -1),
+            np.where(behind >= 0, behind % width, -1),
+        )
+        return self._table
+
+    def cells_around(self, nodes: IntArray) -> tuple[IntArray, IntArray]:
+        """Return the cells around *nodes*, as ``(entry, cell)`` pairs."""
+        return self.locator._cells_of_nodes(nodes)
+
+    # -- The boundary --------------------------------------------------------------
+
+    @property
+    def boundary(self) -> _Boundary:
+        """The faces of the zone with no cell behind them."""
+        if self._boundary is None:
+            cells, faces = self._boundary_faces()
+            rings = self.rings(cells)[np.arange(len(cells)), faces]
+            x = self.coords[rings]
+            self._boundary = _Boundary(cells, faces, x.min(axis=1), x.max(axis=1))
+        return self._boundary
+
+    def _boundary_faces(self) -> tuple[IntArray, IntArray]:
+        if self.ordered:
+            dims = tuple(n - 1 for n in self.src.dims or ())
+            cells, faces = [], []
+            for face, (axis, step) in enumerate(_ORDERED_STEP[len(dims)]):
+                index = [np.arange(n) for n in dims]
+                index[axis] = np.array([0 if step < 0 else dims[axis] - 1])
+                mesh = np.meshgrid(*index, indexing="ij")
+                ids = np.ravel_multi_index(tuple(m.ravel() for m in mesh), dims, order="F")
+                cells.append(ids)
+                faces.append(np.full(len(ids), face, dtype=np.int64))
+            cells_, faces_ = np.concatenate(cells), np.concatenate(faces)
+            # Drop faces collapsed to an edge or a point
+            rings = self.rings(cells_)[np.arange(len(cells_)), faces_]
+            _, real = self._face_keys(rings)
+            return cells_[real], faces_[real]
+        if self.poly:
+            face = np.flatnonzero((self._left < 0) | (self._right < 0))
+            cell = np.where(self._left[face] >= 0, self._left[face], self._right[face])
+            local = np.where(
+                self._left[face] >= 0, self._side[face, 0], self._side[face, 1]
+            )
+            return cell, local
+        cell_of, _ = self._face_table()
+        slots = np.flatnonzero((cell_of < 0) & self._real)
+        return slots // self.width, slots % self.width
+
+
+@dataclass
+class _Boundary:
+    """Faces with no cell behind them, and their boxes, in groups of boxes."""
+
+    cells: IntArray
+    faces: IntArray
+    low: FloatArray
+    high: FloatArray
+    _groups: tuple[FloatArray, FloatArray] | None = None
+
+    _GROUP = 64
+
+    def groups(self) -> tuple[FloatArray, FloatArray]:
+        """The boxes of faces ``64 g`` to ``64 g + 63``."""
+        if self._groups is None:
+            n, size = len(self.cells), self._GROUP
+            pad = -n % size
+            low = np.r_[self.low, np.repeat(self.low[-1:], pad, axis=0)]
+            high = np.r_[self.high, np.repeat(self.high[-1:], pad, axis=0)]
+            self._groups = (
+                low.reshape(-1, size, low.shape[1]).min(axis=1),
+                high.reshape(-1, size, high.shape[1]).max(axis=1),
+            )
+        return self._groups
+
+    def hits(self, a: FloatArray, b: FloatArray) -> tuple[IntArray, IntArray]:
+        """Return the faces whose boxes the segments ``a``-``b`` pass through.
+
+        Returns:
+            ``(segment, face)`` pairs.
+        """
+        if not len(self.cells) or not len(a):
+            return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+        low, high = self.groups()
+        seg, group = _segment_boxes(a, b, low, high)
+        if not len(seg):
+            return seg, group
+        face = group[:, None] * self._GROUP + np.arange(self._GROUP)
+        seg = np.repeat(seg, self._GROUP)
+        face = face.ravel()
+        ok = face < len(self.cells)
+        seg, face = seg[ok], face[ok]
+        keep = _segment_box(a[seg], b[seg], self.low[face], self.high[face])
+        return seg[keep], face[keep]
+
+
+def _segment_box(
+    a: FloatArray, b: FloatArray, low: FloatArray, high: FloatArray
+) -> BoolArray:
+    """Return whether each segment ``a``-``b`` passes through its box (slabs)."""
+    span = np.maximum(high - low, 0.0)
+    pad = 1e-9 * (span.max(axis=1, keepdims=True) + np.abs(low).max(axis=1, keepdims=True))
+    low, high = low - pad, high + pad
+    d = b - a
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t0 = (low - a) / d
+        t1 = (high - a) / d
+    flat = d == 0.0
+    inside = (a >= low) & (a <= high)
+    near = np.where(flat, np.where(inside, -np.inf, np.inf), np.minimum(t0, t1))
+    far = np.where(flat, np.where(inside, np.inf, -np.inf), np.maximum(t0, t1))
+    enter = np.maximum(near.max(axis=1), 0.0)
+    leave = np.minimum(far.min(axis=1), 1.0)
+    return enter <= leave
+
+
+def _segment_boxes(
+    a: FloatArray, b: FloatArray, low: FloatArray, high: FloatArray, chunk: int = 1 << 22
+) -> tuple[IntArray, IntArray]:
+    """Return ``(segment, box)`` pairs of segments through boxes, in parts."""
+    per = max(1, chunk // max(len(low), 1))
+    segs, boxes = [], []
+    for first in range(0, len(a), per):
+        part = np.arange(first, min(first + per, len(a)))
+        seg = np.repeat(part, len(low))
+        box = np.tile(np.arange(len(low)), len(part))
+        keep = _segment_box(a[seg], b[seg], low[box], high[box])
+        segs.append(seg[keep])
+        boxes.append(box[keep])
+    return np.concatenate(segs), np.concatenate(boxes)
+
+
+# Cells of each grid, by its key, until its arrays go
+_MESHES: dict[tuple[Any, ...], Mesh] = {}
+
+
+def mesh_of(zone: Zone, grid: Sequence[str]) -> Mesh:
+    """Return the cells of *zone* for lines, made once for its grid arrays."""
+    from ._cut import var_position
+    from ._slicing import _grid_key
+
+    key = _grid_key(zone, grid)
+    if key not in _MESHES:
+        _MESHES[key] = Mesh(zone, grid)
+        for name in grid:
+            anchor = zone._vars[var_position(zone, name)]._values
+            weakref.finalize(anchor, _MESHES.pop, key, None)
+    return _MESHES[key]
+
+
+# ======================================================================================
+# Where lines cross the faces of cells
+# ======================================================================================
+
+
+@dataclass
+class _Lines:
+    """The lines of a batch: start, direction, length and planes."""
+
+    start: FloatArray  # (m, d)
+    unit: FloatArray  # (m, d)
+    length: FloatArray  # (m,)
+    normals: FloatArray  # (m, planes, d)
+    offsets: FloatArray  # (m, planes)
+
+
+def _lines(starts: FloatArray, ends: FloatArray) -> _Lines:
+    units, lengths, normals = [], [], []
+    for a, b in zip(starts, ends, strict=True):
+        unit, length, planes = line_planes(a, b)
+        units.append(unit)
+        lengths.append(length)
+        normals.append(planes)
+    normal = np.asarray(normals, dtype=np.float64)
+    offset = -np.einsum("mpd,md->mp", normal, starts)
+    return _Lines(
+        starts.astype(np.float64),
+        np.asarray(units),
+        np.asarray(lengths),
+        normal,
+        offset,
+    )
+
+
+@dataclass
+class _Crossings:
+    """Points where lines cross the faces of cells: one row each."""
+
+    row: IntArray  # the (line, cell) row
+    face: IntArray  # the face of the cell
+    t: FloatArray  # distance along the line from its start
+    nodes: IntArray  # (k, 4) nodes of the point
+    weights: FloatArray  # (k, 4)
+    slack: FloatArray  # how far t may be off, by rounding
+
+    def subset(self, keep: BoolArray) -> _Crossings:
+        return _Crossings(
+            self.row[keep],
+            self.face[keep],
+            self.t[keep],
+            self.nodes[keep],
+            self.weights[keep],
+            self.slack[keep],
+        )
+
+
+def _edge_point(
+    fu: FloatArray, fv: FloatArray
+) -> FloatArray:
+    """Return where the plane cuts edges whose ends have values *fu*, *fv*."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(fu == 0.0, 0.0, np.where(fv == 0.0, 1.0, fu / (fu - fv)))
+
+
+def crossings(
+    mesh: Mesh,
+    cells: IntArray,
+    lines: _Lines,
+    which: IntArray,
+    rings: IntArray | None = None,
+) -> _Crossings:
+    """Return where each line ``which[r]`` crosses the faces of cell ``cells[r]``.
+
+    Give *rings* ``(r, faces, ring)`` to look at those faces only.
+    """
+    if rings is None:
+        rings = mesh.rings(cells)
+    x = mesh.coords[rings]  # (r, faces, ring, d)
+    n1 = lines.normals[which, 0]
+    f1 = np.einsum("rfkd,rd->rfk", x, n1) + lines.offsets[which, 0][:, None, None]
+    pos1 = f1 >= 0.0
+    if mesh.dimension == 2:
+        u, v = rings[..., 0], rings[..., 1]
+        cut = pos1[..., 0] != pos1[..., 1]
+        r, fc = np.nonzero(cut)
+        w = _edge_point(f1[r, fc, 0], f1[r, fc, 1])
+        p = (1 - w)[:, None] * x[r, fc, 0] + w[:, None] * x[r, fc, 1]
+        nodes = np.column_stack([u[r, fc], v[r, fc], u[r, fc], v[r, fc]])
+        weights = np.column_stack([1 - w, w, 0 * w, 0 * w])
+    else:
+        r, fc, nodes, weights, p = _face_pieces(
+            rings, x, f1, pos1, lines, which, along=mesh.poly
+        )
+    a = lines.start[which[r]]
+    t = np.einsum("kd,kd->k", p - a, lines.unit[which[r]])
+    scale = np.maximum(np.abs(p).max(axis=1, initial=0.0), np.abs(a).max(axis=1, initial=0.0))
+    return _Crossings(r, fc, t, nodes, weights, _ROUNDING * (scale + np.abs(t)))
+
+
+def _face_pieces(rings, x, f1, pos1, lines: _Lines, which: IntArray, *, along: bool):
+    """Cut faces by the first plane, and the pieces by the second.
+
+    A face crossed twice gives one piece. A face crossed more often gives a piece
+    between each crossing to the negative side and the next one back, as
+    :func:`tecio._cut._cut_rings` pairs them, or, for the faces of polyhedra
+    (*along*), between the first and second crossing along the cut, the third and
+    fourth, and so on, as :func:`tecio._cut.pair_crossings` does.
+
+    Returns:
+        The row and face of each point, its nodes, weights and coordinates.
+    """
+    width = rings.shape[2]
+    cross = pos1 != np.roll(pos1, -1, axis=2)
+    count = cross.sum(axis=2)
+    n2 = lines.normals[which, 1]
+    d2 = lines.offsets[which, 1]
+    parts: list[tuple[Any, ...]] = []
+    for many in np.unique(count[count >= 2]):
+        many = int(many)
+        r, fc = np.nonzero(count == many)
+        at = np.nonzero(cross[r, fc])[1].reshape(len(r), many)
+        leaving = pos1[r, fc, at[:, 0]]
+        at = np.where(leaving[:, None], at, np.roll(at, -1, axis=1))
+        nxt = (at + 1) % width
+        ru, fu_ = r[:, None], fc[:, None]
+        u, v = rings[ru, fu_, at], rings[ru, fu_, nxt]
+        w = _edge_point(f1[ru, fu_, at], f1[ru, fu_, nxt])
+        xe = (1 - w)[..., None] * x[ru, fu_, at] + w[..., None] * x[ru, fu_, nxt]
+        if along and many > 2:
+            pairs = _pairs_along(u, v, w, xe)
+        else:
+            rows = np.repeat(np.arange(len(r)), many // 2)
+            first = np.tile(np.arange(0, many, 2), len(r))
+            pairs = (rows, first, first + 1)
+        rows, ia, ib = pairs
+        f2a = np.einsum("kd,kd->k", xe[rows, ia], n2[r[rows]]) + d2[r[rows]]
+        f2b = np.einsum("kd,kd->k", xe[rows, ib], n2[r[rows]]) + d2[r[rows]]
+        cut = (f2a >= 0.0) != (f2b >= 0.0)
+        if not cut.any():
+            continue
+        rows, ia, ib = rows[cut], ia[cut], ib[cut]
+        w2 = _edge_point(f2a[cut], f2b[cut])
+        wa, wb = w[rows, ia], w[rows, ib]
+        nodes = np.column_stack([u[rows, ia], v[rows, ia], u[rows, ib], v[rows, ib]])
+        weights = np.column_stack([
+            (1 - w2) * (1 - wa),
+            (1 - w2) * wa,
+            w2 * (1 - wb),
+            w2 * wb,
+        ])
+        p = (1 - w2)[:, None] * xe[rows, ia] + w2[:, None] * xe[rows, ib]
+        parts.append((r[rows], fc[rows], nodes, weights, p))
+    if not parts:
+        d = x.shape[3]
+        return (
+            np.zeros(0, dtype=np.int64),
+            np.zeros(0, dtype=np.int64),
+            np.zeros((0, 4), dtype=np.int64),
+            np.zeros((0, 4)),
+            np.zeros((0, d)),
+        )
+    return tuple(np.concatenate(c) for c in zip(*parts, strict=True))
+
+
+def _pairs_along(
+    u: IntArray, v: IntArray, w: FloatArray, xe: FloatArray
+) -> tuple[IntArray, IntArray, IntArray]:
+    """Pair the crossings of concave faces along the cut, as ``pair_crossings``.
+
+    A node on the plane met from one side is crossed twice at one point, and
+    leaves no piece.
+
+    Returns:
+        The row, and the two crossings of each piece.
+    """
+    rows, ia, ib = [], [], []
+    for row in range(len(u)):
+        # The point of each crossing: a node on the plane is that node
+        key = np.where(w[row] == 0.0, u[row], np.where(w[row] == 1.0, v[row], -1))
+        key = np.where(key >= 0, key, -2 - np.arange(len(key)))
+        unique, counts = np.unique(key, return_counts=True)
+        keep = np.flatnonzero(~np.isin(key, unique[counts > 1]))
+        if len(keep) % 2 or not len(keep):
+            continue
+        offset = xe[row, keep] - xe[row, keep[0]]
+        far = offset[np.argmax(np.einsum("kd,kd->k", offset, offset))]
+        keep = keep[np.argsort(offset @ far, kind="stable")]
+        rows.append(np.full(len(keep) // 2, row))
+        ia.append(keep[0::2])
+        ib.append(keep[1::2])
+    if not rows:
+        empty = np.zeros(0, dtype=np.int64)
+        return empty, empty, empty
+    return np.concatenate(rows), np.concatenate(ia), np.concatenate(ib)
+
+
+# ======================================================================================
+# Walking the lines
+# ======================================================================================
+
+
+@dataclass
+class _Trace:
+    """The points found so far, in the order found."""
+
+    line: list[IntArray] = field(default_factory=list)
+    t: list[FloatArray] = field(default_factory=list)
+    zone: list[IntArray] = field(default_factory=list)
+    cell: list[IntArray] = field(default_factory=list)  # cell of the piece ending here
+    nodes: list[IntArray] = field(default_factory=list)
+    weights: list[FloatArray] = field(default_factory=list)
+
+    def add(self, line, t, zone, cell, nodes, weights) -> None:
+        self.line.append(np.atleast_1d(line))
+        self.t.append(np.atleast_1d(t))
+        self.zone.append(np.broadcast_to(zone, np.shape(np.atleast_1d(line))).copy())
+        self.cell.append(np.broadcast_to(cell, np.shape(np.atleast_1d(line))).copy())
+        self.nodes.append(np.atleast_2d(nodes))
+        self.weights.append(np.atleast_2d(weights))
+
+
+def _blend(a_nodes, a_weights, b_nodes, b_weights, w):
+    """Return the point ``(1 - w) a + w b`` as 8 nodes and weights."""
+    return _compact(
+        np.concatenate([a_nodes, b_nodes], axis=1),
+        np.concatenate([(1 - w)[:, None] * a_weights, w[:, None] * b_weights], axis=1),
+    )
+
+
+def _compact(
+    nodes: IntArray, weights: FloatArray, width: int = 8
+) -> tuple[IntArray, FloatArray]:
+    """Return points with each node once and no zero weight, *width* nodes wide.
+
+    The points of one cell are on its corners, at most 8 of a brick.
+    """
+    order = np.argsort(nodes, axis=1, kind="stable")
+    nodes = np.take_along_axis(nodes, order, axis=1)
+    weights = np.take_along_axis(weights, order, axis=1)
+    rows, k = nodes.shape
+    new = np.ones((rows, k), dtype=bool)
+    new[:, 1:] = nodes[:, 1:] != nodes[:, :-1]
+    group = np.cumsum(new, axis=1) - 1  # the slot of each node in its row
+    summed = np.zeros((rows, k))
+    np.add.at(summed, (np.repeat(np.arange(rows), k), group.ravel()), weights.ravel())
+    first = np.zeros((rows, k), dtype=np.int64)
+    first[np.repeat(np.arange(rows), k)[new.ravel()], group[new]] = nodes[new]
+    keep = summed != 0.0
+    # Move the kept slots to the left, in order
+    rank = np.argsort(~keep, axis=1, kind="stable")
+    summed = np.take_along_axis(summed, rank, axis=1)
+    first = np.take_along_axis(first, rank, axis=1)
+    kept = keep.sum(axis=1)
+    if kept.max(initial=0) > width:
+        raise AssertionError("A point of a cell on more nodes than the cell has.")
+    out_nodes = np.repeat(first[:, :1], width, axis=1)
+    out_weights = np.zeros((rows, width))
+    slots = np.arange(width)[None, :] < kept[:, None]
+    take = min(width, k)
+    out_nodes[:, :take] = np.where(slots[:, :take], first[:, :take], first[:, :1])
+    out_weights[:, :take] = np.where(slots[:, :take], summed[:, :take], 0.0)
+    return out_nodes, out_weights
+
+
+@dataclass
+class _State:
+    """Where each line of a batch is: its zone, cell and the last point found."""
+
+    zone: IntArray
+    cell: IntArray
+    t: FloatArray  # distance of the last point found
+    face: IntArray  # the face the line came in by, -1 at the start
+    nodes: IntArray  # (m, 8) the last point emitted, its nodes and weights
+    weights: FloatArray
+    active: BoolArray
+    status: npt.NDArray[np.str_]
+    hops: IntArray  # cells touched at one point in a row
+    pending: BoolArray  # left a zone: look for the next zone ahead
+
+
+def _first_cells(
+    meshes: list[Mesh], lines: _Lines, zones: IntArray | None, cells: IntArray | None
+) -> tuple[IntArray, IntArray]:
+    """Return the zone and cell holding the start of each line, -1 for none."""
+    count = len(lines.length)
+    if cells is not None:
+        zone = np.zeros(count, dtype=np.int64) if zones is None else zones.copy()
+        return zone, np.asarray(cells, dtype=np.int64).copy()
+    zone = np.full(count, -1, dtype=np.int64)
+    cell = np.full(count, -1, dtype=np.int64)
+    loose = np.zeros(count, dtype=bool)
+    for z, mesh in enumerate(meshes):
+        found, _, where, exact = mesh.locator.locate(lines.start)
+        take = found & ((zone < 0) | (loose & exact))
+        zone[take], cell[take], loose[take] = z, where[take], ~exact[take]
+    # A probe splits cells into tetrahedra, which leaves gaps where neighbors
+    # split a warped face along other diagonals: test the cells around the
+    # nearest nodes as the line cuts them instead
+    for z, mesh in enumerate(meshes):
+        lost = np.flatnonzero(zone < 0)
+        if not len(lost):
+            break
+        near = _near_cells(mesh, lines, lost)
+        if near is None:
+            continue
+        owner, around = near
+        holds, _, before, _ = _pieces_at(
+            mesh, around, lines, lost[owner], np.zeros(len(owner))
+        )
+        good = np.flatnonzero(holds & (before >= 0))
+        first = np.unique(owner[good], return_index=True)[1]
+        zone[lost[owner[good][first]]] = z
+        cell[lost[owner[good][first]]] = around[good][first]
+    return zone, cell
+
+
+def _near_cells(
+    mesh: Mesh, lines: _Lines, which: IntArray, k: int = 8
+) -> tuple[IntArray, IntArray] | None:
+    """Return the cells around the *k* nodes nearest the starts of lines *which*.
+
+    Returns:
+        ``(entry, cell)`` pairs, the entry into *which*, or ``None`` if the zone
+        is far from all of them.
+    """
+    from scipy.spatial import KDTree
+
+    low, high, span = mesh.locator.extent
+    start = lines.start[which]
+    near = np.all((start >= low - 1e-9 * span) & (start <= high + 1e-9 * span), axis=1)
+    if not near.any():
+        return None
+    if mesh.locator._tree is None:
+        mesh.locator._tree = KDTree(mesh.coords)
+    k = min(k, len(mesh.coords))
+    _, nodes = mesh.locator._tree.query(start, k=k)
+    nodes = np.asarray(nodes).reshape(len(which), -1)
+    entry, cells = mesh.cells_around(nodes.ravel())
+    pairs = np.unique(np.column_stack([entry // nodes.shape[1], cells]), axis=0)
+    pairs = pairs[near[pairs[:, 0]]]
+    return pairs[:, 0], pairs[:, 1]
+
+
+def _pieces_at(
+    mesh: Mesh, cells: IntArray, lines: _Lines, which: IntArray, t: FloatArray
+) -> tuple[BoolArray, _Crossings, IntArray, IntArray]:
+    """Return which cells hold a piece of their line from *t* on.
+
+    Returns:
+        Whether each holds one, the crossings, and for each cell the crossing at
+        or before *t* (-1 for none, so the line starts inside it at *t*) and the
+        first after it.
+    """
+    c = crossings(mesh, cells, lines, which)
+    rows = len(cells)
+    after = np.full(rows, -1, dtype=np.int64)
+    before = np.full(rows, -1, dtype=np.int64)
+    later = c.t > t[c.row] + c.slack
+    if later.any():
+        idx = np.flatnonzero(later)
+        order = idx[np.lexsort((c.t[idx], c.row[idx]))]
+        rr, first = np.unique(c.row[order], return_index=True)
+        after[rr] = order[first]
+    early = ~later
+    if early.any():
+        idx = np.flatnonzero(early)
+        order = idx[np.lexsort((-c.t[idx], c.row[idx]))]
+        rr, first = np.unique(c.row[order], return_index=True)
+        before[rr] = order[first]
+    return after >= 0, c, before, after
+
+
+def walk(
+    meshes: list[Mesh],
+    lines: _Lines,
+    zones: IntArray | None = None,
+    cells: IntArray | None = None,
+) -> tuple[_Trace, npt.NDArray[np.str_], IntArray, IntArray]:
+    """Follow every line from its start to its end, or until it leaves the zones.
+
+    Returns:
+        The points, the status of each line, and the zone and cell it ended in.
+    """
+    count = len(lines.length)
+    zone, cell = _first_cells(meshes, lines, zones, cells)
+    state = _State(
+        zone=zone,
+        cell=cell,
+        t=np.zeros(count),
+        face=np.full(count, -1, dtype=np.int64),
+        nodes=np.zeros((count, 8), dtype=np.int64),
+        weights=np.zeros((count, 8)),
+        active=cell >= 0,
+        status=np.where(cell >= 0, LEFT, OUTSIDE).astype("<U8"),
+        hops=np.zeros(count, dtype=np.int64),
+        pending=np.zeros(count, dtype=bool),
+    )
+    trace = _Trace()
+    _start(meshes, lines, state, trace)
+    while state.active.any() or state.pending.any():
+        for z, mesh in enumerate(meshes):
+            mine = np.flatnonzero(state.active & (state.zone == z))
+            if len(mine):
+                _step(z, mesh, lines, state, trace, mine)
+        rows = np.flatnonzero(state.pending)
+        if len(rows):
+            _reenter(meshes, lines, state, trace, rows)
+    return trace, state.status, state.zone, state.cell
+
+
+def _start(meshes: list[Mesh], lines: _Lines, state: _State, trace: _Trace) -> None:
+    """Put each line in a cell holding a piece of it from its start, and emit it."""
+    for z, mesh in enumerate(meshes):
+        mine = np.flatnonzero(state.active & (state.zone == z))
+        if not len(mine):
+            continue
+        holds, c, before, after = _pieces_at(
+            mesh, state.cell[mine], lines, mine, np.zeros(len(mine))
+        )
+        # A start on a face or node may be in a cell the line only touches there
+        lost = mine[~holds]
+        if len(lost):
+            found = _around(mesh, lines, state, lost, np.zeros(len(lost)))
+            ok = found >= 0
+            state.cell[lost[ok]] = found[ok]
+            state.active[lost[~ok]] = False
+            state.status[lost[~ok]] = OUTSIDE
+            mine = mine[state.active[mine]]
+            if not len(mine):
+                continue
+            holds, c, before, after = _pieces_at(
+                mesh, state.cell[mine], lines, mine, np.zeros(len(mine))
+            )
+        # A start behind the cell's first crossing, across a warped face from it,
+        # is in the cell behind that face, unless it is a boundary face
+        for _ in range(4):
+            behind = holds & (before < 0)
+            if not behind.any():
+                break
+            i = np.flatnonzero(behind)
+            other, _face = mesh.neighbors(state.cell[mine[i]], c.face[after[i]])
+            moved = i[other >= 0]
+            if not len(moved):
+                break
+            ok, c2, before2, after2 = _pieces_at(
+                mesh, other[other >= 0], lines, mine[moved], np.zeros(len(moved))
+            )
+            better = ok & (before2 >= 0)
+            if not better.any():
+                break
+            state.cell[mine[moved[better]]] = other[other >= 0][better]
+            holds, c, before, after = _pieces_at(
+                mesh, state.cell[mine], lines, mine, np.zeros(len(mine))
+            )
+        if not holds.all():  # no piece of the line from its start
+            state.active[mine[~holds]] = False
+            state.status[mine[~holds]] = OUTSIDE
+            c, index = _subset(c, holds)
+            after, before = index[after[holds]], index[before[holds]]
+            mine = mine[holds]
+            if not len(mine):
+                continue
+        # The start: inside the cell, between the crossings around it
+        inside = before >= 0
+        n_nodes = np.zeros((len(mine), 8), dtype=np.int64)
+        n_weights = np.zeros((len(mine), 8))
+        start_t = np.zeros(len(mine))
+        if inside.any():
+            i = np.flatnonzero(inside)
+            ta, tb = c.t[before[i]], c.t[after[i]]
+            w = np.where(ta == 0.0, 0.0, -ta / (tb - ta))
+            n_nodes[i], n_weights[i] = _blend(
+                c.nodes[before[i]], c.weights[before[i]], c.nodes[after[i]],
+                c.weights[after[i]], w,
+            )
+        # A start just outside its cell, as on a curved wall: the line starts on it
+        outside = ~inside
+        if outside.any():
+            i = np.flatnonzero(outside)
+            n_nodes[i, :4], n_weights[i, :4] = c.nodes[after[i]], c.weights[after[i]]
+            start_t[i] = c.t[after[i]]
+            state.face[mine[i]] = c.face[after[i]]
+        trace.add(mine, start_t, z, -1, n_nodes, n_weights)
+        state.t[mine] = start_t
+        state.nodes[mine], state.weights[mine] = n_nodes, n_weights
+        # From a start inside, the line goes on to the next crossing of the cell;
+        # from one on a face, the next step finds it
+        i = np.flatnonzero(inside)
+        if len(i):
+            sub, index = _subset(c, inside)
+            _advance(z, mesh, lines, state, trace, mine[i], sub, index[after[i]])
+
+
+def _step(
+    z: int, mesh: Mesh, lines: _Lines, state: _State, trace: _Trace, mine: IntArray
+) -> None:
+    """Take every line of *mine* through its current cell."""
+    holds, c, _, after = _pieces_at(mesh, state.cell[mine], lines, mine, state.t[mine])
+    # Leaving by the face it came in counts only past where it came in
+    entry = (after >= 0) & (c.face[np.maximum(after, 0)] == state.face[mine])
+    if entry.any():
+        holds, after = _skip_entry(c, after, holds, entry, state.face[mine], state.t[mine])
+    lost = mine[~holds]
+    if len(lost):
+        found = _around(mesh, lines, state, lost, state.t[lost])
+        ok = found >= 0
+        state.cell[lost[ok]] = found[ok]
+        state.face[lost[ok]] = -1
+        state.hops[lost[ok]] += 1
+        stuck = lost[ok & (state.hops[lost] > _HOPS)]
+        state.active[stuck] = False
+        state.status[stuck] = LEFT
+        _leave(state, lost[~ok])
+        c, index = _subset(c, holds)
+        mine, after = mine[holds], index[after[holds]]
+        if not len(mine):
+            return
+    _advance(z, mesh, lines, state, trace, mine, c, after)
+
+
+def _skip_entry(c, after, holds, entry, faces, t):
+    """Take, for rows leaving by their entry face, the next crossing of another."""
+    later = (c.t > t[c.row] + c.slack) & (c.face != faces[c.row])
+    best = np.full(len(after), -1, dtype=np.int64)
+    if later.any():
+        idx = np.flatnonzero(later)
+        order = idx[np.lexsort((c.t[idx], c.row[idx]))]
+        rr, first = np.unique(c.row[order], return_index=True)
+        best[rr] = order[first]
+    after = np.where(entry, best, after)
+    return after >= 0, after
+
+
+def _subset(c: _Crossings, rows: BoolArray) -> tuple[_Crossings, IntArray]:
+    """Return the crossings of the *rows* kept, and the new number of each crossing.
+
+    Returns:
+        The crossings, rows numbered among those kept, and for each old crossing
+        its new number, -1 if dropped (so ``index[-1]`` stays -1).
+    """
+    new_row = np.cumsum(rows) - 1
+    keep = rows[c.row]
+    index = np.full(len(c.t) + 1, -1, dtype=np.int64)
+    index[np.flatnonzero(keep)] = np.arange(int(keep.sum()))
+    sub = c.subset(keep)
+    sub.row = new_row[sub.row]
+    return sub, index
+
+
+def _advance(
+    z: int,
+    mesh: Mesh,
+    lines: _Lines,
+    state: _State,
+    trace: _Trace,
+    mine: IntArray,
+    c: _Crossings,
+    nxt: IntArray,
+) -> None:
+    """Emit the point where each line leaves its cell, or its end, and step on."""
+    cells = state.cell[mine]
+    t_exit = c.t[nxt]
+    exit_nodes = _pad8(c.nodes[nxt])
+    exit_weights = _pad8(c.weights[nxt])
+    length = lines.length[mine]
+    slack = c.slack[nxt]
+    # An exit at the end, within rounding, is the end
+    ending = t_exit >= length - slack
+    if ending.any():
+        i = np.flatnonzero(ending)
+        rows = mine[i]
+        ta = state.t[rows]
+        # The end found already, as the exit of the cell before
+        fresh = ta < length[i] - slack[i]
+        span = t_exit[i] - ta
+        w = np.clip(
+            np.where(span > 0, (length[i] - ta) / np.where(span > 0, span, 1), 1.0),
+            0.0,
+            1.0,
+        )
+        nodes, weights = _blend(
+            state.nodes[rows], state.weights[rows], exit_nodes[i], exit_weights[i], w
+        )
+        f = np.flatnonzero(fresh)
+        trace.add(rows[f], length[i][f], z, cells[i][f], nodes[f], weights[f])
+        state.active[rows] = False
+        state.status[rows] = END
+    i = np.flatnonzero(~ending)
+    if not len(i):
+        return
+    rows = mine[i]
+    emit = t_exit[i] > state.t[rows] + c.slack[nxt[i]]
+    e = i[emit]
+    if len(e):
+        trace.add(mine[e], t_exit[e], z, cells[e], exit_nodes[e], exit_weights[e])
+        state.nodes[mine[e]], state.weights[mine[e]] = exit_nodes[e], exit_weights[e]
+        state.hops[mine[e]] = 0
+    state.t[rows] = t_exit[i]
+    other, face = mesh.neighbors(cells[i], c.face[nxt[i]])
+    off = other < 0
+    state.cell[rows] = np.where(off, cells[i], other)
+    state.face[rows] = np.where(off, c.face[nxt[i]], face)
+    _leave(state, rows[off])
+
+
+def _leave(state: _State, rows: IntArray) -> None:
+    """Stop lines that left their zone, to look for the next zone ahead."""
+    state.active[rows] = False
+    state.pending[rows] = True
+
+
+def _reenter(
+    meshes: list[Mesh], lines: _Lines, state: _State, trace: _Trace, rows: IntArray
+) -> None:
+    """Take lines that left a zone into the first zone ahead, or end them.
+
+    A line goes on through the first boundary face ahead of it, of any zone, whose
+    cell holds a piece of it past the face: at the point where it left, into a
+    zone next to the one it left, or further on, around a concave wall. A point
+    is added where it comes in again; the piece outside has no cell.
+    """
+    state.pending[rows] = False
+    count = len(rows)
+    a = lines.start[rows] + state.t[rows][:, None] * lines.unit[rows]
+    b = lines.start[rows] + lines.length[rows][:, None] * lines.unit[rows]
+    best = np.full(count, np.inf)
+    zone = np.full(count, -1, dtype=np.int64)
+    cell = np.full(count, -1, dtype=np.int64)
+    face = np.full(count, -1, dtype=np.int64)
+    nodes = np.zeros((count, 8), dtype=np.int64)
+    weights = np.zeros((count, 8))
+    slack = np.zeros(count)
+    for z, mesh in enumerate(meshes):
+        bound = mesh.boundary
+        seg, hit = bound.hits(a, b)
+        if not len(seg):
+            continue
+        cells, faces = bound.cells[hit], bound.faces[hit]
+        rings = mesh.rings(cells)[np.arange(len(hit)), faces][:, None, :]
+        c = crossings(mesh, cells, lines, rows[seg], rings=rings)
+        ahead = c.t >= state.t[rows[seg[c.row]]] - c.slack
+        ahead &= c.t < best[seg[c.row]]
+        if not ahead.any():
+            continue
+        k = np.flatnonzero(ahead)
+        holds, _, _, _ = _pieces_at(mesh, cells[c.row[k]], lines, rows[seg[c.row[k]]], c.t[k])
+        k = k[holds]
+        if not len(k):
+            continue
+        k = k[np.lexsort((c.t[k], seg[c.row[k]]))]
+        line, first = np.unique(seg[c.row[k]], return_index=True)
+        k = k[first]
+        better = c.t[k] < best[line]
+        line, k = line[better], k[better]
+        best[line] = c.t[k]
+        zone[line], cell[line] = z, cells[c.row[k]]
+        face[line] = faces[c.row[k]]
+        nodes[line], weights[line] = _pad8(c.nodes[k]), _pad8(c.weights[k])
+        slack[line] = c.slack[k]
+    found = zone >= 0
+    gone = rows[~found]
+    state.status[gone] = LEFT
+    i = np.flatnonzero(found)
+    if not len(i):
+        return
+    moved = rows[i]
+    gap = best[i] > state.t[moved] + slack[i]
+    if gap.any():
+        g = i[gap]
+        for z in np.unique(zone[g]):
+            at = g[zone[g] == z]
+            trace.add(rows[at], best[at], int(z), -1, nodes[at], weights[at])
+    state.hops[moved] = np.where(gap, 0, state.hops[moved] + 1)
+    stuck = moved[state.hops[moved] > _HOPS]
+    state.status[stuck] = LEFT
+    go = moved[state.hops[moved] <= _HOPS]
+    pick = i[state.hops[moved] <= _HOPS]
+    state.zone[go], state.cell[go], state.face[go] = zone[pick], cell[pick], face[pick]
+    state.t[go] = np.maximum(best[pick], state.t[go])
+    state.nodes[go], state.weights[go] = nodes[pick], weights[pick]
+    state.active[go] = True
+
+
+def _pad8(a: npt.NDArray[Any]) -> npt.NDArray[Any]:
+    if a.shape[1] == 8:
+        return a
+    if np.issubdtype(a.dtype, np.integer):  # pad with the first node, weight 0
+        return np.c_[a, np.repeat(a[:, :1], 8 - a.shape[1], axis=1)]
+    return np.c_[a, np.zeros((len(a), 8 - a.shape[1]))]
+
+
+def _around(
+    mesh: Mesh, lines: _Lines, state: _State, which: IntArray, t: FloatArray
+) -> IntArray:
+    """Return a cell around the last point of each line holding a piece after *t*.
+
+    A line through a node or along an edge touches cells there at one point; the
+    one it goes on in shares a node with that point.
+
+    Returns:
+        The cell for each line, -1 for none.
+    """
+    out = np.full(len(which), -1, dtype=np.int64)
+    corners = mesh.cell_nodes(state.cell[which])
+    entry, around = mesh.cells_around(corners.ravel())
+    owner = entry // corners.shape[1]
+    pairs = np.unique(np.column_stack([owner, around]), axis=0)
+    owner, around = pairs[:, 0], pairs[:, 1]
+    keep = around != state.cell[which][owner]
+    owner, around = owner[keep], around[keep]
+    if not len(owner):
+        return out
+    holds, c, before, after = _pieces_at(mesh, around, lines, which[owner], t[owner])
+    # It holds a piece of the line at t and after it
+    good = holds & (before >= 0)
+    if good.any():
+        g = np.flatnonzero(good)
+        first = np.unique(owner[g], return_index=True)[1]
+        out[owner[g][first]] = around[g][first]
+    return out
+
+
+# ======================================================================================
+# Batches
+# ======================================================================================
+
+
+@dataclass
+class LineBatch:
+    """The points of a batch of lines, flat, line ``l`` at ``offsets[l]:offsets[l+1]``.
+
+    Attributes:
+        offsets: ``(m + 1,)`` where each line's points start.
+        distance: Distance of each point from the start of its line.
+        points: ``(n, d)`` the points, one coordinate per grid variable.
+        values: The values of each variable: nodal variables at the points,
+            cell-centered ones per piece between two points of a line, line
+            ``l``'s at ``pieces[l]:pieces[l + 1]``.
+        pieces: ``(m + 1,)`` where each line's pieces start, one fewer than
+            its points.
+        status: How each line ended: ``"end"`` at its end, ``"left"`` when it
+            left the zones first, ``"outside"`` when no cell holds its start.
+        lines: The index of each line among all the lines given.
+    """
+
+    offsets: IntArray
+    distance: FloatArray
+    points: FloatArray
+    values: dict[str, FloatArray]
+    status: npt.NDArray[np.str_]
+    lines: IntArray
+    pieces: IntArray = field(default_factory=lambda: np.zeros(1, np.int64))
+    _ends: FloatArray = field(repr=False, default_factory=lambda: np.zeros((0, 0)))
+    _zone: IntArray = field(repr=False, default_factory=lambda: np.zeros(0, np.int64))
+    _cell: IntArray = field(repr=False, default_factory=lambda: np.zeros(0, np.int64))
+    _run: Any = field(repr=False, default=None)
+
+    def __len__(self) -> int:
+        return len(self.offsets) - 1
+
+    def line(self, index: int) -> slice:
+        """Return the slice of the points of line *index* of the batch."""
+        return slice(int(self.offsets[index]), int(self.offsets[index + 1]))
+
+    def piece(self, index: int) -> slice:
+        """Return the slice of the pieces of line *index*, for cell-centered values."""
+        return slice(int(self.pieces[index]), int(self.pieces[index + 1]))
+
+    def extend(self, ends: npt.ArrayLike) -> LineBatch:
+        """Return the lines from where they ended to new *ends*, ``(m, d)``.
+
+        A line that reached its end starts again in the cell it ended in; a line
+        that left the zones or had no start is searched for again.
+
+        Raises:
+            ValueError: If *ends* is not one point per line of the batch.
+        """
+        ends = np.asarray(ends, dtype=np.float64)
+        if ends.shape != self._ends.shape:
+            raise ValueError(
+                f"Give one end per line, {self._ends.shape}, got {ends.shape}."
+            )
+        reached = self.status == END
+        cells = np.where(reached, self._cell, -1)
+        return self._run(self._ends, ends, self._zone, cells, self.lines)
+
+
+class Run:
+    """The zones and variables lines are taken through."""
+
+    def __init__(
+        self,
+        ds: Dataset,
+        zones: list[Zone],
+        grid: Sequence[str],
+        variables: list[str],
+    ) -> None:
+        self.zones = zones
+        self.grid = tuple(grid)
+        self.meshes = [mesh_of(z, grid) for z in zones]
+        self.variables = variables
+        self.flat: list[dict[str, tuple[ValueLocation, FloatArray] | None]] = []
+        for zone in zones:
+            arrays: dict[str, tuple[ValueLocation, FloatArray] | None] = {}
+            for name in variables:
+                var = zone.variables[name]
+                values = var._values
+                arrays[name] = (
+                    None
+                    if values is None
+                    else (
+                        var._location,
+                        np.ravel(values, order="F").astype(np.float64, copy=False),
+                    )
+                )
+            self.flat.append(arrays)
+
+    def batches(
+        self, starts: FloatArray, ends: FloatArray, cells: Any, size: int
+    ) -> Iterator[LineBatch]:
+        zone_of, cell_of = cells
+        for first in range(0, len(starts), size):
+            part = slice(first, first + size)
+            yield self(
+                starts[part],
+                ends[part],
+                None if zone_of is None else zone_of[part],
+                None if cell_of is None else cell_of[part],
+                np.arange(first, min(first + size, len(starts))),
+            )
+
+    def __call__(
+        self,
+        starts: FloatArray,
+        ends: FloatArray,
+        zones: IntArray | None,
+        cells: IntArray | None,
+        index: IntArray,
+    ) -> LineBatch:
+        lines = _lines(starts, ends)
+        if cells is not None:
+            cells = np.asarray(cells, dtype=np.int64)
+            missing = cells < 0
+            if missing.any():  # search those again
+                zone_found, cell_found = _first_cells(self.meshes, lines, None, None)
+                zones = (
+                    np.zeros(len(cells), dtype=np.int64) if zones is None else zones.copy()
+                )
+                zones[missing] = zone_found[missing]
+                cells = np.where(missing, cell_found, cells)
+        trace, status, zone, cell = walk(self.meshes, lines, zones, cells)
+        return self._batch(trace, status, zone, cell, lines, ends, index)
+
+    def _batch(self, trace, status, zone, cell, lines, ends, index) -> LineBatch:
+        count = len(lines.length)
+        if trace.line:
+            line = np.concatenate(trace.line)
+            t = np.concatenate(trace.t)
+            zone_of = np.concatenate(trace.zone)
+            cell_of = np.concatenate(trace.cell)
+            nodes = np.concatenate([_pad8(n) for n in trace.nodes])
+            weights = np.concatenate([_pad8(w) for w in trace.weights])
+        else:
+            line = np.zeros(0, dtype=np.int64)
+            t = np.zeros(0)
+            zone_of = cell_of = np.zeros(0, dtype=np.int64)
+            nodes = np.zeros((0, 8), dtype=np.int64)
+            weights = np.zeros((0, 8))
+        order = np.lexsort((t, line))
+        line, t, zone_of, cell_of = line[order], t[order], zone_of[order], cell_of[order]
+        nodes, weights = nodes[order], weights[order]
+        offsets = np.searchsorted(line, np.arange(count + 1))
+        points = lines.start[line] + t[:, None] * lines.unit[line]
+        first = np.zeros(len(line), dtype=bool)
+        first[offsets[:-1][offsets[:-1] < len(line)]] = True
+        values: dict[str, FloatArray] = {}
+        for name in self.variables:
+            nodal = np.full(len(line), np.nan)
+            piece = np.full(len(line), np.nan)
+            for z in range(len(self.meshes)):
+                arrays = self.flat[z][name]
+                rows = zone_of == z
+                if arrays is None or not rows.any():
+                    continue
+                location, flat = arrays
+                if location is ValueLocation.NODAL:
+                    w = weights[rows]
+                    # A weight of 0 takes nothing, not even a NaN
+                    terms = np.where(w != 0.0, flat[nodes[rows]] * w, 0.0)
+                    nodal[rows] = terms.sum(axis=1)
+                else:
+                    has = rows & (cell_of >= 0)
+                    piece[has] = flat[cell_of[has]]
+            if self.flat[0][name] is not None and self.flat[0][name][0] is not ValueLocation.NODAL:
+                values[name] = piece[~first]
+            else:
+                values[name] = nodal
+        return LineBatch(
+            offsets=offsets,
+            distance=t,
+            points=points,
+            values=values,
+            status=status,
+            lines=index,
+            pieces=np.concatenate([[0], np.cumsum(np.maximum(np.diff(offsets) - 1, 0))]),
+            _ends=ends,
+            _zone=zone,
+            _cell=cell,
+            _run=self,
+        )

@@ -5020,27 +5020,16 @@ class Dataset:
             >>> profile = ds.slice_line((0.4, 0.069, 0.0), (0.4, 0.072, 0.0))
             >>> profile.plot.line("uvel", "y")
         """
+        from ._lines import line_planes
         from ._probe import as_points
         from ._slicing import Cut, slice_dataset
 
         grid = tuple(self.grid)
+        if len(grid) not in (2, 3):
+            raise ValueError(f"A line needs a grid of 2 or 3 variables, got {grid}.")
         a = as_points(start, len(grid))[0]
         b = as_points(end, len(grid))[0]
-        direction = b - a
-        length = float(np.linalg.norm(direction))
-        if length == 0.0:
-            raise ValueError("The line needs two different points.")
-        unit = direction / length
-        if len(grid) == 3:
-            helper = np.eye(3)[int(np.argmin(np.abs(unit)))]
-            first = np.cross(unit, helper)
-            first /= np.linalg.norm(first)
-            second = np.cross(unit, first)
-            normals = [first, second]
-        elif len(grid) == 2:
-            normals = [np.array([-unit[1], unit[0]])]
-        else:
-            raise ValueError(f"A line needs a grid of 2 or 3 variables, got {grid}.")
+        unit, _, normals = line_planes(a, b)
         planes = [(tuple(n), float(-n @ a)) for n in normals]
         clip = [(tuple(unit), float(-unit @ a)), (tuple(-unit), float(unit @ b))]
         label = f"line {tuple(float(v) for v in a)} to {tuple(float(v) for v in b)}"
