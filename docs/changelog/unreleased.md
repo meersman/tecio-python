@@ -61,9 +61,10 @@
   is found either way along it, with the same points and the values of one
   cell for each piece. `Dataset.slice` takes the faces of such a step, too. A
   line along an edge of a volume turned about it, which one of its planes
-  only touches, is now found, and a node off a plane by the rounding of
-  float64 is on it. A face in the plane between cells whose nodes there are
-  not merged is cut once.
+  only touches, is now found, at the start of a line or partway along it, in
+  a zone of its own or one also holding other cells, and a node off a plane by
+  the rounding of float64 is on it. A face in the plane between cells whose
+  nodes there are not merged is cut once.
 - **Memory of probes.** `Dataset.probe` locates the points 32,768 at a time:
   the pairs of points and boxes of cells of all points at once took memory in
   proportion to the points, 16.7 GiB for a million points in a stretched

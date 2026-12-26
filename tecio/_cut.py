@@ -806,7 +806,7 @@ def _places(
 
     Cells meeting on the plane with nodes of their own there, as blocks joined
     without merging their nodes, have their faces in the plane at one place.
-    Points within the rounding of float64 are at one place.
+    Points within the rounding of float64 of each axis are at one place.
     """
     from scipy.spatial import KDTree
 
@@ -815,9 +815,11 @@ def _places(
     if len(idx) < 2:
         return place
     xyz = np.column_stack([np.asarray(g, dtype=np.float64)[idx] for g in grid])
-    scale = float(np.abs(xyz).max())
-    tol = _ROUNDINGS * float(np.finfo(np.float64).eps) * max(scale, 1e-300)
-    pairs = KDTree(xyz).query_pairs(tol, output_type="ndarray")
+    # Within the rounding of each axis on its own: coordinates large along one
+    # axis do not make nodes apart along another one place
+    tol = _ROUNDINGS * float(np.finfo(np.float64).eps) * np.abs(xyz).max(axis=0)
+    scaled = xyz / np.where(tol > 0.0, tol, 1.0)
+    pairs = KDTree(scaled).query_pairs(1.0, p=np.inf, output_type="ndarray")
     if not len(pairs):
         return place
     _, label = csgraph.connected_components(
