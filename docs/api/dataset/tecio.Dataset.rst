@@ -79,6 +79,7 @@
       ~Dataset.set_reference_constant
       ~Dataset.set_reference_property
       ~Dataset.set_reference_variable
+      ~Dataset.set_strand
       ~Dataset.set_tensor
       ~Dataset.set_vector
       ~Dataset.share_connectivity

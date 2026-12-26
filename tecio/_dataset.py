@@ -1648,6 +1648,64 @@ class Dataset:
         """
         return tuple(sorted({z.solution_time for z in self._zones if z.strand_id > 0}))
 
+    def set_strand(self, strand_id: int | None = None, zones: ZoneKeys = None) -> int:
+        """Put zones on one strand, a time series of one zone per solution time.
+
+        For files that write each time step on a strand of its own: with the zones
+        on one strand, :meth:`stack_time`, :meth:`time_series` and :meth:`slice`
+        take them as one series with the default ``group="strand"``, and Tecplot
+        360 shows them as one transient zone in a file written from the dataset.
+        Zones on the strand already, and not named, stay on it. Strand 0 makes the
+        zones static.
+
+        Args:
+            strand_id: The strand, by default one no zone is on yet.
+            zones: Zones by 0-based index or title, all zones by default.
+
+        Returns:
+            The strand.
+
+        Raises:
+            ValueError: If no zone is selected, *strand_id* is negative, or the
+                strand would hold two zones at one solution time; nothing is
+                changed then.
+
+        Example:
+            >>> walls = [z.title for z in ds.zones if z.title.startswith("wall")]
+            >>> ds.set_strand(1, zones=walls)
+            1
+            >>> stacked = ds.stack_time(zones=walls)  # one series
+        """
+        picked = self._zone_indices(zones)
+        if not picked:
+            raise ValueError("No zones are selected.")
+        if strand_id is None:
+            strand_id = max((z.strand_id for z in self._zones), default=0) + 1
+        strand_id = int(strand_id)
+        if strand_id < 0:
+            raise ValueError(f"strand_id must not be negative, got {strand_id}")
+        if strand_id > 0:
+            chosen = set(picked)
+            members = sorted(
+                chosen
+                | {i for i, z in enumerate(self._zones) if z.strand_id == strand_id}
+            )
+            seen: dict[float, int] = {}
+            for i in members:
+                time = self._zones[i].solution_time
+                if time in seen:
+                    first, second = self._zones[seen[time]], self._zones[i]
+                    raise ValueError(
+                        f"Strand {strand_id} would hold zones {first.title!r} and "
+                        f"{second.title!r}, both at solution time {time}: a strand "
+                        "has one zone per time. Set the zones' solution_time first, "
+                        "or put them on strands of their own."
+                    )
+                seen[time] = i
+        for i in picked:
+            self._zones[i].strand_id = strand_id
+        return strand_id
+
     def _zone_indices(self, zones: ZoneKeys) -> list[int]:
         """Return the 0-based indices of the zones selected by *zones*."""
         if zones is None:
@@ -4717,7 +4775,8 @@ class Dataset:
         strand are combined with *group*: ``"mesh"`` makes a series of the zones of
         one type and size, ``"all"`` a series of all the zones given. Zones of other
         strands are never combined unless *group* says so, since zones of the same
-        size need not be the same region.
+        size need not be the same region; :meth:`set_strand` puts them on one
+        strand in the dataset instead.
 
         However they are grouped, the zones of a series must match: one zone type,
         the same dimensions or numbers of nodes and cells, the same connectivity in
@@ -4760,7 +4819,8 @@ class Dataset:
             strands = sorted({z.strand_id for s in series for z in s})
             hint = (
                 " When each sample is its own strand, combine them with "
-                "group='mesh' or group='all'."
+                "group='mesh' or group='all', or put them on one strand with "
+                "set_strand."
                 if all(len(s) == 1 for s in series)
                 else ""
             )
@@ -4789,7 +4849,8 @@ class Dataset:
         strand are combined with *group*: ``"mesh"`` makes a series of the zones of
         one type and size, ``"all"`` a series of all the zones given. Zones of other
         strands are never combined unless *group* says so, since zones of the same
-        size need not be the same region.
+        size need not be the same region; :meth:`set_strand` puts them on one
+        strand in the dataset instead.
 
         However they are grouped, the zones of a series must match: one zone type,
         the same dimensions or numbers of nodes and cells, the same connectivity in

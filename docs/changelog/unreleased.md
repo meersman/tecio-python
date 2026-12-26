@@ -37,6 +37,12 @@
   The volume zones must have cells of one dimension more; cells stored with
   repeated nodes, such as prisms as bricks, are matched by their distinct nodes,
   and volumes joined without merging their nodes by every node at a place.
+- **`Dataset.set_strand`** puts zones on one strand, for files that write each
+  time step as its own strand. `ds.set_strand(1, zones=walls)` makes the walls
+  one series for `stack_time`, `time_series` and `slice` with the default
+  grouping, and one transient zone in Tecplot 360 in a file written from the
+  dataset. Without a strand it takes one no zone is on, and it refuses a strand
+  with two zones at one solution time.
 
 ### Changed
 
