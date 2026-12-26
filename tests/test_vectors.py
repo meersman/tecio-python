@@ -1832,6 +1832,41 @@ class TestNormalsToward:
         n = wall.normals(toward=volume).stack()
         np.testing.assert_allclose(n[:, :2], [[0.0, 1.0]], atol=0)
 
+    @pytest.mark.parametrize("gap", [1e-4, 1e-7])
+    @pytest.mark.parametrize("x0", [0.0, 1000.0])
+    @pytest.mark.parametrize("order", [[0, 1], [1, 0]])
+    def test_nearest_zone(self, x0: float, order: list[int], gap: float) -> None:
+        """The cell at the wall decides, whichever volume zone it is in.
+
+        Demonstrates:
+        - Ordered float32 zones of one cell at y = -1 to -gap and y = 0 to 1, in
+          either order of *toward*: the wall at y = 0 turns up
+        - Equally near cells in two zones: the first zone decides
+        """
+        ds = Dataset()
+        x, y = np.meshgrid(
+            np.array([0, 1], dtype=np.float32) + np.float32(x0),
+            np.array([0, 1], dtype=np.float32),
+            indexing="ij",
+        )
+        above = ds.create_ordered_zone(title="above", data={"x": x, "y": y})
+        below = ds.create_ordered_zone(
+            title="below",
+            data={"x": x, "y": (y - 1) * np.float32(1 - gap) - np.float32(gap)},
+        )
+        wall = ds.create_ordered_zone(
+            title="wall",
+            data={"x": x[:, 0].copy(), "y": np.zeros(2, dtype=np.float32)},
+        )
+        ds.set_grid("x", "y")
+        volumes = [[above, below][i] for i in order]
+        n = wall.normals(toward=volumes).stack()
+        np.testing.assert_allclose(n[:, :2], [[0.0, 1.0]], atol=0)
+        mirror = ds.create_ordered_zone(title="mirror", data={"x": x, "y": -y})
+        for first, second, up in ((above, mirror, 1.0), (mirror, above, -1.0)):
+            n = wall.normals(toward=[first, second]).stack()
+            np.testing.assert_allclose(n[:, :2], [[0.0, up]], atol=0)
+
     def test_toward_no_connectivity(self) -> None:
         """A volume whose connectivity is not assigned yet says so."""
         ds, _ = self._flow_2d()
