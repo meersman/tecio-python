@@ -554,6 +554,40 @@ class TestDatPointFormat:
                 zone.variables[1].values.ravel(), [10, 20, 30]
             )
 
+    @pytest.mark.parametrize(
+        ("location", "packing"),
+        [("CELLCENTERED", DataPacking.BLOCK), ("NODAL", DataPacking.POINT)],
+    )
+    def test_default_packing_cell_centered(
+        self, output_path: Callable, location: str, packing: DataPacking
+    ) -> None:
+        """A cell-centered variable makes the default BLOCK, as Tecplot writes it.
+
+        Demonstrates:
+        - ``ZONE I=3, VARLOCATION=([3]=CELLCENTERED)`` with no packing: BLOCK, X
+          and Y as written, P at the 2 cells
+        - ``VARLOCATION=([3]=NODAL)``: still POINT
+        """
+        if packing is DataPacking.BLOCK:
+            body = "1 2 3\n10 20 30\n100 200\n"
+            p = [100, 200]
+        else:
+            body = "1 10 100\n2 20 200\n3 30 300\n"
+            p = [100, 200, 300]
+        path = _write_text_fixture(
+            output_path,
+            "packing.dat",
+            f'VARIABLES = "X" "Y" "P"\nZONE I=3, VARLOCATION=([3]={location})\n{body}',
+        )
+        with tecio.open(str(path)) as reader:
+            zone = reader.zones[0]
+            assert zone.datapacking is packing
+            np.testing.assert_array_equal(zone.variables[0].values.ravel(), [1, 2, 3])
+            np.testing.assert_array_equal(
+                zone.variables[1].values.ravel(), [10, 20, 30]
+            )
+            np.testing.assert_array_equal(zone.variables[2].values.ravel(), p)
+
     def test_read_point_ordered_no_dimensions(self, output_path: Callable) -> None:
         """Legacy ``F=POINT`` with no I/J/K infers the point count from data.
 

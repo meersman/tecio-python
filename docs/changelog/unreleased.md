@@ -21,4 +21,5 @@
   `ZONETYPE`, such as a bare `ZONE T="..."` or one with only `I=`, is of the
   legacy format, whose default is `POINT`; 0.5.3 read it as `BLOCK`, giving the
   values of the wrong variables without an error. A header with `ZONETYPE` is
-  still `BLOCK` by default.
+  still `BLOCK` by default, and so is one with a cell-centered variable in
+  `VARLOCATION`, which Tecplot writes only in `BLOCK`.
