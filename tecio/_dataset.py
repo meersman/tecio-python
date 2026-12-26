@@ -149,7 +149,9 @@ from ._zone import (
     Zone,
     _as_sizes,
     _cell_dims,
+    _free_strand,
     _Plan,
+    _strand,
     as_zone_type,
     remap_face_neighbor_zones,
 )
@@ -245,7 +247,8 @@ def _select(
             0-based index or an exact name.
         names: Names of the items, in order.
         kind: ``"variable"`` or ``"zone"``, for error messages.
-        all_matches: A name selects every item of that name instead of the first.
+        all_matches: A name selects every item of that name instead of the first,
+            and each item is selected once, where it is first selected.
         missing_ok: Skip a name that is not in *names* instead of raising.
 
     Raises:
@@ -255,15 +258,28 @@ def _select(
         return list(range(len(names)))
     listed = [keys] if isinstance(keys, (str, int, np.integer)) else list(keys)
     indices: list[int] = []
+    # The items of each name, found once for all keys
+    by_name: dict[str, list[int]] | None = None
+    if any(isinstance(key, str) for key in listed):
+        by_name = {}
+        for i, name in enumerate(names):
+            by_name.setdefault(name, []).append(i)
+    done: set[str] = set()
     for key in listed:
         if isinstance(key, str):
-            matches = [i for i, name in enumerate(names) if name == key]
+            assert by_name is not None
+            matches = by_name.get(key, [])
             if not matches and not missing_ok:
                 raise KeyError(f"No {kind} named {key!r}. Available: {list(names)}")
-            indices += matches if all_matches else matches[:1]
+            if all_matches:
+                if key not in done:
+                    done.add(key)
+                    indices += matches
+            else:
+                indices += matches[:1]
         else:
             indices.append(_as_index(key, len(names), kind))
-    return indices
+    return list(dict.fromkeys(indices)) if all_matches else indices
 
 
 def _unique_names(names: Sequence[str]) -> list[str]:
@@ -1647,6 +1663,72 @@ class Dataset:
             ...     pressure = [z["p"] for z in ds.zones if z.solution_time == t]
         """
         return tuple(sorted({z.solution_time for z in self._zones if z.strand_id > 0}))
+
+    def set_strand(self, strand_id: int | None = None, zones: ZoneKeys = None) -> int:
+        """Put zones on one strand, a time series of one zone per solution time.
+
+        For files that write each time step on a strand of its own: with the zones
+        on one strand, :meth:`stack_time`, :meth:`time_series` and :meth:`slice`
+        take them as one series with the default ``group="strand"``, and Tecplot
+        360 shows them as one transient zone in a file written from the dataset.
+        Zones on the strand already, and not named, stay on it. Strand 0 makes the
+        zones static.
+
+        Args:
+            strand_id: The strand, by default one no zone is on yet.
+            zones: Zones by 0-based index or title, all zones by default.
+
+        Returns:
+            The strand.
+
+        Raises:
+            TypeError: If *strand_id* is not an integer.
+            ValueError: If no zone is selected, *strand_id* is out of the range
+                files hold, 0 to 2**31 - 1, or the strand would hold two zones at
+                one solution time or one at a time that is not finite; nothing is
+                changed then.
+
+        Example:
+            >>> walls = [
+            ...     i for i, z in enumerate(ds.zones) if z.title.startswith("wall")
+            ... ]
+            >>> ds.set_strand(1, zones=walls)
+            1
+            >>> stacked = ds.stack_time(zones=walls)  # one series
+        """
+        picked = self._zone_indices(zones)
+        if not picked:
+            raise ValueError("No zones are selected.")
+        if strand_id is None:
+            strand_id = _free_strand({z.strand_id for z in self._zones})
+        strand_id = _strand(strand_id)
+        if strand_id > 0:
+            chosen = set(picked)
+            members = sorted(
+                chosen
+                | {i for i, z in enumerate(self._zones) if z.strand_id == strand_id}
+            )
+            seen: dict[float, int] = {}
+            for i in members:
+                time = self._zones[i].solution_time
+                if not math.isfinite(time):
+                    raise ValueError(
+                        f"Strand {strand_id} would hold zone "
+                        f"{self._zones[i].title!r} at solution time {time}: a "
+                        "strand's times must be finite. Set its solution_time first."
+                    )
+                if time in seen:
+                    first, second = self._zones[seen[time]], self._zones[i]
+                    raise ValueError(
+                        f"Strand {strand_id} would hold zones {first.title!r} and "
+                        f"{second.title!r}, both at solution time {time}: a strand "
+                        "has one zone per time. Set the zones' solution_time first, "
+                        "or put them on strands of their own."
+                    )
+                seen[time] = i
+        for i in picked:
+            self._zones[i].strand_id = strand_id
+        return strand_id
 
     def _zone_indices(self, zones: ZoneKeys) -> list[int]:
         """Return the 0-based indices of the zones selected by *zones*."""
@@ -4717,7 +4799,8 @@ class Dataset:
         strand are combined with *group*: ``"mesh"`` makes a series of the zones of
         one type and size, ``"all"`` a series of all the zones given. Zones of other
         strands are never combined unless *group* says so, since zones of the same
-        size need not be the same region.
+        size need not be the same region; :meth:`set_strand` puts them on one
+        strand in the dataset instead.
 
         However they are grouped, the zones of a series must match: one zone type,
         the same dimensions or numbers of nodes and cells, the same connectivity in
@@ -4760,7 +4843,8 @@ class Dataset:
             strands = sorted({z.strand_id for s in series for z in s})
             hint = (
                 " When each sample is its own strand, combine them with "
-                "group='mesh' or group='all'."
+                "group='mesh' or group='all', or put them on one strand with "
+                "set_strand."
                 if all(len(s) == 1 for s in series)
                 else ""
             )
@@ -4789,7 +4873,8 @@ class Dataset:
         strand are combined with *group*: ``"mesh"`` makes a series of the zones of
         one type and size, ``"all"`` a series of all the zones given. Zones of other
         strands are never combined unless *group* says so, since zones of the same
-        size need not be the same region.
+        size need not be the same region; :meth:`set_strand` puts them on one
+        strand in the dataset instead.
 
         However they are grouped, the zones of a series must match: one zone type,
         the same dimensions or numbers of nodes and cells, the same connectivity in
