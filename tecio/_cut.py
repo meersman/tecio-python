@@ -95,6 +95,7 @@ class Source:
     dims: tuple[int, ...] | None = None  # natural dimensions of an ordered zone
     num_nodes: int = 0
     _precision: FloatArray | None = None
+    _arithmetic: FloatArray | None = None
 
     @property
     def precision(self) -> FloatArray:
@@ -110,6 +111,17 @@ class Source:
     def on_plane(self, normal: Sequence[float], offset: float) -> float:
         """Return how far from a plane a node may be and still be on it."""
         return _on_plane(self.precision, normal, offset)
+
+    @property
+    def arithmetic(self) -> FloatArray:
+        """The rounding of float64 arithmetic on each grid variable, at its largest.
+
+        A node is on a plane within this, by the rounding of computing where it
+        is from the plane, not of how its coordinates are stored.
+        """
+        if self._arithmetic is None:
+            self._arithmetic = np.array([_rounding64(g) for g in self.grid])
+        return self._arithmetic
 
     @property
     def is_poly(self) -> bool:
@@ -243,37 +255,74 @@ def ordered_cells(dims: tuple[int, ...]) -> IntArray:
 
 
 def crossed_cells(
-    src: Source, positive: npt.NDArray[np.bool_]
-) -> tuple[IntArray, IntArray]:
-    """Return the corners and ids of the cells with nodes on both sides."""
+    src: Source,
+    positive: npt.NDArray[np.bool_],
+    on: npt.NDArray[np.bool_] | None = None,
+    need: int = 0,
+) -> tuple[IntArray, IntArray, IntArray, IntArray]:
+    """Return the corners and ids of the cells with nodes on both sides.
+
+    With *on*, also the cells on the positive side with *need* or more corners
+    on the plane, which may hold a face in it, from the same pass.
+
+    Returns:
+        The corners and ids of the crossed cells, and of those on the plane.
+    """
+    width = {3: 8, 2: 4}.get(src.dimension, 2)
+    none = np.zeros((0, width), dtype=np.int64), np.zeros(0, dtype=np.int64)
     if src.zone.zone_type is ZoneType.ORDERED and src.dims is not None:
         dims = src.dims
         side = positive.reshape(dims, order="F")
+        at = None if on is None else on.reshape(dims, order="F")
         cell_dims = tuple(n - 1 for n in dims)
-        corners = np.ndindex(*(2,) * len(dims))
         any_side = np.zeros(cell_dims, dtype=bool)
         all_side = np.ones(cell_dims, dtype=bool)
-        for corner in corners:
-            view = side[
-                tuple(slice(c, c + n) for c, n in zip(corner, cell_dims, strict=True))
-            ]
-            any_side |= view
-            all_side &= view
-        index = np.nonzero(any_side & ~all_side)
-        ids = np.ravel_multi_index(index, cell_dims, order="F").astype(np.int64)
-        order = np.argsort(ids)
-        index = tuple(i[order] for i in index)
-        return _ordered_corners(dims, index), ids[order]
-    picked_corners, picked_ids = [], []
+        count = np.zeros(cell_dims, dtype=np.int8) if at is not None else None
+        for corner in np.ndindex(*(2,) * len(dims)):
+            window = tuple(
+                slice(c, c + n) for c, n in zip(corner, cell_dims, strict=True)
+            )
+            any_side |= side[window]
+            all_side &= side[window]
+            if count is not None and at is not None:
+                count += at[window]
+        out = []
+        masks = [any_side & ~all_side]
+        if count is not None:
+            # A face inside the index range has a cell on either side: only a
+            # cell at its edge can hold a face of the boundary
+            edge = np.zeros(cell_dims, dtype=bool)
+            for axis, size in enumerate(cell_dims):
+                first = [slice(None)] * len(cell_dims)
+                first[axis] = slice(0, 1)
+                edge[tuple(first)] = True
+                first[axis] = slice(size - 1, size)
+                edge[tuple(first)] = True
+            masks.append(all_side & (count >= need) & edge)
+        for mask in masks:
+            index = np.nonzero(mask)
+            ids = np.ravel_multi_index(index, cell_dims, order="F").astype(np.int64)
+            order = np.argsort(ids)
+            index = tuple(i[order] for i in index)
+            out += [_ordered_corners(dims, index), ids[order]]
+        if count is None:
+            out += list(none)
+        return out[0], out[1], out[2], out[3]
+    picked: list[list[IntArray]] = [[], [], [], []]
     for corners, ids in src.blocks():
         side = positive[corners]
-        cut = side.any(axis=1) & ~side.all(axis=1)
-        picked_corners.append(corners[cut])
-        picked_ids.append(ids[cut])
-    if not picked_corners:
-        width = {3: 8, 2: 4}.get(src.dimension, 2)
-        return np.zeros((0, width), dtype=np.int64), np.zeros(0, dtype=np.int64)
-    return np.concatenate(picked_corners), np.concatenate(picked_ids)
+        everywhere = side.all(axis=1)
+        cut = side.any(axis=1) & ~everywhere
+        picked[0].append(corners[cut])
+        picked[1].append(ids[cut])
+        if on is not None:
+            quiet = everywhere & (on[corners].sum(axis=1) >= need)
+            picked[2].append(corners[quiet])
+            picked[3].append(ids[quiet])
+    for k, empty in zip(range(4), (*none, *none), strict=True):
+        picked[k] = picked[k] or [empty]
+    a, b, c, d = (np.concatenate(p) for p in picked)
+    return a, b, c, d
 
 
 # ======================================================================================
@@ -454,6 +503,13 @@ class Within:
 
 
 WITHIN = Within()
+
+
+class Touch:
+    """What a cut returns for a zone the plane only touches, at nodes or an edge."""
+
+
+TOUCH = Touch()
 _ROUNDINGS = 4.0  # roundings of a coordinate a point may be off a plane on it
 
 
@@ -462,6 +518,14 @@ def _rounding(values: npt.NDArray[Any]) -> float:
     if not len(values) or not np.issubdtype(values.dtype, np.floating):
         return 0.0
     eps = float(np.finfo(values.dtype).eps)
+    return _ROUNDINGS * eps * float(np.max(np.abs(values)))
+
+
+def _rounding64(values: npt.NDArray[Any]) -> float:
+    """Return a few roundings of float64 at the largest magnitude of *values*."""
+    if not len(values):
+        return 0.0
+    eps = float(np.finfo(np.float64).eps)
     return _ROUNDINGS * eps * float(np.max(np.abs(values)))
 
 
@@ -477,6 +541,20 @@ def _on_plane(precision: FloatArray, normal: Sequence[float], offset: float) -> 
     return (float(n @ precision) + _ROUNDINGS * eps * abs(float(offset))) / scale
 
 
+def snap(f: FloatArray, normal: Sequence[float], tolerance: float) -> FloatArray:
+    """Return *f*, 0 at the nodes within *tolerance* of the plane: on it.
+
+    A node off the plane by the rounding of float64 arithmetic is on it, as the
+    edge of a box turned 45 degrees about it is on a plane through the edge.
+    The rounding of float32 coordinates is not: it can be the size of a cell.
+    """
+    scale = float(np.linalg.norm(np.asarray(normal, dtype=np.float64)))
+    near = np.abs(f) <= tolerance * scale
+    if near.any():
+        f = np.where(near, 0.0, f)
+    return f
+
+
 def _within(f: FloatArray, normal: Sequence[float], tolerance: float) -> bool:
     """Return whether every node is within *tolerance* of the plane."""
     scale = float(np.linalg.norm(np.asarray(normal, dtype=np.float64)))
@@ -485,20 +563,23 @@ def _within(f: FloatArray, normal: Sequence[float], tolerance: float) -> bool:
 
 def cut_source(
     src: Source, normal: Sequence[float], offset: float, ordered: bool = True
-) -> Piece | Within | None:
+) -> Piece | Within | Touch | None:
     """Return what the plane leaves of a zone, ``None`` if it misses the zone.
 
     An ordered zone gives an ordered slice when *ordered* allows and one index
     crosses the plane once on every line, see :func:`ordered_cut`.
 
     Returns:
-        The piece, ``None`` if the plane misses the zone, or :data:`WITHIN` if
-        the zone lies in the plane.
+        The piece, ``None`` if the plane misses the zone, :data:`WITHIN` if the
+        zone lies in the plane, or :data:`TOUCH` if it meets the zone only at
+        nodes or along edges, as a plane through an edge of a box turned 45
+        degrees about it.
     """
     f = src.plane(normal, offset)
-    if src.dimension < 3 and _within(f, normal, src.on_plane(normal, offset)):
+    tolerance = src.on_plane(normal, offset)
+    if src.dimension < 3 and _within(f, normal, tolerance):
         return WITHIN
-    f = _sided(f)
+    f = _sided(snap(f, normal, _on_plane(src.arithmetic, normal, offset)))
     positive = f >= 0.0
     if positive.all() or not positive.any():
         return None
@@ -515,7 +596,8 @@ def cut_source(
                 ),
                 src.precision,
             )
-    return _carry(_cut(src, None, None, f, src.num_nodes), src.precision)
+    piece = _carry(_cut(src, None, None, f, src.num_nodes), src.precision)
+    return TOUCH if piece is None else piece
 
 
 def cut_piece(
@@ -536,7 +618,8 @@ def cut_piece(
     if piece.dimension == 0:
         scale = float(np.linalg.norm(np.asarray(normal, dtype=np.float64)))
         return _keep_points(piece, np.abs(f) <= tolerance * scale)
-    f = _sided(f)
+    own = np.array([_rounding64(c) for c in piece.coords.T])
+    f = _sided(snap(f, normal, _on_plane(own, normal, offset)))
     if piece.dims is not None and piece.dimension > 0:
         fast = ordered_cut(piece.dims, f)
         if fast is not None:
@@ -625,18 +708,40 @@ def _cut(
         assert piece is not None
         dimension = piece.dimension
     polygons = False
+    on = f == 0.0
+    # Faces in the plane are cut from the cells on its negative side; one on the
+    # boundary with its cell on the positive side is cut from that cell. Only
+    # when enough nodes are exactly on the plane to make a face
+    in_plane = dimension >= 2 and int(on.sum()) >= dimension
     if src is not None and src.is_poly:
         offsets, nodes, left, right = src.faces()
         segments, owners = _cut_faces(
             offsets, nodes, left, right, positive, f, src.grid, dimension
         )
+        if in_plane:
+            extra = _poly_faces_in_plane(offsets, nodes, left, right, f, dimension)
+            segments, owners = _join(segments, owners, extra)
         polygons = dimension == 3
     else:
+        quiet: list[tuple[IntArray, IntArray]] = []
         if blocks is None:
             assert src is not None
-            corners, ids = crossed_cells(src, positive)
+            corners, ids, on_corners, on_ids = crossed_cells(
+                src, positive, on if in_plane else None, dimension
+            )
             blocks = [(corners, ids)]
+            quiet = [(on_corners, on_ids)]
         segments, owners = _cut_blocks(blocks, positive, f, n, dimension)
+        if in_plane:
+            crossed = list(blocks)
+            if src is None:  # a piece's cells: those with no node below are quiet
+                crossed, quiet = [], []
+                for corners, ids in blocks:
+                    low = (f[corners] >= 0.0).all(axis=1)
+                    crossed.append((corners[~low], ids[~low]))
+                    quiet.append((corners[low], ids[low]))
+            extra = _faces_in_plane(crossed, quiet, f, dimension)
+            segments, owners = _join(segments, owners, extra)
     if not len(segments):
         return None
     if dimension == 1:  # line cells give points
@@ -657,6 +762,148 @@ def _cut(
     out = _finish(weights, coords, 2, rings, piece)
     out.polygons = polygons
     return out
+
+
+def _join(
+    segments: IntArray, owners: IntArray, extra: tuple[IntArray, IntArray]
+) -> tuple[IntArray, IntArray]:
+    """Return the segments and owners with *extra* ones after them.
+
+    Returns:
+        The segments and their owners.
+    """
+    if not len(extra[0]):
+        return segments, owners
+    return np.concatenate([segments, extra[0]]), np.concatenate([owners, extra[1]])
+
+
+def _distinct_sorted(rows: IntArray) -> IntArray:
+    """Return each row's distinct values, sorted, a repeat replaced by -1 first."""
+    rows = np.sort(rows, axis=1)
+    repeat = np.zeros(rows.shape, dtype=bool)
+    repeat[:, 1:] = rows[:, 1:] == rows[:, :-1]
+    return np.sort(np.where(repeat, -1, rows), axis=1)
+
+
+def _ring_segments(rings: IntArray, owners: IntArray) -> tuple[IntArray, IntArray]:
+    """Return the edges of node rings as segments, edges of a repeated node left out."""
+    u, v = rings, np.roll(rings, -1, axis=1)
+    keep = u != v
+    return (
+        np.column_stack([u[keep], v[keep]]),
+        np.broadcast_to(owners[:, None], u.shape)[keep],
+    )
+
+
+def _flat_faces(
+    blocks: Iterator[tuple[IntArray, IntArray]] | list[tuple[IntArray, IntArray]],
+    on: npt.NDArray[np.bool_],
+    dimension: int,
+) -> tuple[IntArray, IntArray, IntArray]:
+    """Return the faces of cells lying in the plane: keys, node rings and cells.
+
+    Cells are given by corners, faces of bricks in 3-D, edges of their rings in
+    2-D. A face needs *dimension* distinct nodes, so is not a point or an edge;
+    its key is its distinct nodes, sorted after -1 for each repeat.
+    """
+    keys, rings, owners = [], [], []
+    for corners, ids in blocks:
+        touch = on[corners].sum(axis=1) >= dimension
+        if not touch.any():
+            continue
+        corners, ids = corners[touch], ids[touch]
+        if dimension == 3:
+            faces = corners[:, np.asarray(_BRICK_FACES)]  # (k, 6, 4)
+        else:
+            faces = np.stack([corners, np.roll(corners, -1, axis=1)], axis=2)
+        per = faces.shape[1]
+        faces = faces.reshape(-1, faces.shape[2])
+        flat = on[faces].all(axis=1)
+        faces, owner = faces[flat], np.repeat(ids, per)[flat]
+        key = _distinct_sorted(faces)
+        enough = (key >= 0).sum(axis=1) >= dimension
+        keys.append(key[enough])
+        rings.append(faces[enough])
+        owners.append(owner[enough])
+    if not keys:
+        width = 4 if dimension == 3 else 2
+        empty = np.zeros((0, width), dtype=np.int64)
+        return empty, empty, np.zeros(0, dtype=np.int64)
+    return np.concatenate(keys), np.concatenate(rings), np.concatenate(owners)
+
+
+def _faces_in_plane(
+    crossed: list[tuple[IntArray, IntArray]],
+    quiet: list[tuple[IntArray, IntArray]],
+    f: FloatArray,
+    dimension: int,
+) -> tuple[IntArray, IntArray]:
+    """Return the boundary faces in the plane of cells on its positive side.
+
+    A face of a *quiet* cell, one with no node below the plane, lying in it is
+    the boundary unless a *crossed* cell has it too, which cuts it.
+
+    Returns:
+        The faces as segments of node keys, and the cell of each.
+    """
+    on = f == 0.0
+    keys, rings, owners = _flat_faces(quiet, on, dimension)
+    if not len(keys):
+        return np.zeros((0, 2), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    others, _, _ = _flat_faces(crossed, on, dimension)
+    both = np.concatenate([keys, others])
+    order = np.lexsort(both.T[::-1])
+    ranked = both[order]
+    same = np.zeros(len(both), dtype=bool)
+    if len(both) > 1:
+        equal = (ranked[1:] == ranked[:-1]).all(axis=1)
+        same[order[1:][equal]] = True
+        same[order[:-1][equal]] = True
+    alone = ~same[: len(keys)]
+    if rings.shape[1] == 2:  # an edge, in 2-D, is its own segment
+        return rings[alone], owners[alone]
+    return _ring_segments(rings[alone], owners[alone])
+
+
+def _poly_faces_in_plane(
+    offsets: IntArray,
+    nodes: IntArray,
+    left: IntArray,
+    right: IntArray,
+    f: FloatArray,
+    dimension: int,
+) -> tuple[IntArray, IntArray]:
+    """Return the boundary faces in the plane of poly cells on its positive side."""
+    counts = np.diff(offsets)
+    face_of = np.repeat(np.arange(len(counts)), counts)
+    on_face = np.bincount(face_of, weights=f[nodes] == 0.0, minlength=len(counts))
+    flat = (on_face == counts) & (counts >= dimension) & ((left < 0) | (right < 0))
+    if not flat.any():
+        return np.zeros((0, 2), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    # The lowest value at a node of each cell: no node below the plane
+    cells = max(int(left.max(initial=-1)), int(right.max(initial=-1))) + 1
+    low = np.full(cells, np.inf)
+    face_low = np.minimum.reduceat(f[nodes], offsets[:-1]) if len(nodes) else low[:0]
+    for side in (left, right):
+        has = side >= 0
+        np.minimum.at(low, side[has], face_low[has])
+    segments, owners = [], []
+    for count in np.unique(counts[flat]):
+        faces = np.flatnonzero(flat & (counts == count))
+        cell = np.where(left[faces] >= 0, left[faces], right[faces])
+        keep = low[cell] >= 0.0
+        rings = nodes[offsets[faces[keep]][:, None] + np.arange(count)]
+        if dimension == 2:
+            seg = rings[:, :2]
+            segments.append(seg[seg[:, 0] != seg[:, 1]])
+            owners.append(cell[keep][seg[:, 0] != seg[:, 1]])
+        else:
+            seg, own = _ring_segments(rings, cell[keep])
+            segments.append(seg)
+            owners.append(own)
+    if not segments:
+        return np.zeros((0, 2), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    return np.concatenate(segments), np.concatenate(owners)
 
 
 def _apply(

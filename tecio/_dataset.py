@@ -5001,6 +5001,13 @@ class Dataset:
         is cut by two planes that hold it, or one in a 2-D grid. Lines run from
         *start* towards *end*.
 
+        A line along a face goes through the cells on one side of it, those on
+        the negative side of its planes, and through the cells on the other side
+        where that side has none, as past a step in a wall; a cell-centered
+        value is of one of the cells, never a mean. A line along an edge of a
+        volume that a plane only touches, as a box turned 45 degrees about it,
+        is cut by other planes through it.
+
         Args:
             start: First point, one coordinate per grid variable.
             end: Last point.
@@ -5059,8 +5066,9 @@ class Dataset:
         around a concave wall, into the first zone ahead; the piece in the gap
         has no cell. A line on a face or along an edge goes through the cells on
         one side of it, as ``slice_line`` does, and along the boundary of the
-        zones through the cells there, from its start and into the zones it
-        goes on into. A start on a face between zones goes on in the zone
+        zones through the cells there: from its start, into the zones it goes
+        on into, and past a step in a wall, back to its side where there are
+        cells again. A start on a face between zones goes on in the zone
         ahead. At a point between zones, a nodal value is the first finite one
         of the two zones, as for ``slice_line``.
 

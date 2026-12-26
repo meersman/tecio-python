@@ -342,21 +342,38 @@ def _cut_all(src: Source, cut: Cut, ordered: bool) -> Piece | None:
 
     A zone or piece lying in a plane already meets it: it stays as it is for the
     next plane, so a line on a surface is the surface cut by the other plane.
+    A line along an edge of a volume can have a plane that only touches the
+    volume there, as along the edge of a box turned 45 degrees about it: the
+    other plane, or the planes halfway between them, which hold the same line,
+    cut it first.
 
     Returns:
         The piece left, ``None`` if a plane misses the zone, or the zone lies in
         every plane.
     """
-    piece: Piece | None = None
-    for normal, offset in cut.planes:
-        if piece is None:
-            found = _cut.cut_source(src, normal, offset, ordered)
-        else:
-            found = _cut.cut_piece(piece, normal, offset)
-        if found is None:
-            return None
-        if not isinstance(found, _cut.Within):
-            piece = found
+    planes = list(cut.planes)
+    found = _cut_planes(src, planes, ordered)
+    if isinstance(found, _cut.Touch) and len(planes) == 2:
+        (n1, o1), (n2, o2) = planes
+        half = np.sqrt(0.5)
+        a, b = np.asarray(n1, dtype=np.float64), np.asarray(n2, dtype=np.float64)
+        for other in (
+            [planes[1], planes[0]],
+            [
+                (tuple(half * (a + b)), half * (o1 + o2)),
+                (tuple(half * (a - b)), half * (o1 - o2)),
+            ],
+            [
+                (tuple(half * (a - b)), half * (o1 - o2)),
+                (tuple(half * (a + b)), half * (o1 + o2)),
+            ],
+        ):
+            found = _cut_planes(src, other, ordered)
+            if not isinstance(found, _cut.Touch):
+                break
+    if found is None or isinstance(found, _cut.Touch):
+        return None
+    piece: Piece | None = found
     for normal, offset in cut.clip:
         if piece is None:
             return None
@@ -364,6 +381,30 @@ def _cut_all(src: Source, cut: Cut, ordered: bool) -> Piece | None:
             piece = _cut.clip_points(piece, normal, offset)
         else:
             piece = _cut.clip_lines(piece, normal, offset)
+    return piece
+
+
+def _cut_planes(
+    src: Source, planes: Sequence[tuple[Any, float]], ordered: bool
+) -> Piece | _cut.Touch | None:
+    """Cut a zone by *planes* in turn.
+
+    Returns:
+        The piece, ``None`` if a plane misses the zone or it lies in every plane,
+        or :data:`~tecio._cut.TOUCH` if the first plane only touches the zone.
+    """
+    piece: Piece | None = None
+    for normal, offset in planes:
+        if piece is None:
+            found = _cut.cut_source(src, normal, offset, ordered)
+            if isinstance(found, _cut.Touch):
+                return found
+        else:
+            found = _cut.cut_piece(piece, normal, offset)
+        if found is None:
+            return None
+        if not isinstance(found, _cut.Within):
+            piece = found
     return piece
 
 

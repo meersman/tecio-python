@@ -340,9 +340,12 @@ profiles = next(ds.slice_lines(starts[:10], ends[:10])).to_dataset()
   not 0, but a little more.
 - A line along a face or edge goes through the cells on one side of it, and
   along the boundary of the zones through the cells there, as `slice_line`:
-  from its start, and into the next zone, such as a block whose side it runs
-  along. A line that starts outside the zones is `"outside"`, even if it runs
-  into them.
+  from its start, into the next zone, such as a block whose side it runs
+  along, and past a step in a wall, going back to its side where there are
+  cells again. A cell-centered value is that of one cell, never a mean of the
+  two sides. A line along an edge of a box turned about it, which a plane
+  only touches, is cut by other planes through it. A line that starts outside
+  the zones is `"outside"`, even if it runs into them.
 - `cells=` gives the cell of each start when it is known, such as the cell at a
   wall face, and saves the search. `batch.extend(new_ends)` takes lines on from
   where they ended, from the cell they ended in.

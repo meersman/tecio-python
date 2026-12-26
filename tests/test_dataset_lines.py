@@ -625,6 +625,234 @@ class TestBoundary:
         )
 
 
+# A step in a wall, one zone: lower left, upper left and upper right of y = 0
+_STEP = ((0.0, 1.0, -1.0, 0.0), (0.0, 1.0, 0.0, 1.0), (1.0, 2.0, 0.0, 1.0))
+# Stairs: a row above y = 0, and cells below it every other one
+_STAIRS = (
+    (0.0, 1.0, -1.0, 0.0),
+    (2.0, 3.0, -1.0, 0.0),
+    (0.0, 1.0, 0.0, 1.0),
+    (1.0, 2.0, 0.0, 1.0),
+    (2.0, 3.0, 0.0, 1.0),
+    (3.0, 4.0, 0.0, 1.0),
+)
+
+
+def _boxes(
+    boxes, values, dimension: int, kind: str = "fe", flip: bool = False
+) -> Dataset:
+    """Return one zone of rectangles ``(x0, x1, y0, y1)``, bricks over z = 0 to 1.
+
+    Nodes are merged; nodal ``f`` is linear, cell ``c`` is *values*. *flip*
+    mirrors y, keeping the cells right-handed. *kind* is ``"fe"``, ``"poly"``,
+    or ``"mixed"``: the last cell split in two triangles or prisms.
+    """
+    points: dict[tuple[float, ...], int] = {}
+    maps = []
+    for x0, x1, y0, y1 in boxes:
+        ring = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        layers = [()] if dimension == 2 else [(0.0,), (1.0,)]
+        maps.append([
+            points.setdefault((*p, *z), len(points)) for z in layers for p in ring
+        ])
+    xyz = np.array(list(points), dtype=np.float64)
+    maps = np.array(maps)
+    if flip:
+        xyz[:, 1] *= -1
+        maps = maps[:, [0, 3, 2, 1] if dimension == 2 else [0, 3, 2, 1, 4, 7, 6, 5]]
+    names = ("x", "y", "z")[:dimension]
+    data = {**dict(zip(names, xyz.T, strict=True)), "f": _linear(*xyz.T)}
+    data["c"] = np.asarray(values, dtype=np.float64)
+    ds = Dataset()
+    if kind == "poly":
+        _add_poly(ds, data, maps, dimension)
+    elif kind == "mixed":
+        split = (
+            [[0, 1, 2], [0, 2, 3]]
+            if dimension == 2
+            else [
+                [0, 1, 2, 4, 5, 6],
+                [0, 2, 3, 4, 6, 7],
+            ]
+        )
+        last = maps[-1][np.array(split)]
+        data["c"] = np.r_[data["c"][:-1], data["c"][-1], data["c"][-1]]
+        ds.create_femixed_zone(
+            data=data,
+            cell_shapes=["QUADRILATERAL", "TRIANGLE"]
+            if dimension == 2
+            else ["HEXAHEDRON", "PRISM"],
+            node_maps=[maps[:-1], last],
+            locations={"c": "cell"},
+        )
+    else:
+        ds.create_fe_zone(
+            zone_type="FEQUADRILATERAL" if dimension == 2 else "FEBRICK",
+            data=data,
+            node_map=maps,
+            locations={"c": "cell"},
+        )
+    ds.set_grid(*names)
+    return ds
+
+
+def _both(ds: Dataset, start, end, x, c, status: str = "end") -> None:
+    """Check both APIs give the points at *x* along the line and cell values *c*.
+
+    ``slice_lines`` ends with *status*; ``slice_line`` gives one piece. The
+    points are on the line, in order, none repeated, with ``f`` linear there.
+    """
+    start, end = np.asarray(start, dtype=np.float64), np.asarray(end, dtype=np.float64)
+    unit = (end - start) / np.linalg.norm(end - start)
+    batch = _batch(ds, [start], [end], variables=["f", "c"])
+    assert batch.status.tolist() == [status]
+    points = batch.points[batch.line(0)]
+    distance = batch.distance[batch.line(0)]
+    assert np.all(np.diff(distance) > 0)
+    np.testing.assert_allclose(points, start + distance[:, None] * unit, atol=1e-12)
+    np.testing.assert_allclose(points[:, 0], x, atol=1e-12)
+    np.testing.assert_allclose(batch.values["f"][batch.line(0)], _linear(*points.T))
+    assert batch.values["c"][batch.piece(0)].tolist() == c
+    pieces = ds.slice_line(start, end).zones
+    assert len(pieces) == 1
+    line = pieces[0]
+    np.testing.assert_allclose(np.asarray(line["x"]), x, atol=1e-12)
+    assert np.asarray(line["c"]).tolist() == c
+
+
+class TestSteps:
+    """Lines along a wall with a step in one zone: the side with cells goes on.
+
+    A line along a face takes the cell on one side, the negative side of its
+    planes, where there is one, and the cell on the other side where not, so
+    the whole line is found either way along it. Each piece has the value of
+    its cell, never a mean of the two.
+    """
+
+    @pytest.mark.parametrize("kind", ["fe", "poly", "mixed"])
+    @pytest.mark.parametrize("flip", [False, True])
+    def test_2d(self, kind: str, flip: bool) -> None:
+        """Lower left 10, upper left 20, upper right 30; mirrored, 20 and 10 swap.
+
+        Forward the line takes the cell below it where there is one, backward
+        the one above.
+        """
+        ds = _boxes(_STEP, [10, 20, 30], 2, kind, flip)
+        below, above = (20, 10) if flip else (10, 20)
+        _both(ds, [0.2, 0.0], [1.8, 0.0], [0.2, 1.0, 1.8], [below, 30])
+        _both(ds, [1.8, 0.0], [0.2, 0.0], [1.8, 1.0, 0.2], [30, above])
+
+    @pytest.mark.parametrize("kind", ["fe", "poly", "mixed"])
+    @pytest.mark.parametrize("flip", [False, True])
+    def test_3d(self, kind: str, flip: bool) -> None:
+        """The step extruded over z = 0 to 1, the line at z = 0.5, either way."""
+        ds = _boxes(_STEP, [10, 20, 30], 3, kind, flip)
+        left = 10 if flip else 20
+        _both(ds, [0.2, 0.0, 0.5], [1.8, 0.0, 0.5], [0.2, 1.0, 1.8], [left, 30])
+        _both(ds, [1.8, 0.0, 0.5], [0.2, 0.0, 0.5], [1.8, 1.0, 0.2], [30, left])
+
+    @pytest.mark.parametrize("dimension", [2, 3])
+    def test_near_step(self, dimension: int) -> None:
+        """Just above the step the line is in the upper cells, just below it ends.
+
+        Demonstrates:
+        - y = +1e-3: through the upper left and upper right cells, either way
+        - y = -1e-3: in the lower left cell only, ending at x = 1; from x = 1.8,
+          outside the zone, ``slice_lines`` says so and ``slice_line`` clips
+        """
+        ds = _boxes(_STEP, [10, 20, 30], dimension)
+        z = [0.5] if dimension == 3 else []
+        _both(ds, [0.2, 1e-3, *z], [1.8, 1e-3, *z], [0.2, 1.0, 1.8], [20, 30])
+        _both(ds, [1.8, 1e-3, *z], [0.2, 1e-3, *z], [1.8, 1.0, 0.2], [30, 20])
+        _both(ds, [0.2, -1e-3, *z], [1.8, -1e-3, *z], [0.2, 1.0], [10], "left")
+        batch = _batch(ds, [[1.8, -1e-3, *z]], [[0.2, -1e-3, *z]])
+        assert batch.status.tolist() == ["outside"]
+        line = ds.slice_line([1.8, -1e-3, *z], [0.2, -1e-3, *z]).zones[0]
+        np.testing.assert_allclose(np.asarray(line["x"]), [1.0, 0.2])
+
+    @pytest.mark.parametrize("flip", [False, True])
+    def test_stairs(self, flip: bool) -> None:
+        """Cells below the line every other one: the side changes at each step.
+
+        The line goes back to the side it takes where there is a cell again.
+        """
+        ds = _boxes(_STAIRS, [1, 2, 3, 4, 5, 6], 2, flip=flip)
+        x = [0.2, 1.0, 2.0, 3.0, 3.8]
+        forward, backward = (
+            ([3, 4, 5, 6], [6, 2, 4, 1]) if flip else ([1, 4, 2, 6], [6, 5, 4, 3])
+        )
+        _both(ds, [0.2, 0.0], [3.8, 0.0], x, forward)
+        _both(ds, [3.8, 0.0], [0.2, 0.0], x[::-1], backward)
+
+    def test_slice(self) -> None:
+        """A plane along the step's wall slices its faces, below and beside the step."""
+        for kind in ("fe", "poly", "mixed"):
+            ds = _boxes(_STEP, [10, 20, 30], 3, kind)
+            out = ds.slice(y=0.0)
+            zone = out.zones[0]
+            assert sorted(set(np.asarray(zone["c"]).tolist())) == [10.0, 30.0], kind
+            x = np.asarray(zone["x"])
+            assert x.min() == 0.0 and x.max() == 2.0, kind
+
+    def test_vertex_only(self) -> None:
+        """A line meeting the zone at one vertex only gives no line.
+
+        Two cells touching at (1, 0): the line through it from (1.5, -0.5) to
+        (0.5, 0.5) is in neither.
+        """
+        ds = _boxes([(0.0, 1.0, -1.0, 0.0), (1.0, 2.0, 0.0, 1.0)], [1, 2], 2)
+        batch = _batch(ds, [[1.5, -0.5]], [[0.5, 0.5]])
+        assert batch.status.tolist() == ["outside"]
+        assert not len(ds.slice_line([1.5, -0.5], [0.5, 0.5]).zones)
+
+
+def _turned_box(angle: float, ordered: bool, x0: float) -> Dataset:
+    """Return two bricks along x, their cross-section turned by *angle* about x."""
+    axes = [
+        np.array([0.0, 1.0, 2.0]) + x0,
+        np.array([-0.5, 0.5]),
+        np.array([-0.5, 0.5]),
+    ]
+    x, y, z = np.meshgrid(*axes, indexing="ij")
+    cos, sin = np.cos(angle), np.sin(angle)
+    y, z = cos * y - sin * z, sin * y + cos * z
+    ds = Dataset()
+    ds.create_ordered_zone(
+        data={
+            "x": x,
+            "y": y,
+            "z": z,
+            "f": _linear(x, y, z),
+            "c": np.array([[[1.0]], [[2.0]]]),
+        },
+        locations={"c": "cell"},
+    )
+    ds.set_grid("x", "y", "z")
+    return ds if ordered else ds.to_fe()
+
+
+class TestTurnedBox:
+    """Lines along the edges of a box turned about them, as a diamond.
+
+    The first plane through such an edge can touch the box only along it; the
+    line is cut by other planes through it. Coordinates from cos and sin are
+    off the plane by rounding only.
+    """
+
+    @pytest.mark.parametrize("angle", [np.pi / 4, np.pi / 6])
+    @pytest.mark.parametrize("ordered", [True, False])
+    @pytest.mark.parametrize("x0", [0.0, 1e6])
+    def test_edges(self, angle: float, ordered: bool, x0: float) -> None:
+        ds = _turned_box(angle, ordered, x0)
+        zone = ds.zones[0]
+        xyz = np.column_stack([np.asarray(zone[k]).ravel(order="F") for k in "xyz"])
+        for corner in xyz[xyz[:, 0] == x0]:
+            start, end = corner + [0.2, 0.0, 0.0], corner + [1.8, 0.0, 0.0]
+            x = [0.2 + x0, 1.0 + x0, 1.8 + x0]
+            _both(ds, start, end, x, [1.0, 2.0])
+            _both(ds, end, start, x[::-1], [2.0, 1.0])
+
+
 class TestZones:
     """Lines go on into other zones, and back in around a concave wall."""
 
