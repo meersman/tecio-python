@@ -1766,6 +1766,49 @@ class TestNormalsToward:
                 n = face.normals(toward=volume).stack()
                 assert n[0] @ [1.0, 1.0, 0.0] < 0, face.title
 
+    def test_coincident_nodes(self) -> None:
+        """Volumes joined without merging their nodes hold the faces at the seam.
+
+        Demonstrates:
+        - Two quadrilaterals with nodes of their own at x = 1: both segments of a
+          wall along them turn up
+        - A wall with a node of its own at each end of every segment, too
+        """
+        ds = Dataset()
+        volume = ds.create_fe_zone(
+            zone_type="FEQUADRILATERAL",
+            title="volume",
+            data={
+                "x": np.array([0.0, 1, 1, 0, 1, 2, 2, 1]),
+                "y": np.array([0.0, 0, 1, 1, 0, 0, 1, 1]),
+            },
+            node_map=[[0, 1, 2, 3], [4, 5, 6, 7]],
+        )
+        wall = ds.create_ordered_zone(
+            title="wall", data={"x": np.array([0.0, 1, 2]), "y": np.zeros(3)}
+        )
+        apart = ds.create_fe_zone(
+            zone_type="FELINESEG",
+            title="apart",
+            data={"x": np.array([0.0, 1, 1, 2]), "y": np.zeros(4)},
+            node_map=[[1, 0], [2, 3]],
+        )
+        ds.set_grid("x", "y")
+        for zone in (wall, apart):
+            n = zone.normals(toward=volume).stack()
+            np.testing.assert_allclose(n[:, :2], [[0.0, 1.0], [0.0, 1.0]], atol=0)
+
+    def test_toward_no_connectivity(self) -> None:
+        """A volume whose connectivity is not assigned yet says so."""
+        ds, _ = self._flow_2d()
+        x = np.linspace(0, 2, 5)
+        wall = ds.create_ordered_zone(title="wall", data={"x": x, "y": 0 * x})
+        later = ds.create_fe_zone(
+            zone_type="FEQUADRILATERAL", num_nodes=4, num_elements=1, title="later"
+        )
+        with pytest.raises(ValueError, match="'later' has no connectivity yet"):
+            wall.normals(toward=later)
+
     def test_toward_dimension(self) -> None:
         """The zones *toward* must have cells of one dimension more."""
         ds, volume = self._flow_2d()

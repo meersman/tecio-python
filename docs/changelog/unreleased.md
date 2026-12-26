@@ -23,7 +23,8 @@
   of a surface or curve into the volume cell at it, whose nodes include all of
   the cell's, so walls point into the flow whatever the order of their nodes.
   The volume zones must have cells of one dimension more; cells stored with
-  repeated nodes, such as prisms as bricks, are matched by their distinct nodes.
+  repeated nodes, such as prisms as bricks, are matched by their distinct nodes,
+  and volumes joined without merging their nodes by every node at a place.
 
 ### Changed
 
