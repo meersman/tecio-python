@@ -1236,20 +1236,24 @@ def _reenter(
     """
     state.pending[rows] = False
     best, zone, cell, face, nodes, weights, slack = _ahead(meshes, lines, state, rows)
-    for turn in _TURNS[lines.normals.shape[1]]:
-        # No zone ahead, or one past a gap: a zone along whose boundary the line
-        # goes may be nearer
-        lost = np.flatnonzero(best > state.t[rows] + slack)
-        if not len(lost):
-            break
+    # No zone ahead, or one past a gap: a zone along whose boundary the line goes
+    # may be nearer with the sides of its planes turned. Every turn is tried from
+    # the sides as they are, and the nearest kept
+    lost = np.flatnonzero(best > state.t[rows] + slack)
+    turns = _TURNS[lines.normals.shape[1]]
+    chosen = np.full(len(rows), -1, dtype=np.int64)
+    for k, turn in enumerate(turns if len(lost) else ()):
         lines.turn(rows[lost], turn)
         found = _ahead(meshes, lines, state, rows[lost])
+        lines.turn(rows[lost], turn)  # back as they were
         ok = found[0] < best[lost]
-        lines.turn(rows[lost[~ok]], turn)  # back as they were
         for whole, part in zip(
             (best, zone, cell, face, nodes, weights, slack), found, strict=True
         ):
             whole[lost[ok]] = part[ok]
+        chosen[lost[ok]] = k
+    for k, turn in enumerate(turns):
+        lines.turn(rows[chosen == k], turn)
     found = zone >= 0
     gone = rows[~found]
     state.status[gone] = LEFT

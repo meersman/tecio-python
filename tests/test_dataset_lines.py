@@ -588,6 +588,42 @@ class TestBoundary:
         )
         np.testing.assert_allclose(batch.points[batch.line(0)][:, 0], expected)
 
+    @pytest.mark.parametrize("fe", [False, True])
+    @pytest.mark.parametrize("middle", [(-1, -1), (-1, 1), (1, -1), (1, 1)])
+    @pytest.mark.parametrize("last", [(-1, -1), (-1, 1), (1, -1), (1, 1)])
+    def test_blocks_at_corners(
+        self, fe: bool, middle: tuple[int, int], last: tuple[int, int]
+    ) -> None:
+        """A line along the edges of blocks on different sides of it, both ways.
+
+        Demonstrates:
+        - A block around the x axis, then blocks of one cell at x = 2 to 3 and 4 to
+          5, each in a quadrant of y and z with an edge on the axis: a line along
+          the axis goes through all three, each turn of the sides of its planes
+          tried from the sides it had, whichever was tried before
+        """
+        ds = Dataset()
+        quadrant = {-1: [-1.0, 0.0], 1: [0.0, 1.0]}
+        boxes = [
+            ([0.0, 1.0], [-0.5, 0.5], [-0.5, 0.5]),
+            ([2.0, 3.0], quadrant[middle[0]], quadrant[middle[1]]),
+            ([4.0, 5.0], quadrant[last[0]], quadrant[last[1]]),
+        ]
+        for box in boxes:
+            nodes = np.meshgrid(*[np.array(r) for r in box], indexing="ij")
+            ds.create_ordered_zone(
+                data={**dict(zip("xyz", nodes, strict=True)), "f": _linear(*nodes)}
+            )
+        ds.set_grid("x", "y", "z")
+        if fe:
+            ds = ds.to_fe()
+        starts = np.array([[0.2, 0.0, 0.0], [4.8, 0.0, 0.0]])
+        batch = _check_lines(ds, starts, starts[::-1], _linear, compared=2)
+        assert (batch.status == "end").all()
+        np.testing.assert_allclose(
+            batch.points[batch.line(0)][:, 0], [0.2, 1.0, 2.0, 3.0, 4.0, 4.8]
+        )
+
 
 class TestZones:
     """Lines go on into other zones, and back in around a concave wall."""
