@@ -1269,17 +1269,20 @@ def polylines(segments: IntArray, cells: IntArray, num_points: int) -> list[Poly
     """Chain segments into lines, open or closed, one per connected set.
 
     A point shared by more than two segments, where lines would branch, breaks
-    the lines there.
+    the lines there: each line ends at it.
 
     Returns:
         The lines, with the points of a closed line not repeated.
     """
     if not len(segments):
         return []
-    a, b = segments[:, 0], segments[:, 1]
-    degree = np.bincount(np.concatenate([a, b]), minlength=num_points)
-    keep = (degree[a] <= 2) & (degree[b] <= 2)
-    a, b, cells = a[keep], b[keep], cells[keep]
+    ends = np.array(segments, dtype=np.int64).ravel()
+    degree = np.bincount(ends, minlength=num_points)
+    branch = degree[ends] > 2
+    point_of = np.r_[np.arange(num_points, dtype=np.int64), ends[branch]]
+    ends[branch] = num_points + np.arange(int(branch.sum()))  # an end of its own
+    a, b = ends[0::2], ends[1::2]
+    num_points = len(point_of)
     used = np.unique(np.concatenate([a, b]))
     local = np.full(num_points, -1, dtype=np.int64)
     local[used] = np.arange(len(used))
@@ -1300,7 +1303,7 @@ def polylines(segments: IntArray, cells: IntArray, num_points: int) -> list[Poly
             ends[:-1], ends[1:]
         )
         found = by_key[np.searchsorted(pair_keys, steps, sorter=by_key)]
-        lines.append(Polyline(used[walk], cells[found], bool(is_closed)))
+        lines.append(Polyline(point_of[used[walk]], cells[found], bool(is_closed)))
     return lines
 
 
@@ -1402,22 +1405,6 @@ def clip_lines(piece: Piece, normal: Sequence[float], offset: float) -> Piece | 
 # ======================================================================================
 # Combining pieces
 # ======================================================================================
-
-
-def merge_points(coords: FloatArray, rtol: float = 1e-9) -> IntArray:
-    """Return for each point the first point at the same place, within a tolerance.
-
-    The tolerance is *rtol* times the largest extent of the points.
-    """
-    from scipy.spatial import KDTree
-
-    if len(coords) < 2:
-        return np.arange(len(coords), dtype=np.int64)
-    extent = float(np.ptp(coords, axis=0).max()) or 1.0
-    pairs = KDTree(coords).query_pairs(rtol * extent, output_type="ndarray")
-    labels = _components(pairs[:, 0], pairs[:, 1], len(coords))
-    _, first = np.unique(labels, return_index=True)
-    return first[labels].astype(np.int64)
 
 
 def orient(rings: IntArray, coords: FloatArray, normal: Sequence[float]) -> IntArray:

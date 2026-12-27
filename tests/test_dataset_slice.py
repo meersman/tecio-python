@@ -22,8 +22,10 @@ Run directly:
 from __future__ import annotations
 
 import sys
+import warnings
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import numpy.typing as npt
@@ -38,7 +40,7 @@ from create_test_data import (
 )
 
 import tecio
-from tecio import Dataset, ZoneType
+from tecio import Dataset, ZoneType, _cut, _slicing
 
 FORMATS: list[str] = ["szplt", "plt", "dat"]
 
@@ -886,6 +888,486 @@ class TestJoinedPoints:
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             self._pair(5.0, 5.0).slice_line((0.0, 0.5), (2.0, 0.5))
+
+
+class TestInterfaces:
+    """Points of zones join within rounding of their nodes, wherever they are.
+
+    Blocks of a unit cube at x = 0 and 1 + *gap*, and one far away that no
+    line of these tests reaches unless said.
+    """
+
+    @staticmethod
+    def _blocks(gap: float, far: float = 4.0, shift: float = 0.0) -> Dataset:
+        ds = Dataset()
+        for title, x0 in (("A", 0.0), ("B", 1.0 + gap), ("C", far)):
+            _block(ds, title, shift + x0, n=3, warp=False)
+        ds.set_grid("x", "y", "z")
+        return ds
+
+    @staticmethod
+    def _xs(out: Dataset, shift: float = 0.0) -> list[list[float]]:
+        return [(np.asarray(z["x"]) - shift).round(7).tolist() for z in out.zones]
+
+    @pytest.mark.parametrize("shift", [0.0, 1e8, -1e8])
+    @pytest.mark.parametrize("end", [1.8, 10000.8])
+    def test_gap(self, shift: float, end: float) -> None:
+        """A gap of 1e-6 stays, however long the line or far the mesh is moved."""
+        ds = self._blocks(1e-6, far=1e4, shift=shift)
+        out = ds.slice_line((shift + 0.2, 0.5, 0.5), (shift + end, 0.5, 0.5))
+        xs = self._xs(out, shift)
+        assert xs[:2] == [
+            [0.2, 0.5, 1.0],
+            [1.000001, 1.500001, 1.8 if end < 2 else 2.000001],
+        ]
+
+    @pytest.mark.parametrize("shift", [0.0, 1e8, -1e8])
+    @pytest.mark.parametrize("end", [1.8, 10000.8])
+    def test_meeting(self, shift: float, end: float) -> None:
+        """Blocks meeting at nodes they both have join, wherever they are."""
+        ds = self._blocks(0.0, far=1e4, shift=shift)
+        out = ds.slice_line((shift + 0.2, 0.5, 0.5), (shift + end, 0.5, 0.5))
+        assert self._xs(out, shift)[0] == [0.2, 0.5, 1.0, 1.5, 1.8 if end < 2 else 2.0]
+
+    @pytest.mark.parametrize("far", [4.0, 1e4])
+    @pytest.mark.parametrize("shift", [0.0, 1e8])
+    def test_plane(self, far: float, shift: float) -> None:
+        """A plane through the blocks gives the same regions wherever they are."""
+        regions = {
+            gap: len(self._blocks(gap, far, shift).slice(y=0.5, group="region").zones)
+            for gap in (0.0, 1e-6)
+        }
+        assert regions == {0.0: 2, 1e-6: 3}
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_gap_stored(self, dtype: type) -> None:
+        """A gap of 1e-6 stays in a float32 grid too, 8 of its roundings at x = 1."""
+        ds = self._blocks(1e-6)
+        for zone in ds.zones:
+            for n in "xyz":
+                zone[n] = np.asarray(zone[n]).astype(dtype)
+        assert len(ds.slice_line((0.2, 0.5, 0.5), (1.8, 0.5, 0.5)).zones) == 2
+        assert len(ds.slice(y=0.5, group="region").zones) == 3
+
+    def test_tolerance(self) -> None:
+        """Faces meeting only approximately join within *tolerance*."""
+        ds = self._blocks(1e-10)
+        line = ((0.2, 0.5, 0.5), (1.8, 0.5, 0.5))
+        assert len(ds.slice_line(*line).zones) == 2
+        assert self._xs(ds.slice_line(*line, tolerance=1e-9)) == [
+            [0.2, 0.5, 1.0, 1.5, 1.8]
+        ]
+        assert len(ds.slice(y=0.5, group="region", tolerance=1e-9).zones) == 2
+        assert len(ds.slice_line(*line, group="zone", tolerance=1e-9).zones) == 2
+
+    @pytest.mark.parametrize("x0", [0.0, 1e3])
+    @pytest.mark.parametrize(
+        ("dtype", "ulps", "pieces"),
+        [
+            (np.float32, 1, 1),
+            (np.float32, -2, 1),
+            (np.float32, 4, 1),
+            (np.float32, 16, 2),
+            (np.float64, 4, 1),
+            (np.float64, 16, 1),
+            (np.float64, 64, 2),
+        ],
+    )
+    def test_stored_rounding(
+        self, dtype: type, ulps: int, pieces: int, x0: float
+    ) -> None:
+        """Faces stored a few roundings apart join, in float32 and float64.
+
+        The face of B at x = 1 is moved by *ulps* roundings of its type.
+        """
+        ds = Dataset()
+        for b, start in enumerate((x0, x0 + 1.0)):
+            i, j, k = np.meshgrid(*(np.linspace(0.0, 1.0, 3),) * 3, indexing="ij")
+            x = (i + start).astype(dtype)
+            if b:
+                way = np.array(np.inf if ulps > 0 else -np.inf, dtype=dtype)
+                for _ in range(abs(ulps)):
+                    x[0] = np.nextafter(x[0], way)
+            data = {"x": x, "y": j.astype(dtype), "z": k.astype(dtype)}
+            ds.create_ordered_zone(data=data)
+        ds.set_grid("x", "y", "z")
+        line = ds.slice_line((x0 + 0.2, 0.5, 0.5), (x0 + 1.8, 0.5, 0.5))
+        assert len(line.zones) == pieces
+        assert len(ds.slice(y=0.5, group="region").zones) == pieces
+
+    @pytest.mark.parametrize("tolerance", [-1.0, np.nan, np.inf])
+    def test_tolerance_errors(self, tolerance: float) -> None:
+        """A tolerance below 0 or not finite is refused."""
+        with pytest.raises(ValueError, match="tolerance"):
+            self._blocks(0.0).slice(y=0.5, group="all", tolerance=tolerance)
+
+    @pytest.mark.parametrize("shift", [0.0, 1e6, -1e6])
+    def test_fine_float32_plane(self, shift: float) -> None:
+        """Conforming blocks 4 float32 roundings apart per cell keep every point.
+
+        At 1e6 a rounding of the stored coordinates is more than a cell, yet
+        exact matches win and no point is joined to its neighbour.
+        """
+        ds = Dataset()
+        for x0 in (0.0, 1.0):
+            i, j, k = np.meshgrid(
+                [x0, x0 + 1.0], np.linspace(0, 1, 5), [0.0, 0.5, 1.0], indexing="ij"
+            )
+            data = {"x": i + shift, "y": j + shift, "z": k}
+            ds.create_ordered_zone(
+                data={n: v.astype(np.float32) for n, v in data.items()}
+            )
+        ds.set_grid("x", "y", "z")
+        zone = ds.slice(z=0.5, group="all").zones[0]
+        cells = np.asarray(zone.node_map)
+        assert (zone.num_nodes, len(cells)) == (15, 8)
+        assert all(len(set(cell)) == 4 for cell in cells.tolist())
+
+    @pytest.mark.parametrize("shift", [0.0, 1e6])
+    def test_fine_float32_line(self, shift: float) -> None:
+        """A line over 2-D blocks of float32 cells of 4 roundings keeps 5 points."""
+        ds = Dataset()
+        for x0 in (0.0, 0.5):
+            i, j = np.meshgrid(np.linspace(0, 0.5, 3), [0.0, 0.5, 1.0], indexing="ij")
+            data = {"x": i + x0 + shift, "y": j}
+            ds.create_ordered_zone(
+                data={n: v.astype(np.float32) for n, v in data.items()}
+            )
+        ds.set_grid("x", "y")
+        line = ds.slice_line((shift, 0.5), (shift + 1.0, 0.5))
+        assert [z.num_nodes for z in line.zones] == [5]
+        assert [z.num_nodes for z in ds.slice(y=0.5, group="all").zones] == [5]
+
+    @pytest.mark.parametrize("faces", [(0.05, 0.08), (0.01, 0.04)])
+    def test_tolerance_exact(self, faces: tuple[float, float]) -> None:
+        """Faces exactly *tolerance* apart join: no box or search rounds it away."""
+        end, start = faces
+        ds = Dataset()
+        for x0, x1 in ((0.0, end), (start, 1.0)):
+            i, j, k = np.meshgrid([x0, x1], [0.0, 1.0], [0.0, 1.0], indexing="ij")
+            ds.create_ordered_zone(data={"x": i, "y": j, "z": k})
+        ds.set_grid("x", "y", "z")
+        assert start - end <= 0.03
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)  # x differs at the join
+            plane = ds.slice(y=0.5, group="region", tolerance=0.03)
+            line = ds.slice_line((end / 2, 0.5, 0.5), (0.9, 0.5, 0.5), tolerance=0.03)
+        assert (len(plane.zones), len(line.zones)) == (1, 1)
+
+    @staticmethod
+    def _spy_pairs(monkeypatch) -> list[int]:
+        """Record how many candidate pairs each join search makes."""
+        found: list[int] = []
+        near_pairs = _slicing._near_pairs
+
+        def spy(*args):
+            pairs = near_pairs(*args)
+            found.append(len(pairs[0]))
+            return pairs
+
+        monkeypatch.setattr(_slicing, "_near_pairs", spy)
+        return found
+
+    @staticmethod
+    def _float32_blocks(blocks, n: int, names: str = "xyz") -> Dataset:
+        """Blocks of ``((x0, x1), (y0, y1))`` and z = 0 to 1, *n* points along x.
+
+        The axes are named *names*: ``"xzy"`` puts the blocks along z.
+        """
+        ds = Dataset()
+        for (x0, x1), (y0, y1) in blocks:
+            grid = np.meshgrid(
+                np.linspace(x0, x1, n), [y0, y1], [0.0, 1.0], indexing="ij"
+            )
+            ds.create_ordered_zone(
+                data={c: g.astype(np.float32) for c, g in zip(names, grid, strict=True)}
+            )
+        ds.set_grid("x", "y", "z")
+        return ds
+
+    @pytest.mark.parametrize(
+        "blocks",
+        [
+            [((0.0, 1.0), (0.0, 1.0)), ((10.0, 11.0), (0.0, 1.0))],
+            [((0.0, 1.0), (0.0, 1.0)), ((1e6, 1e6 + 1), (0.0, 1.0))],
+            [((0.0, 1.0), (1.0, 2.0)), ((0.0, 1.0), (1e6, 1e6 + 1))],
+        ],
+        ids=["near", "far along x", "far along y"],
+    )
+    @pytest.mark.parametrize("names", ["xyz", "xzy"], ids=["along y", "along z"])
+    def test_apart_search(self, blocks, names: str, monkeypatch) -> None:
+        """Zones whose boxes are apart make no candidate pairs, however fine."""
+        found = self._spy_pairs(monkeypatch)
+        ds = self._float32_blocks(blocks, 1601, names)
+        out = ds.slice(**{names[2]: 0.5}, group="all")
+        assert [z.num_nodes for z in out.zones] == [2 * 2 * 1601]
+        assert found == [0]
+
+    @pytest.mark.parametrize("names", ["xyz", "xzy"], ids=["along y", "along z"])
+    @pytest.mark.parametrize("offset", [0.0, 1e6])
+    def test_meeting_search(self, offset: float, names: str, monkeypatch) -> None:
+        """Zones meeting far along y or z search little along x, however fine.
+
+        Blocks at y (or z) = *offset* to +1 and +1 to +2 share a face along x
+        with 1601 points, where a rounding of y is far over a cell along x.
+        """
+        found = self._spy_pairs(monkeypatch)
+        blocks = [
+            ((0.0, 1.0), (offset, offset + 1)),
+            ((0.0, 1.0), (offset + 1, offset + 2)),
+        ]
+        ds = self._float32_blocks(blocks, 1601, names)
+        out = ds.slice(**{names[2]: 0.5}, group="all")
+        assert [z.num_nodes for z in out.zones] == [3 * 1601]
+        assert max(found) <= 3 * 2 * 1601  # each interface point, each way
+
+    @pytest.mark.parametrize("ulps", [0, 1])
+    def test_stretched_search(self, ulps: int, monkeypatch) -> None:
+        """A face stretched along y, 1e-7 to 1, searches little along x.
+
+        Two float32 blocks meet at z = 0, B's face *ulps* roundings along x,
+        with 801 points along x and y at 0, 1e-7, 1e-6, 1e-5 and 1: a bound of
+        y at 1 is over many cells along x.
+        """
+        found = self._spy_pairs(monkeypatch)
+        ds = Dataset()
+        for z0 in (-1.0, 0.0):
+            grid = np.meshgrid(
+                np.linspace(0, 1, 801),
+                [0.0, 1e-7, 1e-6, 1e-5, 1.0],
+                [z0, z0 + 1],
+                indexing="ij",
+            )
+            x, y, z = (g.astype(np.float32) for g in grid)
+            if z0 == 0.0 and ulps:
+                x[1:, :, 0] = np.nextafter(x[1:, :, 0], np.float32(2))  # x = 0 stays
+            ds.create_ordered_zone(data={"x": x, "y": y, "z": z})
+        ds.set_grid("x", "y", "z")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)  # x differs at the joins
+            out = ds.slice(z=0.0, group="all")
+        assert [z.num_nodes for z in out.zones] == [801 * 5]
+        assert max(found) <= 2 * 2 * 801 * 5  # each face point, each way, and one more
+
+    def test_far_bound_search(self, monkeypatch) -> None:
+        """A large bound far along an axis widens no search where cells are fine.
+
+        Two float32 blocks share the face z = 0, with 801 points along x from 0
+        to 1, then 100 more out to 1e8, where a rounding of x is about 48.
+        """
+        found = self._spy_pairs(monkeypatch)
+        xs = np.r_[np.linspace(0, 1, 801), np.geomspace(1, 1e8, 101)[1:]]
+        ds = Dataset()
+        for z0 in (-1.0, 0.0):
+            grid = np.meshgrid(xs, [0.0, 1.0], [z0, z0 + 1], indexing="ij")
+            ds.create_ordered_zone(
+                data={c: g.astype(np.float32) for c, g in zip("xyz", grid, strict=True)}
+            )
+        ds.set_grid("x", "y", "z")
+        out = ds.slice(z=0.0, group="all")
+        assert [z.num_nodes for z in out.zones] == [2 * 901]
+        assert [z.num_elements for z in out.zones] == [900]
+        assert max(found) <= 2 * 2 * 2 * 901  # each face point, each way, and one more
+
+    def test_graded_two_axes_search(self, monkeypatch) -> None:
+        """Bounds growing along x and along y keep the search near each point.
+
+        As :meth:`test_far_bound_search`, with 401 points along x and y from 0,
+        then 1e-7 to 1e8 in 40 steps, so groups of points by their largest
+        bound are shells about the origin, and all meet.
+        """
+        found = self._spy_pairs(monkeypatch)
+        xs = np.r_[np.linspace(0, 1, 401), np.geomspace(1, 1e8, 101)[1:]]
+        ys = np.r_[0.0, np.geomspace(1e-7, 1e8, 40)]
+        ds = Dataset()
+        for z0 in (-1.0, 0.0):
+            grid = np.meshgrid(xs, ys, [z0, z0 + 1], indexing="ij")
+            ds.create_ordered_zone(
+                data={c: g.astype(np.float32) for c, g in zip("xyz", grid, strict=True)}
+            )
+        ds.set_grid("x", "y", "z")
+        out = ds.slice(z=0.0, group="all")
+        assert [z.num_nodes for z in out.zones] == [501 * 41]
+        assert [z.num_elements for z in out.zones] == [500 * 40]
+        assert max(found) <= 2 * 2 * 4 * 501 * 41  # each face point, each way
+
+    @pytest.mark.parametrize("group", ["all", "region"])
+    def test_mixed_precision(self, group: str) -> None:
+        """Blocks storing x and y in other precisions join along their face.
+
+        A stores x in float32 and y in float64, B the other way: at their face,
+        y = 1.1, x differs by a rounding of A and y by one of B.
+        """
+        ds = Dataset()
+        for (y0, y1), (x_type, y_type) in (
+            ((0.1, 1.1), (np.float32, np.float64)),
+            ((1.1, 2.1), (np.float64, np.float32)),
+        ):
+            x, y, z = np.meshgrid([1.1, 2.1, 3.1], [y0, y1], [0.0, 1.0], indexing="ij")
+            ds.create_ordered_zone(
+                data={"x": x.astype(x_type), "y": y.astype(y_type), "z": z}
+            )
+        ds.set_grid("x", "y", "z")
+        out = ds.slice(z=0.5, group=group)
+        assert [z.num_nodes for z in out.zones] == [9]
+        assert [z.num_elements for z in out.zones] == [4]
+
+    @pytest.mark.parametrize("dims", [2, 3])
+    @pytest.mark.parametrize("group", ["all", "region"])
+    @pytest.mark.parametrize("b_end", [0.25, 0.3125])
+    def test_chain_far_away(self, dims: int, group: str, b_end: float) -> None:
+        """A chain of float32 points far from the origin joins without two of a zone.
+
+        A below y = 0 from x = 0 to 0.75, B and C above from -1 to *b_end* and
+        0.5 to 1.5, at x + 1e6, where a rounding of x is 0.0625: A-B, B-C and
+        C-A are each within 5 roundings, so the nearest first decide, and A
+        keeps its two points. With B to 0.3125, three ends join into one point:
+        the lines end there, and no segment is lost.
+        """
+        ds = Dataset()
+        for (x0, x1), (y0, y1) in (
+            ((0.0, 0.75), (-1.0, 0.0)),
+            ((-1.0, b_end), (0.0, 1.0)),
+            ((0.5, 1.5), (0.0, 1.0)),
+        ):
+            axes = [np.linspace(x0, x1, 2) + 1e6, [y0, y1], [0.0, 1.0]][:dims]
+            grid = np.meshgrid(*axes, indexing="ij")
+            ds.create_ordered_zone(
+                data={
+                    c: g.astype(np.float32) for c, g in zip("xyz", grid, strict=False)
+                }
+            )
+        ds.set_grid(*"xyz"[:dims])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)  # x differs at the joins
+            out = ds.slice(y=0.0, group=group)
+        xs = [(np.asarray(z["x"], dtype=np.float64) - 1e6).tolist() for z in out.zones]
+        if dims == 3:
+            assert xs == [[0.0, 0.75] * 2 + [-1.0] * 2 + [1.5] * 2]
+            return
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            line = ds.slice_line((1e6 - 2, 0.0), (1e6 + 2, 0.0))
+        assert sum(z.num_nodes - 1 for z in line.zones) == 3  # every segment
+        if b_end == 0.25:
+            assert xs == [[-1.0, 0.0, 0.75, 1.5]]
+        elif group == "all":
+            assert xs == [[0.0, 0.75, -1.0, 1.5]]
+            assert out.zones[0].zone_type is ZoneType.FELINESEG
+        else:
+            assert xs == [[0.0, 0.75], [-1.0, 0.75], [1.5, 0.75]]
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_two_roundings_off(self, reverse: bool) -> None:
+        """A float32 face 2 roundings off joins at every node, however indexed.
+
+        Its nodes 0.125 apart along x, 2 roundings at 1e6, so a node and its
+        neighbour differ by as much in their largest coordinate.
+        """
+        ds = Dataset()
+        for b in range(2):
+            grid = np.meshgrid(
+                np.linspace(0, 0.5, 5) + 1e6,
+                np.array([b, b + 1.0]) + 1e6,
+                [0.0, 1.0],
+                indexing="ij",
+            )
+            x, y, z = (g.astype(np.float32) for g in grid)
+            if b:
+                y[:, 0] = np.nextafter(np.nextafter(y[:, 0], np.inf), np.inf)
+                if reverse:
+                    x, y, z = x[::-1].copy(), y[::-1].copy(), z[::-1].copy()
+            ds.create_ordered_zone(data={"x": x, "y": y, "z": z})
+        ds.set_grid("x", "y", "z")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)  # y differs at the joins
+            zone = ds.slice(z=0.5, group="all").zones[0]
+        assert (zone.num_nodes, len(np.asarray(zone.node_map))) == (15, 8)
+
+    @pytest.mark.parametrize("group", ["all", "region"])
+    def test_tee_walls(self, group: str) -> None:
+        """Three walls meeting along an edge give three lines across it, none lost.
+
+        Walls y = 0 from x = -1 to 0 and 0 to 1, and x = 0 from y = 0 to 1, as
+        surface zones, cut at z = 0.5: three lines meet at a point.
+        """
+        ds = Dataset()
+        for (x0, x1), (y0, y1) in (
+            ((-1, 0), (0, 0)),
+            ((0, 1), (0, 0)),
+            ((0, 0), (0, 1)),
+        ):
+            s, k = np.meshgrid(np.linspace(0, 1, 3), [0.0, 1.0], indexing="ij")
+            ds.create_ordered_zone(
+                data={"x": x0 + (x1 - x0) * s, "y": y0 + (y1 - y0) * s, "z": k}
+            )
+        ds.set_grid("x", "y", "z")
+        out = ds.slice(z=0.5, group=group)
+        segments = sum(
+            len(np.asarray(z.node_map))
+            if z.zone_type is ZoneType.FELINESEG
+            else z.num_nodes - 1
+            for z in out.zones
+        )
+        assert segments == 6
+        assert sum(z.num_nodes for z in out.zones) == (7 if group == "all" else 9)
+
+    @pytest.mark.parametrize(
+        "segments",
+        [[[0, 1], [1, 2], [1, 3]], [[0, 1], [1, 2], [3, 1], [1, 4], [4, 5]]],
+        ids=["Y", "cross"],
+    )
+    def test_branch_lines(self, segments: list[list[int]]) -> None:
+        """Lines meeting at a point of more than two segments end there, all kept."""
+        segments_ = np.array(segments)
+        lines = _cut.polylines(segments_, np.arange(len(segments_)), 6)
+        assert sorted(np.concatenate([ln.cells for ln in lines]).tolist()) == list(
+            range(len(segments_))
+        )
+        for line in lines:
+            steps = {
+                frozenset(p)
+                for p in zip(line.points[:-1], line.points[1:], strict=True)
+            }
+            assert steps <= {frozenset(p) for p in segments}
+
+    def test_one_point_of_a_zone(self) -> None:
+        """A joined point never holds two points of one zone, even in a chain.
+
+        Points 0.1 apart in zones A, B, C, A within a tolerance of 0.15: A-B,
+        B-C and C-A are each nearest pairs, so the nearest first decide.
+        """
+        coords = np.array([[0.0, 0.0], [0.1, 0.0], [0.2, 0.0], [0.3, 0.0]])
+        pieces = [coords[[0, 3]], coords[[1]], coords[[2]]]
+        members = [
+            SimpleNamespace(
+                piece=SimpleNamespace(num_points=len(p), coords=p), rounding=None
+            )
+            for p in pieces
+        ]
+        rep = _slicing._join(members, np.concatenate(pieces), 0.15)
+        a1, a2 = rep[0], rep[1]
+        assert a1 != a2
+        assert len(set(rep.tolist())) == 2
+
+    def test_one_zone(self) -> None:
+        """Within a zone, cells touching at nodes they do not share stay apart.
+
+        The two blocks as one FE zone, each with its own nodes, give two lines,
+        while as two zones they give one.
+        """
+        ds = self._blocks(0.0).to_fe()
+        a, b = ds.zones[0], ds.zones[1]
+        xyz = {n: np.r_[np.asarray(a[n]), np.asarray(b[n])] for n in "xyz"}
+        one = Dataset()
+        one.create_fe_zone(
+            zone_type="FEBRICK",
+            data=xyz,
+            node_map=np.r_[a.node_map, b.node_map + a.num_nodes],
+        )
+        one.set_grid("x", "y", "z")
+        out = one.slice_line((0.2, 0.5, 0.5), (1.8, 0.5, 0.5))
+        assert self._xs(out) == [[0.2, 0.5, 1.0], [1.0, 1.5, 1.8]]
 
 
 # ======================================================================================

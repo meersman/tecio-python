@@ -6,8 +6,11 @@ The geometry is in :mod:`tecio._cut`. Here the pieces become zones:
   auxiliary data. An ordered zone gives an ordered slice where one index
   crosses the plane once on every line.
 - ``group="all"``: one zone per time, of every zone cut at that time, points
-  that coincide joined. A joined point takes the first finite value of its zones,
-  taken in strand order, with a warning where those values differ. Its strand is
+  of different zones joined where each coordinate differs by roundoff of their
+  nodes, or by the ``tolerance`` given, each to the nearest point of each
+  other zone only; within a zone, cells join only at nodes they share. A
+  joined point takes the first finite value of its zones, taken in strand
+  order, with a warning where those values differ. Its strand is
   that of the zones it is cut from: a time cutting other zones gives another.
 - ``group="region"``: as ``"all"``, one zone per connected region. A region is
   known by the strands of the zones it is cut from, so it keeps its strand
@@ -70,6 +73,7 @@ class Member:
     zone: Zone
     piece: Piece
     index: int = 0  # of the zone in its dataset
+    rounding: FloatArray | None = None  # of each coordinate of each point
 
     @property
     def identity(self) -> tuple[int, int]:
@@ -145,20 +149,29 @@ def slice_dataset(
     group: str,
     strand_id: int | None,
     allow_ordered: bool = True,
+    tolerance: float = 0.0,
 ) -> Dataset:
     """Return a dataset of the slices *cuts* of the zones.
 
+    Points of different zones join where each coordinate differs by roundoff
+    of their nodes, or by *tolerance*.
+
     Raises:
-        ValueError: If *group* is unknown, or the grid is not set.
+        ValueError: If *group* is unknown, the grid is not set, or *tolerance*
+            is negative or not finite.
     """
     if group not in GROUPS:
         raise ValueError(f"group must be one of {GROUPS}, got {group!r}.")
+    tolerance = float(tolerance)
+    if not (np.isfinite(tolerance) and tolerance >= 0.0):
+        raise ValueError(f"tolerance must be finite and >= 0, got {tolerance!r}.")
     grid = tuple(ds.grid)
     if not grid:
         raise ValueError("Set the grid first, ds.set_grid(...).")
     picked = pick_zones(ds, zones, grid)
     sources: dict[int, Source] = {}
     pieces: dict[tuple[Any, ...], Piece | None] = {}
+    roundings: dict[int, FloatArray] = {}
     strands = _Strands(strand_id)
     out = ds.select(zones=[])
     names = list(ds.variable_names)
@@ -174,7 +187,9 @@ def slice_dataset(
             src = sources.get(index) or sources.setdefault(
                 index, _cut.source_of(zone, grid)
             )
-            pieces[key] = _cut_all(src, cut, ordered)
+            pieces[key] = piece = _cut_all(src, cut, ordered)
+            if piece is not None:
+                roundings[id(piece)] = _node_rounding(piece.weights, src.grid)
         return pieces[key]
 
     for number, cut in enumerate(cuts):
@@ -184,8 +199,8 @@ def slice_dataset(
                 if piece is None:
                     continue
                 zone = ds.zones[index]
-                members = [Member(zone, piece, index)]
-                found = _shapes(members, cut, (id(piece),), "zone", shapes)
+                members = [Member(zone, piece, index, roundings[id(piece)])]
+                found = _shapes(members, cut, (id(piece),), "zone", shapes, tolerance)
                 for part, shape in enumerate(found):
                     strand = strands.of((number, zone.strand_id), zone.strand_id)
                     aux = dict(zone.auxdata.items())
@@ -210,11 +225,13 @@ def slice_dataset(
             for index in indices:
                 piece = piece_of(index, number, cut)
                 if piece is not None:
-                    members.append(Member(ds.zones[index], piece, index))
+                    members.append(
+                        Member(ds.zones[index], piece, index, roundings[id(piece)])
+                    )
             if not members:
                 continue
             key = tuple(id(m.piece) for m in members)
-            found = _shapes(members, cut, key, group, shapes)
+            found = _shapes(members, cut, key, group, shapes, tolerance)
             identities = [m.identity for m in members]
             ranked = (
                 _rank_regions(found, identities)
@@ -479,9 +496,12 @@ def _add_new(
 
     *tol* along the line finds the stretches *piece* misses. A point of *other*
     is an end of a segment of *piece* only if it is the end nearest along the
-    line and every coordinate of the two differs by roundoff of the nodes of
-    *grid* they come from, so a gap stays a gap however far the mesh is
-    moved. Points elsewhere in *piece* play no part.
+    line, the two come from a node in common, every coordinate of the two
+    differs by roundoff of the nodes of *grid* they come from, and no point of
+    *other* nearer joins that end: cells that touch
+    without sharing nodes stay apart, as in any cut of one zone, and a gap stays
+    a gap however far the mesh is moved. Points elsewhere in *piece* play no
+    part.
     """
     if other is None:
         return piece
@@ -504,13 +524,18 @@ def _add_new(
     rep = _at_ends(piece, other.coords[used], clip, start)
     near = np.flatnonzero(rep >= 0)
     if len(near):
+        wa, wb = piece.weights[rep[near]], other.weights[used[near]]
         a, b = piece.coords[rep[near]], other.coords[used[near]]
-        scale = np.maximum(
-            _node_scale(piece.weights[rep[near]], grid),
-            _node_scale(other.weights[used[near]], grid),
-        )
-        same = (np.abs(a - b) <= _JOIN * _EPS * scale).all(axis=1)
+        bound = np.maximum(_node_rounding(wa, grid), _node_rounding(wb, grid))
+        same = (np.abs(a - b) <= bound).all(axis=1)
+        same &= _shared_node(wa, wb)
         rep[near[~same]] = -1
+        # one point at most to an end: the nearest, so no two points become one
+        distance = np.sqrt(((a - b) ** 2).sum(axis=1))
+        joined = np.flatnonzero(same)
+        order = joined[np.lexsort((joined, distance[joined], rep[near[joined]]))]
+        ends = rep[near[order]]
+        rep[near[order[1:][ends[1:] == ends[:-1]]]] = -1
     new = rep < 0
     index = np.where(new, count + np.cumsum(new) - 1, rep)
     cells = [*piece.fe_cells(), (index[local], owners)]
@@ -529,9 +554,35 @@ def _node_scale(weights: Any, grid: Sequence[Any]) -> FloatArray:
     rows = np.repeat(np.arange(weights.shape[0]), np.diff(weights.indptr))
     scale = np.zeros((weights.shape[0], len(grid)))
     for axis, g in enumerate(grid):
-        values = np.abs(np.asarray(g, dtype=np.float64)[weights.indices])
+        values = np.abs(np.asarray(g)[weights.indices]).astype(np.float64)
         np.maximum.at(scale[:, axis], rows, values)
     return scale
+
+
+def _node_rounding(weights: Any, grid: Sequence[Any]) -> FloatArray:
+    """Return how far each coordinate of each point may be off by rounding.
+
+    That is the rounding of float64 arithmetic, and a few roundings of the
+    stored coordinates, at the largest magnitude of the nodes of the point: two
+    zones storing one face in float32 may differ there by a rounding or two.
+    """
+    stored = np.array([
+        _cut._ROUNDINGS * float(np.finfo(g.dtype).eps)
+        if np.issubdtype(np.asarray(g).dtype, np.floating)
+        else 0.0
+        for g in grid
+    ])
+    return _node_scale(weights, grid) * (_JOIN * _EPS + stored)
+
+
+def _shared_node(a: Any, b: Any) -> npt.NDArray[np.bool_]:
+    """Return which rows of weights *a* and *b* use a node in common."""
+    a, b = sparse.csr_array(a), sparse.csr_array(b)
+    ones = [
+        sparse.csr_array((np.ones(w.nnz), w.indices, w.indptr), shape=w.shape)
+        for w in (a, b)
+    ]
+    return np.asarray(ones[0].multiply(ones[1]).sum(axis=1)).ravel() > 0
 
 
 def _at_ends(
@@ -591,15 +642,18 @@ def _shapes(
     key: tuple[Any, ...],
     group: str,
     cache: dict[tuple[Any, ...], list[Shape]],
+    tolerance: float = 0.0,
 ) -> list[Shape]:
     """Return the output zones of *members*, from the cache for a known piece."""
     full = (*key, group)
     if full not in cache:
-        cache[full] = _make_shapes(members, cut, group)
+        cache[full] = _make_shapes(members, cut, group, tolerance)
     return cache[full]
 
 
-def _make_shapes(members: Sequence[Member], cut: Cut, group: str) -> list[Shape]:
+def _make_shapes(
+    members: Sequence[Member], cut: Cut, group: str, tolerance: float = 0.0
+) -> list[Shape]:
     pieces = [m.piece for m in members]
     first = pieces[0]
     if len(pieces) == 1 and first.dims is not None and first.dimension > 0:
@@ -611,7 +665,7 @@ def _make_shapes(members: Sequence[Member], cut: Cut, group: str) -> list[Shape]
     rep = None
     duplicates = None
     if len(pieces) > 1:
-        rep = _cut.merge_points(coords)
+        rep = _join(members, coords, tolerance)
         cells, duplicates = _distinct([(rep[c], o) for c, o in cells])
     if dimension == 0:
         point_cells = np.concatenate([o for _, o in cells])
@@ -642,6 +696,319 @@ def _make_shapes(members: Sequence[Member], cut: Cut, group: str) -> list[Shape]
             if shape.cell_take is not None and duplicates is not None:
                 shape.cell_pairs = _joined_cells(shape.cell_take, duplicates)
     return found
+
+
+def _join(members: Sequence[Member], coords: FloatArray, tolerance: float) -> IntArray:
+    """Return for each point the first point of another member at its place.
+
+    Points of two members may join where each coordinate differs by at most
+    the rounding along it of the nodes either point comes from
+    (:func:`_node_rounding`), or by *tolerance*: zones may store coordinates
+    in different precisions. Of these, a point joins only the nearest point,
+    by Euclidean distance, of each other member, and only if it is the nearest
+    of its own member to that point too, so exact matches win and a joined
+    point is never two points of a member: points of one member are apart, as
+    within a zone only shared nodes join cells. The test is local, so
+    extending a slice, moving the mesh, or a zone far away changes nothing.
+    """
+    count = len(coords)
+    member = np.repeat(np.arange(len(members)), [m.piece.num_points for m in members])
+    rounding = np.concatenate([
+        m.rounding if m.rounding is not None else _JOIN * _EPS * np.abs(m.piece.coords)
+        for m in members
+    ])
+    bound = np.maximum(rounding, tolerance)
+    a, b = _near_pairs(coords, bound, member, len(members))
+    delta = np.abs(coords[a] - coords[b])
+    ok = (delta <= np.maximum(bound[a], bound[b])).all(axis=1)
+    # rank by Euclidean distance: the largest coordinate difference ties often
+    a, b, distance = a[ok], b[ok], np.sqrt((delta[ok] ** 2).sum(axis=1))
+    a, b, distance = _mutual_nearest(a, b, distance, member, count)
+    labels = _cut._components(a, b, count)
+    mixed = _mixed(labels, member)
+    if mixed.any():  # those joined again, nearest first; the rest stay
+        redo = mixed[labels[a]]
+        again = _greedy(a[redo], b[redo], distance[redo], member, count)
+        labels = np.where(mixed[labels], count + again, labels)
+    _, first, inverse = np.unique(labels, return_index=True, return_inverse=True)
+    return first[inverse.ravel()].astype(np.int64)
+
+
+def _near_pairs(
+    coords: FloatArray, bound: FloatArray, member: IntArray, count: int
+) -> tuple[IntArray, IntArray]:
+    """Return pairs of points of two members that may be at one place, each way.
+
+    A pair may be at one place if along every axis the points are within the
+    sum of their bounds. Each member's points in the overlaps of its box with
+    those of the later members, grown by their largest bounds, are searched
+    against the points of those members: points of one member are never
+    paired. Boxes are grown outward a little more, against rounding: the
+    caller tests the pairs.
+    """
+    empty = np.zeros(0, np.int64)
+    starts = np.searchsorted(member, np.arange(count + 1))
+    spans = [np.arange(starts[m], starts[m + 1]) for m in range(count)]
+    present = [m for m in range(count) if len(spans[m])]
+    if len(present) < 2:
+        return empty, empty
+    lo = np.array([coords[spans[m]].min(axis=0) for m in present])
+    hi = np.array([coords[spans[m]].max(axis=0) for m in present])
+    grow = np.array([bound[spans[m]].max(axis=0) for m in present])
+    found_a, found_b = [], []
+    for n, m in enumerate(present):
+        # each member against the points of the later ones in the overlaps
+        reach = grow[n] + grow
+        box_lo, box_hi = _outward(
+            np.maximum(lo[n], lo) - reach, np.minimum(hi[n], hi) + reach
+        )
+        meets = np.asarray((box_lo <= box_hi).all(axis=1))
+        meets[: n + 1] = False
+        if not meets.any():
+            continue
+        near = np.flatnonzero(meets)
+        ours = spans[m][
+            _inside(
+                coords[spans[m]], box_lo[near].min(axis=0), box_hi[near].max(axis=0)
+            )
+        ]
+        targets = np.concatenate([spans[present[k]] for k in near])
+        if len(ours):
+            i, j = _within(coords, bound, ours, targets)
+            found_a.append(i)
+            found_b.append(j)
+    if not found_a:
+        return empty, empty
+    a, b = np.concatenate(found_a), np.concatenate(found_b)
+    return np.r_[a, b], np.r_[b, a]
+
+
+def _outward(lo: FloatArray, hi: FloatArray) -> tuple[FloatArray, FloatArray]:
+    """Return a box grown by a few roundings of its own bounds."""
+    pad = 4.0 * _EPS * np.maximum(np.abs(lo), np.abs(hi))
+    return lo - pad, hi + pad
+
+
+def _inside(
+    points: FloatArray, lo: FloatArray, hi: FloatArray
+) -> npt.NDArray[np.bool_]:
+    return np.asarray(((points >= lo) & (points <= hi)).all(axis=1))
+
+
+def _exponent(radius: FloatArray) -> IntArray:
+    """Return the binary exponent of each radius, the least int32 for zero."""
+    exponent = np.frexp(radius)[1].astype(np.int64)
+    return np.where(radius > 0.0, exponent, np.iinfo(np.int32).min)
+
+
+@dataclass
+class _Group:
+    """Points whose bounds are within a factor 2, their box and largest bounds."""
+
+    points: IntArray
+    lo: FloatArray
+    hi: FloatArray
+    reach: FloatArray
+
+
+def _groups(
+    coords: FloatArray, bound: FloatArray, points: IntArray, key: IntArray
+) -> list[_Group]:
+    """Return *points* grouped by *key*, an integer or a row of them per point."""
+    if not len(points):
+        return []
+    _, inverse = np.unique(key, axis=0, return_inverse=True)
+    inverse = inverse.ravel()
+    order = np.argsort(inverse, kind="stable")
+    inverse = inverse[order]
+    cuts = np.flatnonzero(np.r_[True, inverse[1:] != inverse[:-1], True])
+    groups = []
+    for start, stop in zip(cuts[:-1], cuts[1:], strict=True):
+        picked = points[order[start:stop]]
+        place = coords[picked]
+        groups.append(
+            _Group(
+                picked, place.min(axis=0), place.max(axis=0), bound[picked].max(axis=0)
+            )
+        )
+    return groups
+
+
+def _meeting(ones: list[_Group], others: list[_Group]) -> list[tuple[int, int]]:
+    """Return the pairs of groups whose boxes are within the sum of their bounds."""
+    if not ones or not others:
+        return []
+    lo = np.array([g.lo for g in others])
+    hi = np.array([g.hi for g in others])
+    reach = np.array([g.reach for g in others])
+    pairs = []
+    for n, g in enumerate(ones):
+        grow = g.reach + reach
+        box_lo, box_hi = _outward(
+            np.maximum(g.lo, lo) - grow, np.minimum(g.hi, hi) + grow
+        )
+        meets = np.flatnonzero((box_lo <= box_hi).all(axis=1))
+        pairs.extend((n, int(k)) for k in meets)
+    return pairs
+
+
+_CROWD = 8  # candidates per point in their cubes beyond which axes are searched apart
+_SPREAD = 8  # visits per point of groups meeting beyond which axes are searched apart
+
+
+def _within(
+    coords: FloatArray, bound: FloatArray, one: IntArray, other: IntArray
+) -> tuple[IntArray, IntArray]:
+    """Return ``(point of one, point of other)`` within the sum of their bounds.
+
+    The points of each side are grouped by their largest bound within a factor
+    2, and each pair of groups that meet is searched in the cube of the sum of
+    their largest bounds, padded against rounding: the caller tests the pairs.
+    Only the bounds of the points searched widen a search. Where those cubes
+    hold more than :data:`_CROWD` points each, as where a bound along one axis
+    is far over the cells along another, they are searched by
+    :func:`_within_axes`, as are all points where groups meeting would visit
+    each more than :data:`_SPREAD` times, as where bounds grow along two axes
+    and the groups, shells about the origin, all meet.
+    """
+    from scipy.spatial import KDTree
+
+    sides = (
+        _groups(coords, bound, one, _exponent(bound[one].max(axis=1))),
+        _groups(coords, bound, other, _exponent(bound[other].max(axis=1))),
+    )
+    meeting = _meeting(*sides)
+    visits = sum(len(sides[0][n].points) + len(sides[1][k].points) for n, k in meeting)
+    if visits > _SPREAD * (len(one) + len(other)):
+        return _within_axes(coords, bound, one, other)
+    trees: dict[tuple[int, int], Any] = {}
+
+    def tree(side: int, n: int) -> Any:
+        if (side, n) not in trees:
+            trees[side, n] = KDTree(coords[sides[side][n].points])
+        return trees[side, n]
+
+    found_i, found_j = [], []
+    for n, k in meeting:
+        g, h = sides[0][n], sides[1][k]
+        reach = float((g.reach + h.reach).max()) * (1.0 + 4.0 * _EPS)
+        # counted first, not listed
+        many = _CROWD * (len(g.points) + len(h.points))
+        if tree(0, n).count_neighbors(tree(1, k), reach, p=np.inf) > many:
+            i, j = _within_axes(coords, bound, g.points, h.points)
+        else:
+            found = tree(0, n).sparse_distance_matrix(
+                tree(1, k), reach, p=np.inf, output_type="ndarray"
+            )
+            i, j = g.points[found["i"]], h.points[found["j"]]
+        found_i.append(i)
+        found_j.append(j)
+    if not found_i:
+        return np.zeros(0, np.int64), np.zeros(0, np.int64)
+    return np.concatenate(found_i), np.concatenate(found_j)
+
+
+def _within_axes(
+    coords: FloatArray, bound: FloatArray, one: IntArray, other: IntArray
+) -> tuple[IntArray, IntArray]:
+    """Return ``(point of one, point of other)`` within the sum of their bounds.
+
+    The points of each side are grouped by their bound within a factor 2 on
+    every axis, and each pair of groups that meet is searched with coordinates
+    scaled per axis by a power of two, which is exact, to make the sum of
+    their largest bounds a cube: a large bound along one axis widens the
+    search along no other.
+    """
+    from scipy.spatial import KDTree
+
+    ones = _groups(coords, bound, one, _exponent(bound[one]))
+    others = _groups(coords, bound, other, _exponent(bound[other]))
+    found_i, found_j = [], []
+    for n, k in _meeting(ones, others):
+        g, h = ones[n], others[k]
+        reach = g.reach + h.reach
+        # each side in the box where it meets the other
+        lo, hi = _outward(
+            np.maximum(g.lo, h.lo) - reach, np.minimum(g.hi, h.hi) + reach
+        )
+        points = g.points[_inside(coords[g.points], lo, hi)]
+        targets = h.points[_inside(coords[h.points], lo, hi)]
+        if not len(points) or not len(targets):
+            continue
+        scale = np.where(reach > 0.0, np.ldexp(1.0, -np.frexp(reach)[1]), 1.0)
+        cube = float((reach * scale).max()) * (1.0 + 4.0 * _EPS)
+        found = KDTree(coords[points] * scale).sparse_distance_matrix(
+            KDTree(coords[targets] * scale), cube, p=np.inf, output_type="ndarray"
+        )
+        found_i.append(points[found["i"]])
+        found_j.append(targets[found["j"]])
+    if not found_i:
+        return np.zeros(0, np.int64), np.zeros(0, np.int64)
+    return np.concatenate(found_i), np.concatenate(found_j)
+
+
+def _mutual_nearest(
+    a: IntArray, b: IntArray, distance: FloatArray, member: IntArray, count: int
+) -> tuple[IntArray, IntArray, FloatArray]:
+    """Return the pairs whose points are each the nearest of their member to the other.
+
+    The pairs come each way; ties go to the lower point.
+    """
+    order = np.lexsort((b, distance, member[b], a))
+    a, b, distance = a[order], b[order], distance[order]
+    first = np.ones(len(a), dtype=bool)
+    first[1:] = (a[1:] != a[:-1]) | (member[b[1:]] != member[b[:-1]])
+    a, b, distance = a[first], b[first], distance[first]
+    span = np.int64(count)
+    mutual = np.isin(a * span + b, b * span + a)
+    return a[mutual], b[mutual], distance[mutual]
+
+
+def _mixed(labels: IntArray, member: IntArray) -> npt.NDArray[np.bool_]:
+    """Return which labels are on two points of one member.
+
+    Returns:
+        A flag per label, ``True`` where it holds two points of a member.
+    """
+    span = np.int64(member.max() + 1) if len(member) else np.int64(1)
+    pairs = np.unique(labels * span + member)
+    held = np.bincount(pairs // span, minlength=len(labels))
+    size = np.bincount(labels, minlength=len(labels))
+    return held < size
+
+
+def _greedy(
+    a: IntArray, b: IntArray, distance: FloatArray, member: IntArray, count: int
+) -> IntArray:
+    """Join the pairs nearest first, skipping one that would join two of a member.
+
+    Returns:
+        The label of each point.
+    """
+    held: dict[int, set[int]] = {}
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    points = np.unique(np.r_[a, b])  # the others are their own
+    parent = dict(zip(points.tolist(), points.tolist(), strict=True))
+    for k in np.argsort(distance, kind="stable"):
+        ra, rb = root(int(a[k])), root(int(b[k]))
+        if ra == rb:
+            continue
+        ma = held.pop(ra, {int(member[ra])})
+        mb = held.pop(rb, {int(member[rb])})
+        if ma & mb:
+            held[ra], held[rb] = ma, mb
+            continue
+        parent[rb] = ra
+        held[ra] = ma | mb
+    labels = np.arange(count, dtype=np.int64)
+    labels[points] = [root(i) for i in points.tolist()]
+    return labels
 
 
 def _cell_sources(pieces: Sequence[Piece]) -> tuple[IntArray, IntArray]:

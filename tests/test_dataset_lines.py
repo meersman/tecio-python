@@ -1103,6 +1103,7 @@ class TestTurnedBlock:
         ("single", "ordered"), [(False, True), (False, False), (True, False)]
     )
     @pytest.mark.parametrize("forward", [True, False])
+    @pytest.mark.parametrize("axis", ["x", "y", "z"])
     @pytest.mark.parametrize(
         ("far", "shift"),
         [(4.0, 0.0), (1e4, 0.0), (1e6, 0.0), (4.0, 1e7), (4.0, 1e8), (4.0, -1e8)],
@@ -1113,7 +1114,8 @@ class TestTurnedBlock:
         [
             # A gap of 1e-6 between the first block and the diamond stays
             (1e-6, [([0.2, 1.0], [10.0, 10.0]), ([1.000001, 1.8], [20.0, 20.0])]),
-            # Blocks meeting at x = 1 join there, the value of either
+            # Blocks meeting at x = 1 join there, the value of either: in one
+            # zone, cells that share no nodes stay apart
             (0.0, [([0.2, 1.0, 1.8], [10.0, None, 20.0])]),
         ],
         ids=["gap", "meeting"],
@@ -1123,6 +1125,7 @@ class TestTurnedBlock:
         single: bool,
         ordered: bool,
         forward: bool,
+        axis: str,
         far: float,
         shift: float,
         gap: float,
@@ -1131,12 +1134,21 @@ class TestTurnedBlock:
         """A block the line misses, far or near, changes nothing of its pieces.
 
         Nor does moving the mesh and the line by *shift* along x: the 1e-6 gap
-        is still many roundings of a coordinate at 1e8.
+        is still many roundings of a coordinate at 1e8. The blocks' x is the
+        grid's *axis*, so the line runs along each axis in turn, cut by other
+        planes, with the same result.
         """
         starts = (shift, shift + 1.0 + gap, shift + far)
         ds = _three_blocks(single, ordered, starts)
-        start, end = np.array([shift + 0.2, 0.0, 0.0]), np.array([shift + 1.8, 0, 0])
+        grid = {"x": ("x", "y", "z"), "y": ("z", "x", "y"), "z": ("y", "z", "x")}
+        ds.set_grid(*grid[axis])
+        k = grid[axis].index("x")
+        start, end = np.zeros(3), np.zeros(3)
+        start[k], end[k] = shift + 0.2, shift + 1.8
+        if single and gap == 0.0:
+            pieces = [([0.2, 1.0], [10.0, 10.0]), ([1.0, 1.8], [20.0, 20.0])]
         pieces = [([shift + x for x in xs], gs) for xs, gs in pieces]
+        whole_x = sorted({x for xs, _ in pieces for x in xs})
         atol = 1e-12 + 4 * np.finfo(np.float64).eps * abs(shift)
         if not forward:
             start, end = end, start
@@ -1149,13 +1161,23 @@ class TestTurnedBlock:
         got.sort(key=lambda p: p[0][0], reverse=not forward)
         batch = _batch(ds, [start], [end], variables=["g"])
         assert batch.status.tolist() == ["end"]
-        got.append((batch.points[:, 0], batch.values["g"]))
-        whole = (sum((x for x, _ in pieces), []), sum((g for _, g in pieces), []))
+        got.append((batch.points[:, k], batch.values["g"]))
+        # slice_lines goes on into the touching block: one line
+        if not forward:
+            whole_x = whole_x[::-1]
+        whole = (whole_x, [_g_at(x - shift, gap) for x in whole_x])
         assert len(got) == len(pieces) + 1
         for (got_x, got_g), (want_x, want_g) in zip(got, [*pieces, whole], strict=True):
             np.testing.assert_allclose(got_x, want_x, rtol=0, atol=atol)
             for g, w in zip(got_g, want_g, strict=True):
                 assert g in (10.0, 20.0) if w is None else g == w
+
+
+def _g_at(x: float, gap: float) -> float | None:
+    """Return g of the first block or the diamond at *x*, ``None`` where both are."""
+    if gap == 0.0 and abs(x - 1.0) < 1e-9:
+        return None
+    return 10.0 if x <= 1.0 + 1e-9 else 20.0
 
 
 class TestZones:
