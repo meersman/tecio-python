@@ -704,12 +704,11 @@ def _join(members: Sequence[Member], coords: FloatArray, tolerance: float) -> In
     Points of two members may join where every coordinate differs by at most
     the rounding of the nodes they come from (:func:`_node_rounding`), or by
     *tolerance*. Of these, a point joins only the nearest point, by Euclidean
-    distance, of each other
-    member, and only if it is the nearest of its own member to that point too,
-    so exact matches win and a joined point is never two points of a member:
-    points of one member are apart, as within a zone only shared nodes join
-    cells. The test is local, so extending a slice, moving the mesh, or a zone
-    far away changes nothing.
+    distance, of each other member, and only if it is the nearest of its own
+    member to that point too, so exact matches win and a joined point is never
+    two points of a member: points of one member are apart, as within a zone
+    only shared nodes join cells. The test is local, so extending a slice,
+    moving the mesh, or a zone far away changes nothing.
     """
     count = len(coords)
     member = np.repeat(np.arange(len(members)), [m.piece.num_points for m in members])
