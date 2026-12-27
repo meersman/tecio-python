@@ -5114,7 +5114,9 @@ class Dataset:
         - Lines are I-ordered zones when they chain into one line, FELINESEG
           zones otherwise. Points are an I-ordered zone.
 
-        A node at the value counts as above it. Cell-centered values of
+        A node at the value counts as above it, so a layer of nodes at the
+        value is cut from the cells below it, twice, two sheets facing apart,
+        where both sides are below, as along a ridge. Cell-centered values of
         *variable* are averaged to the nodes first, and cells with a node where
         it is not finite, as blanked by NaN, are not cut. A face crossed four
         times, its nodes above and below the value in turn, joins the nodes

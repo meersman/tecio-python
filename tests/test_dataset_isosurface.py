@@ -259,6 +259,38 @@ class TestSurfaces:
         _, counts = _edges(iso)
         assert counts.max() == 2
 
+    @pytest.mark.parametrize("fe", [False, True])
+    def test_ridge_at_value(self, fe: bool) -> None:
+        """A layer at the value between cells below it is two sheets, facing apart.
+
+        Demonstrates:
+        - Each sheet is cut from the cells on its side and faces away from them,
+          though all its points are at nodes
+        """
+        g = np.linspace(0.0, 1.0, 3)
+        x, y, z = np.meshgrid(g, g[:2], g[:2], indexing="ij")
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={
+                "x": x,
+                "y": y,
+                "z": z,
+                "v": -2.0 * abs(x - 0.5),
+                "side": np.array([-1.0, 1.0]).reshape(2, 1, 1),  # of the cells
+            },
+            locations={"side": "cell_centered"},
+        )
+        ds.set_grid("x", "y", "z")
+        ds = ds.to_fe() if fe else ds
+        (iso,) = ds.isosurface("v", 0.0).zones
+        xyz = _xyz(iso)
+        np.testing.assert_array_equal(xyz[:, 0], 0.5)
+        t = np.asarray(iso.node_map)
+        a, b, c = (xyz[t[:, k]] for k in range(3))
+        normal = np.sign(np.cross(b - a, c - a)[:, 0])
+        np.testing.assert_array_equal(normal, -np.asarray(iso["side"]))
+        assert sorted(normal.tolist()) == [-1.0, -1.0, 1.0, 1.0]
+
     def test_value_outside(self) -> None:
         """A value no node reaches, or only the lowest nodes, gives no zone."""
         ds = _block()
@@ -417,6 +449,22 @@ class TestLines:
         xy = np.column_stack([np.ravel(line["x"]), np.ravel(line["y"])])
         np.testing.assert_array_equal(xy[0], xy[-1])
         np.testing.assert_allclose(line["r"], 0.3, rtol=1e-14)
+
+    def test_surface_in_3d(self) -> None:
+        """A surface named in a 3-D grid gives the line of the slice by the plane."""
+        i, k = np.meshgrid(np.linspace(0, 1, 12), np.linspace(0, 1, 9), indexing="ij")
+        x = (i + 0.1 * np.sin(3.0 * k))[:, None, :]
+        z = (k**2 + 0.05 * i)[:, None, :]
+        y = (0.02 * i * k)[:, None, :]
+        ds = _block(4)
+        ds.create_ordered_zone(
+            title="wall", data={"x": x, "y": y, "z": z, "f": _linear(x, y, z)}
+        )
+        (line,) = ds.isosurface("f", 1.7, zones=["wall"]).zones
+        (cut,) = ds.slice(plane=_plane(1.7), zones=["wall"]).zones
+        assert line.zone_type is ZoneType.ORDERED
+        np.testing.assert_allclose(_xyz(line), _xyz(cut), atol=1e-12)
+        _assert_plane(line, 1.7)
 
     def test_concave_polygon(self) -> None:
         """A U-shaped polygon cut across both arms gives the two pieces inside it."""

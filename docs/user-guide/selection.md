@@ -383,7 +383,11 @@ sonic = ds.isosurface("mach", 1.0, group="all")  # one surface of all the blocks
 shells = ds.isosurface("temp", [300.0, 400.0, 500.0])  # a zone per value
 isobars = ds.isosurface("pres", 1.0e5, zones=["wing"])  # lines on a surface
 sonic.write("sonic.szplt")  # only the surface: a small file
+small = ds.select(variables=["x", "y", "z", "mach", "pres"]).isosurface("mach", 1.0)
 ```
+
+The surface carries every variable of the dataset; select the variables first
+to keep only some.
 
 | Zone cut | Isosurface |
 | --- | --- |
@@ -393,7 +397,9 @@ sonic.write("sonic.szplt")  # only the surface: a small file
 | Lines | Points, one I-ordered zone |
 
 - Each triangle runs counterclockwise about the way the variable grows, so its
-  normal points to higher values: outward on a sphere of a growing radius.
+  normal points to higher values: outward on a sphere of a growing radius. A
+  triangle whose points are all at nodes faces away from the cell it is cut
+  from.
 - A cell is cut in a ring of points, one on each edge crossing the value. A
   ring of three or four points is one or two triangles, a quadrilateral split
   across its shorter diagonal. A ring of five or more, which an isosurface need
@@ -405,8 +411,10 @@ sonic.write("sonic.szplt")  # only the surface: a small file
   polyhedron or a polygon, the crossings pair along the line through them.
 - A node at the value counts as above it: the surface is that just below the
   value, its points at such nodes merged. A layer of nodes at the value is cut
-  once, from the cells below it, and the surface may touch itself at a node
-  only.
+  from the cells below it: once where the cells on its other side are above,
+  and twice, two sheets facing apart, where they are below too, as along a
+  ridge at the value. Where nodes at the value meet, the surface can touch
+  itself, more than two triangles sharing an edge.
 - Cells with a node where the variable is not finite, as blanked by NaN, are
   not cut. Zones where the variable is passive are not cut.
 - A cell-centered variable is averaged to the nodes first, as

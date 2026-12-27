@@ -30,8 +30,11 @@ pairs its crossings by sign, each run of nodes below the level cut off, the same
 from both cells; a face of a poly zone is cut once and pairs them along the line
 through them, as for a plane. A cell with a node that is not finite is not cut.
 The rings of an isosurface are not flat: those of five points or more are
-fanned into triangles about a point added at their middle, and each point knows
-the way the field grows, to turn the triangles to face it.
+fanned into triangles about a point added at their middle, quadrilaterals split
+across their shorter diagonal, and each triangle turned to face the way the
+field grows at its points, along their edges, or where they are all at nodes
+along the edges its ring is cut on. A layer of nodes at the level between cells
+below it on both sides is a ring of each: two sheets, facing apart.
 """
 
 from __future__ import annotations
@@ -360,7 +363,9 @@ class Piece:
     polygons: bool = False  # from polyhedra, kept as polygons
     digest: str = ""  # which edges and cells the points and cells come from
     precision: FloatArray | None = None  # rounding of each grid variable
-    up: FloatArray | None = None  # the way a cut field grows at each point
+    up: FloatArray | None = (
+        None  # the way a cut field grows, at an ordered piece's points
+    )
 
     def __post_init__(self) -> None:
         self.weights = clean(self.weights)
@@ -667,7 +672,8 @@ def cut_field(src: Source, f: FloatArray, ordered: bool = True) -> Piece | None:
     *ordered* allows, see :func:`ordered_cut`.
 
     Returns:
-        The piece, each point knowing the way the field grows there.
+        The piece: triangles facing the way the field grows, or an ordered
+        piece knowing that way at each point.
     """
     finite = np.isfinite(f)
     positive = f >= 0.0
@@ -848,7 +854,7 @@ def _field_piece(
     The cells close into rings first, as the surface just below the level
     would, so a node at the level that several edges of a cell cut at does not
     break the ring. Its points are then one, rings and segments lose the repeats,
-    and those left with no length or area go.
+    and those left with no length or area go. Surfaces are triangles.
 
     Returns:
         The piece, ``None`` if nothing with length or area is left.
@@ -872,17 +878,55 @@ def _field_piece(
             return None
         cells = [(lines[first], owners[first])]
         return _finish(weights, _apply(weights, src, None), 1, cells, None)
-    rings = rings_of(owners, inverse[:, 0], inverse[:, 1], weights.shape[0])
+    found = rings_of(owners, inverse[:, 0], inverse[:, 1], weights.shape[0])
+    if not found:
+        return None
+    # The way the field grows through each ring, from the edges it is cut on,
+    # before points at nodes merge: a layer of nodes at the level between cells
+    # below it is a ring of each, facing away from its cell
+    edge_up = _edge_up(np.unique(segments), f, n, src.grid)
+    ring_up = np.concatenate([edge_up[c].sum(axis=1) for c, _ in found])
+    ring_owner = np.concatenate([o for _, o in found])
+    starts = np.cumsum([0] + [len(c) for c, _ in found])
+    tagged = [
+        (c, np.arange(len(c), dtype=np.int64) + start)
+        for (c, _), start in zip(found, starts, strict=False)
+    ]
     merged, weights = _at_nodes(weights)
-    rings = _squeeze(rings, merged)
+    rings = _squeeze(tagged, merged)
     if not rings:
         return None
     coords = _apply(weights, src, None)
     up = _uphill(weights, f, src.grid)
     weights, coords, up, rings = _fan(weights, coords, up, rings)
-    out = _finish(weights, coords, 2, rings, None)
-    out.up = up
-    return out
+    triangles, tags = [], []
+    for corners, tag in rings:
+        split, source = _split_quads(corners, coords)
+        triangles.append(split)
+        tags.append(tag[source])
+    tri, tag = np.concatenate(triangles), np.concatenate(tags)
+    # Each triangle faces the way the field grows at its points, or where they
+    # are all at nodes, through its ring
+    toward = up[tri].sum(axis=1)
+    at_nodes = ~toward.any(axis=1)
+    toward[at_nodes] = ring_up[tag[at_nodes]]
+    tri = facing(tri, coords, toward)
+    return _finish(weights, coords, 2, [(tri, ring_owner[tag])], None)
+
+
+def _edge_up(keys: IntArray, f: FloatArray, n: int, grid: Sequence[Any]) -> FloatArray:
+    """Return the edge of each point key, from its node below the level to the other.
+
+    Returns:
+        The vectors ``(len(keys), d)``.
+    """
+    edge = keys - n
+    p, q = edge // max(n, 1), edge % max(n, 1)
+    sign = np.where(f[q] >= f[p], 1.0, -1.0)
+    return np.column_stack([
+        (np.asarray(g[q], dtype=np.float64) - np.asarray(g[p], dtype=np.float64)) * sign
+        for g in grid
+    ])
 
 
 def _at_nodes(weights: Any) -> tuple[IntArray, sparse.csr_array]:
@@ -928,13 +972,18 @@ def _squeeze(
 
     for corners, owners in rings:
         corners = merged[corners]
-        ordered = np.sort(corners, axis=1)
-        repeat = (ordered[:, 1:] == ordered[:, :-1]).any(axis=1)
-        if (~repeat).any():
-            add(corners[~repeat], owners[~repeat])
-        for row in np.flatnonzero(repeat):
-            for loop in _loops(corners[row]):
-                add(np.asarray([loop], dtype=np.int64), owners[row : row + 1])
+        repeat = corners == np.roll(corners, 1, axis=1)  # next to each other
+        widths = corners.shape[1] - repeat.sum(axis=1)
+        for width in np.unique(widths[widths >= 3]):
+            rows = np.flatnonzero(widths == width)
+            kept = corners[rows][~repeat[rows]].reshape(len(rows), int(width))
+            ordered = np.sort(kept, axis=1)
+            twice = (ordered[:, 1:] == ordered[:, :-1]).any(axis=1)
+            if (~twice).any():
+                add(kept[~twice], owners[rows[~twice]])
+            for row in np.flatnonzero(twice):  # through a point twice: pinched
+                for loop in _loops(kept[row]):
+                    add(np.asarray([loop], dtype=np.int64), owners[rows[row]][None])
     return [
         (np.concatenate(c), np.concatenate(o)) for _, (c, o) in sorted(groups.items())
     ]
@@ -1018,18 +1067,19 @@ def _fan(
 
     Returns:
         The weights, coordinates and uphill directions with the middles after
-        the points, and the triangles and quadrilaterals by width.
+        the points, and the triangles and quadrilaterals by width, each with the
+        tag of its ring.
     """
     count = weights.shape[0]
     kept: dict[int, tuple[list[IntArray], list[IntArray]]] = {}
     rows_of, columns, values = [], [], []
     added = 0
-    for corners, owners in rings:
+    for corners, tags in rings:
         rows, width = corners.shape
         if width <= 4:
             group = kept.setdefault(width, ([], []))
             group[0].append(corners)
-            group[1].append(owners)
+            group[1].append(tags)
             continue
         local = added + np.arange(rows, dtype=np.int64)
         rows_of.append(np.repeat(local, width))
@@ -1040,8 +1090,8 @@ def _fan(
         triangles = np.stack([middle, corners, np.roll(corners, -1, axis=1)], axis=2)
         group = kept.setdefault(3, ([], []))
         group[0].append(triangles.reshape(-1, 3))
-        group[1].append(np.repeat(owners, width))
-    out = [(np.concatenate(c), np.concatenate(o)) for _, (c, o) in sorted(kept.items())]
+        group[1].append(np.repeat(tags, width))
+    out = [(np.concatenate(c), np.concatenate(t)) for _, (c, t) in sorted(kept.items())]
     if not added:
         return weights, coords, up, out
     mean = sparse.csr_array(
@@ -1720,14 +1770,8 @@ def orient(rings: IntArray, coords: FloatArray, normal: Sequence[float]) -> IntA
     return rings
 
 
-def uphill_triangles(
-    rings: IntArray, coords: FloatArray, up: FloatArray
-) -> tuple[IntArray, IntArray]:
-    """Split triangles and quadrilaterals into triangles facing the way *up* grows.
-
-    A quadrilateral splits across its shorter diagonal. A triangle is turned to
-    run counterclockwise about the sum of *up* at its points, and kept as it is
-    where that is 0, all its points at nodes.
+def _split_quads(rings: IntArray, coords: FloatArray) -> tuple[IntArray, IntArray]:
+    """Split quadrilaterals across their shorter diagonals; triangles stay.
 
     Returns:
         The triangles, and the ring each came from.
@@ -1737,27 +1781,52 @@ def uphill_triangles(
     """
     count, width = rings.shape
     source = np.arange(count, dtype=np.int64)
-    if width == 4:
-        corners = coords[rings]
-        first = np.einsum("ij,ij->i", *(corners[:, 0] - corners[:, 2],) * 2)
-        second = np.einsum("ij,ij->i", *(corners[:, 1] - corners[:, 3],) * 2)
-        split = np.where(
-            (first <= second)[:, None, None],
-            np.array([[0, 1, 2], [0, 2, 3]]),
-            np.array([[1, 2, 3], [1, 3, 0]]),
-        )
-        rings = np.take_along_axis(rings[:, None, :], split, axis=2).reshape(-1, 3)
-        source = np.repeat(source, 2)
-    elif width != 3:
-        raise ValueError(f"Rings of {width} points are not split here.")
-    if coords.shape[1] != 3 or not len(rings):
+    if width == 3:
         return rings, source
+    if width != 4:
+        raise ValueError(f"Rings of {width} points are not split here.")
     corners = coords[rings]
+    first = corners[:, 0] - corners[:, 2]
+    second = corners[:, 1] - corners[:, 3]
+    shorter = np.einsum("ij,ij->i", first, first) <= np.einsum(
+        "ij,ij->i", second, second
+    )
+    split = np.where(
+        shorter[:, None, None],
+        np.array([[0, 1, 2], [0, 2, 3]]),
+        np.array([[1, 2, 3], [1, 3, 0]]),
+    )
+    out = np.take_along_axis(rings[:, None, :], split, axis=2).reshape(-1, 3)
+    return out, np.repeat(source, 2)
+
+
+def facing(triangles: IntArray, coords: FloatArray, up: FloatArray) -> IntArray:
+    """Return *triangles* turned to run counterclockwise about *up*, one per triangle.
+
+    A triangle where *up* is 0 is kept as it is.
+    """
+    if coords.shape[1] != 3 or not len(triangles):
+        return triangles
+    corners = coords[triangles]
     normal = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
-    flip = np.einsum("ij,ij->i", normal, up[rings].sum(axis=1)) < 0.0
-    rings = rings.copy()
-    rings[flip] = rings[flip][:, ::-1]
-    return rings, source
+    flip = np.einsum("ij,ij->i", normal, up) < 0.0
+    triangles = triangles.copy()
+    triangles[flip] = triangles[flip][:, ::-1]
+    return triangles
+
+
+def uphill_triangles(
+    rings: IntArray, coords: FloatArray, up: FloatArray
+) -> tuple[IntArray, IntArray]:
+    """Split triangles and quadrilaterals into triangles facing the way *up* grows.
+
+    *up* is at the points: a triangle faces the sum of it at its points.
+
+    Returns:
+        The triangles, and the ring each came from.
+    """
+    triangles, source = _split_quads(rings, coords)
+    return facing(triangles, coords, up[triangles].sum(axis=1)), source
 
 
 def quads_of(rings: IntArray) -> tuple[IntArray, IntArray]:
