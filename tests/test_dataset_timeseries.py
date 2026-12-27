@@ -21,6 +21,7 @@ Run directly:
 from __future__ import annotations
 
 import sys
+import tracemalloc
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -575,6 +576,168 @@ class TestProbe:
         with pytest.raises(TypeError, match="tri"):
             ds.isel(i=0)
         assert len(ds.isel(i=0, zones=[0, 1]).zones) == 2
+
+
+class TestSetStrand:
+    """``set_strand`` puts zones on one strand, for the default grouping."""
+
+    @staticmethod
+    def _per_sample() -> Dataset:
+        """Return walls (zones 0, 1) and planes (2, 3), each sample its own strand."""
+        ds = _surfaces((4, 1, 3), times=(0.0, 1.0), strands=(1, 2))
+        ds.merge(_surfaces((4, 2, 1), times=(0.0, 1.0), strands=(3, 4)))
+        return ds
+
+    def test_one_strand_per_sample(self) -> None:
+        """Each sample its own strand: a strand per mesh stacks with no group=.
+
+        Demonstrates:
+        - The same zones as ``group="mesh"``, from the default grouping
+        - ``time_series`` and ``solution_times`` see the strands as set
+        """
+        ds = self._per_sample()
+        expected = ds.stack_time(group="mesh")
+        assert ds.set_strand(1, zones=[0, 1]) == 1
+        assert ds.set_strand(2, zones=[2, 3]) == 2
+        assert [z.strand_id for z in ds.zones] == [1, 1, 2, 2]
+        out = ds.stack_time()
+        assert [z.dimensions for z in out.zones] == [(4, 3, 2), (4, 2, 2)]
+        for got, want in zip(out.zones, expected.zones, strict=True):
+            np.testing.assert_array_equal(got["p"], want["p"])
+        times, values = ds.time_series("p", zones=[0, 1])
+        assert times.tolist() == [0.0, 1.0] and values.shape == (4, 3, 2)
+        assert ds.solution_times == (0.0, 1.0)
+
+    def test_new_strand(self) -> None:
+        """Without *strand_id*, a strand no zone is on yet, returned."""
+        ds = self._per_sample()
+        assert ds.set_strand(zones=[0, 1]) == 5
+        assert ds.set_strand(zones=[2, 3]) == 6
+        assert [z.strand_id for z in ds.zones] == [5, 5, 6, 6]
+
+    def test_static(self) -> None:
+        """Strand 0 makes zones static, at any time: no transient zone is left."""
+        ds = self._per_sample()
+        assert ds.set_strand(0) == 0
+        assert [z.strand_id for z in ds.zones] == [0, 0, 0, 0]
+        assert ds.solution_times == ()
+
+    def test_zones_on_the_strand_stay(self) -> None:
+        """Zones already on the strand, not named, stay on it and are checked.
+
+        Demonstrates:
+        - Zone 1 joins zone 0 on strand 1: one series
+        - Plane zone 2, at time 0 as zone 0, cannot join strand 1: nothing changes
+        """
+        ds = self._per_sample()
+        ds.set_strand(1, zones=1)
+        assert [z.strand_id for z in ds.zones] == [1, 1, 3, 4]
+        with pytest.raises(ValueError, match="both at solution time 0.0"):
+            ds.set_strand(1, zones=[2, 3])
+        assert [z.strand_id for z in ds.zones] == [1, 1, 3, 4]
+
+    def test_one_zone_per_time(self) -> None:
+        """The zones named must be at different times; an error changes nothing."""
+        ds = self._per_sample()
+        with pytest.raises(ValueError, match="'step 0' and 'step 0'"):
+            ds.set_strand(1)
+        assert [z.strand_id for z in ds.zones] == [1, 2, 3, 4]
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            ({"strand_id": -1}, "must be 0 to 2147483647"),
+            ({"strand_id": 2**31}, "must be 0 to 2147483647"),
+            ({"strand_id": 4294967297, "zones": 1}, "must be 0 to 2147483647"),
+            ({"strand_id": -0.5}, "must be an integer"),
+            ({"strand_id": 1.0}, "must be an integer"),
+            ({"zones": []}, "No zones are selected"),
+            ({"zones": "no such zone"}, "no such zone"),
+        ],
+    )
+    def test_errors(self, kwargs: dict, match: str) -> None:
+        """Strand IDs files hold only, 32-bit, and integers only: nothing changes."""
+        ds = self._per_sample()
+        with pytest.raises((ValueError, KeyError, TypeError), match=match):
+            ds.set_strand(**kwargs)
+        assert [z.strand_id for z in ds.zones] == [1, 2, 3, 4]
+
+    def test_zone_setter(self) -> None:
+        """``Zone.strand_id`` takes the same strand IDs as ``set_strand``."""
+        zone = self._per_sample().zones[0]
+        zone.strand_id = np.int64(2**31 - 1)
+        assert zone.strand_id == 2**31 - 1 and type(zone.strand_id) is int
+        for bad, error in ((2**31, ValueError), (-1, ValueError), (0.5, TypeError)):
+            with pytest.raises(error):
+                zone.strand_id = bad
+        assert zone.strand_id == 2**31 - 1
+
+    def test_new_strand_at_the_top(self) -> None:
+        """With a zone on the largest strand, a new strand is the least free one."""
+        ds = self._per_sample()
+        ds.zones[3].strand_id = 2**31 - 1
+        assert ds.set_strand(zones=[0, 1]) == 4
+        assert [z.strand_id for z in ds.zones] == [4, 4, 3, 2**31 - 1]
+
+    def test_times_finite(self) -> None:
+        """A zone at a time that is not finite cannot be on a strand.
+
+        Demonstrates:
+        - The zones named, or one on the strand already: nothing changes
+        - Strand 0 takes them
+        """
+        ds = self._per_sample()
+        ds.zones[0].solution_time = float("nan")
+        ds.zones[1].solution_time = float("nan")
+        with pytest.raises(ValueError, match="must be finite"):
+            ds.set_strand(5, zones=[0, 1])
+        with pytest.raises(ValueError, match="must be finite"):
+            ds.set_strand(1, zones=3)
+        assert [z.strand_id for z in ds.zones] == [1, 2, 3, 4]
+        assert ds.set_strand(0, zones=[0, 1]) == 0
+
+    def test_repeated_titles(self) -> None:
+        """Titles shared by zones select each zone once.
+
+        Demonstrates:
+        - A title listed once for each of its zones, as from ``z.title for z in``
+        - ``stack_time`` with the same list: one series of three
+        """
+        ds = _surfaces((4, 1, 3), times=(0.0, 1.0, 2.0), strands=(1, 2, 3))
+        for zone in ds.zones:
+            zone.title = "wall"
+        walls = [z.title for z in ds.zones]
+        assert ds._zone_indices(walls) == [0, 1, 2]
+        assert ds.set_strand(7, zones=walls) == 7
+        assert [z.strand_id for z in ds.zones] == [7, 7, 7]
+        (zone,) = ds.stack_time(zones=walls).zones
+        assert zone.dimensions == (4, 3, 3)
+
+    def test_repeated_titles_memory(self) -> None:
+        """Selecting many zones of one title takes memory for the zones, once each."""
+        ds = _surfaces((2, 1, 1), times=tuple(range(2000)), strands=(1,) * 2000)
+        for zone in ds.zones:
+            zone.title = "wall"
+        walls = [z.title for z in ds.zones]
+        tracemalloc.start()
+        try:
+            ds.set_strand(1, zones=walls)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 2**20
+
+    @pytest.mark.parametrize("ext", FORMATS)
+    def test_written(self, ext: str, output_path: Callable) -> None:
+        """The strands set are written, and read back as one series per mesh."""
+        ds = self._per_sample()
+        ds.set_strand(1, zones=[0, 1])
+        ds.set_strand(2, zones=[2, 3])
+        path = output_path(f"strands.{ext}")
+        ds.write(path)
+        back = tecio.Dataset(path)
+        assert [z.strand_id for z in back.zones] == [1, 1, 2, 2]
+        assert len(back.stack_time().zones) == 2
 
 
 class TestWrite:
