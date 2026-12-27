@@ -27,6 +27,9 @@
   0.5.4 kept apart, now joins. A point joins only the nearest point of each
   other zone, so fine float32 cells far from the origin, where a rounding is
   near a cell, keep every point.
+- **Lines that branch are kept.** Where more than two segments of a slice
+  of surfaces meet at a point, `Dataset.slice` and `Dataset.slice_line`
+  dropped them all, and could return nothing; the lines now end there.
 - **Cells of one zone that touch without sharing nodes stay apart** in
   `Dataset.slice_line`, whichever axis the line runs along. A line along an
   edge of a turned block joined them, and one along another axis did not.
