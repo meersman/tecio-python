@@ -435,7 +435,7 @@ def _touched(src: Source, cut: Cut, ordered: bool, piece: Piece | None) -> Piece
         found = _cut_planes(src, other, ordered)
         if found is None or isinstance(found, _cut.Touch):
             continue
-        piece = _add_new(piece, _clip(found, cut), clip, start, tol)
+        piece = _add_new(piece, _clip(found, cut), clip, start, tol, src.grid)
     return piece
 
 
@@ -473,13 +473,15 @@ def _add_new(
     clip: Sequence[float],
     start: float,
     tol: float,
+    grid: Sequence[Any],
 ) -> Piece | None:
     """Return *piece* with the segments of *other* along the line it has not.
 
-    An end of a new segment within *tol* along the line of an end of a segment
-    of *piece* is that point: points of both are on the line, and the same
-    place found by other planes is off by roundoff only. Points elsewhere in
-    *piece*, or far from the line, play no part.
+    *tol* along the line finds the stretches *piece* misses. A point of *other*
+    is an end of a segment of *piece* only if it is the end nearest along the
+    line and every coordinate of the two differs by roundoff of the nodes of
+    *grid* they come from, so a gap stays a gap however far the mesh is
+    moved. Points elsewhere in *piece* play no part.
     """
     if other is None:
         return piece
@@ -499,7 +501,16 @@ def _add_new(
             precision=other.precision,
         )
     count = piece.num_points
-    rep = _at_ends(piece, other.coords[used], clip, start, tol)
+    rep = _at_ends(piece, other.coords[used], clip, start)
+    near = np.flatnonzero(rep >= 0)
+    if len(near):
+        a, b = piece.coords[rep[near]], other.coords[used[near]]
+        scale = np.maximum(
+            _node_scale(piece.weights[rep[near]], grid),
+            _node_scale(other.weights[used[near]], grid),
+        )
+        same = (np.abs(a - b) <= _JOIN * _EPS * scale).all(axis=1)
+        rep[near[~same]] = -1
     new = rep < 0
     index = np.where(new, count + np.cumsum(new) - 1, rep)
     cells = [*piece.fe_cells(), (index[local], owners)]
@@ -508,15 +519,32 @@ def _add_new(
     return Piece(weights, coords, 1, cells, precision=piece.precision)
 
 
-def _at_ends(
-    piece: Piece, coords: FloatArray, clip: Sequence[float], start: float, tol: float
-) -> IntArray:
-    """Return for each point the end of a segment of *piece* within *tol* of it.
+_EPS = float(np.finfo(np.float64).eps)
+_JOIN = 16.0  # roundings of a node coordinate two points at one place may differ by
 
-    Distances are along the line; -1 where no end is.
+
+def _node_scale(weights: Any, grid: Sequence[Any]) -> FloatArray:
+    """Return the largest magnitude of each coordinate of the nodes of each point."""
+    weights = sparse.csr_array(weights)
+    rows = np.repeat(np.arange(weights.shape[0]), np.diff(weights.indptr))
+    scale = np.zeros((weights.shape[0], len(grid)))
+    for axis, g in enumerate(grid):
+        values = np.abs(np.asarray(g, dtype=np.float64)[weights.indices])
+        np.maximum.at(scale[:, axis], rows, values)
+    return scale
+
+
+def _at_ends(
+    piece: Piece, coords: FloatArray, clip: Sequence[float], start: float
+) -> IntArray:
+    """Return for each point the end of a segment of *piece* nearest along the line.
+
+    -1 where *piece* has no segment.
     """
     _, _, segments, _ = _intervals(piece, clip, start)
     ends = np.unique(segments)
+    if not len(ends):
+        return np.full(len(coords), -1, dtype=np.int64)
     unit = np.asarray(clip, dtype=np.float64)
     t_ends = piece.coords[ends] @ unit + start
     order = np.argsort(t_ends)
@@ -525,8 +553,7 @@ def _at_ends(
     k = np.searchsorted(t_ends, t)
     below, above = np.maximum(k - 1, 0), np.minimum(k, len(ends) - 1)
     nearest = np.where(t - t_ends[below] <= t_ends[above] - t, below, above)
-    near = np.abs(t_ends[nearest] - t) <= tol
-    return np.where(near, ends[nearest], -1).astype(np.int64)
+    return ends[nearest].astype(np.int64)
 
 
 def _cut_planes(

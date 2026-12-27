@@ -1103,7 +1103,11 @@ class TestTurnedBlock:
         ("single", "ordered"), [(False, True), (False, False), (True, False)]
     )
     @pytest.mark.parametrize("forward", [True, False])
-    @pytest.mark.parametrize("far", [4.0, 1e4, 1e6])
+    @pytest.mark.parametrize(
+        ("far", "shift"),
+        [(4.0, 0.0), (1e4, 0.0), (1e6, 0.0), (4.0, 1e7), (4.0, 1e8), (4.0, -1e8)],
+        ids=["near", "far", "farther", "moved", "moved_more", "moved_back"],
+    )
     @pytest.mark.parametrize(
         ("gap", "pieces"),
         [
@@ -1120,12 +1124,20 @@ class TestTurnedBlock:
         ordered: bool,
         forward: bool,
         far: float,
+        shift: float,
         gap: float,
         pieces: list[tuple[list[float], list[float | None]]],
     ) -> None:
-        """A block the line misses, far or near, changes nothing of its pieces."""
-        ds = _three_blocks(single, ordered, (0.0, 1.0 + gap, far))
-        start, end = np.array([0.2, 0.0, 0.0]), np.array([1.8, 0.0, 0.0])
+        """A block the line misses, far or near, changes nothing of its pieces.
+
+        Nor does moving the mesh and the line by *shift* along x: the 1e-6 gap
+        is still many roundings of a coordinate at 1e8.
+        """
+        starts = (shift, shift + 1.0 + gap, shift + far)
+        ds = _three_blocks(single, ordered, starts)
+        start, end = np.array([shift + 0.2, 0.0, 0.0]), np.array([shift + 1.8, 0, 0])
+        pieces = [([shift + x for x in xs], gs) for xs, gs in pieces]
+        atol = 1e-12 + 4 * np.finfo(np.float64).eps * abs(shift)
         if not forward:
             start, end = end, start
             pieces = [(xs[::-1], gs[::-1]) for xs, gs in pieces[::-1]]
@@ -1141,7 +1153,7 @@ class TestTurnedBlock:
         whole = (sum((x for x, _ in pieces), []), sum((g for _, g in pieces), []))
         assert len(got) == len(pieces) + 1
         for (got_x, got_g), (want_x, want_g) in zip(got, [*pieces, whole], strict=True):
-            np.testing.assert_allclose(got_x, want_x, rtol=0, atol=1e-12)
+            np.testing.assert_allclose(got_x, want_x, rtol=0, atol=atol)
             for g, w in zip(got_g, want_g, strict=True):
                 assert g in (10.0, 20.0) if w is None else g == w
 
