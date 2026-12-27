@@ -1453,7 +1453,7 @@ def _reenter(
     on = _turn_around(meshes, lines, state, rows[best > state.t[rows] + slack])
     if len(on):
         keep = ~np.isin(rows, on)
-        rows = rows[keep]
+        rows, touched = rows[keep], touched[keep]
         best, zone, cell, face, nodes, weights, slack = (
             a[keep] for a in (best, zone, cell, face, nodes, weights, slack)
         )

@@ -770,6 +770,32 @@ class TestSteps:
         line = ds.slice_line([1.8, -1e-3, *z], [0.2, -1e-3, *z]).zones[0]
         np.testing.assert_allclose(np.asarray(line["x"]), [1.0, 0.2])
 
+    @pytest.mark.parametrize(
+        ("dimension", "flip"), [(2, False), (2, True), (3, False), (3, True)]
+    )
+    def test_mixed_batch(self, dimension: int, flip: bool) -> None:
+        """Lines that turn their planes and lines that leave, in one batch.
+
+        Along the step, and in the lower left cell 0.1 and 0.2 from it, which
+        leave at x = 1: each line as when alone.
+        """
+        ds = _boxes(_STEP, [10, 20, 30], dimension, flip=flip)
+        side = 1.0 if flip else -1.0
+        z = [0.5] if dimension == 3 else []
+        starts = np.array([[0.2, y * side, *z] for y in (0.0, 0.1, 0.2)])
+        ends = starts.copy()
+        ends[:, 0] = 1.8
+        batch = _batch(ds, starts, ends, variables=["c"])
+        assert batch.status.tolist() == ["end", "left", "left"]
+        for k in range(3):
+            alone = _batch(ds, starts[k : k + 1], ends[k : k + 1], variables=["c"])
+            np.testing.assert_array_equal(batch.points[batch.line(k)], alone.points)
+            got = batch.values["c"][batch.piece(k)]
+            np.testing.assert_array_equal(got, alone.values["c"])
+        np.testing.assert_allclose(batch.points[batch.line(0)][:, 0], [0.2, 1.0, 1.8])
+        for k in (1, 2):
+            np.testing.assert_allclose(batch.points[batch.line(k)][:, 0], [0.2, 1.0])
+
     @pytest.mark.parametrize("dimension", [2, 3])
     @pytest.mark.parametrize("flip", [False, True])
     def test_stairs(self, dimension: int, flip: bool) -> None:
@@ -1016,28 +1042,54 @@ class TestTurnedBlock:
         ("single", "ordered"), [(False, True), (False, False), (True, False)]
     )
     @pytest.mark.parametrize("forward", [True, False])
-    def test_middle_block(self, single: bool, ordered: bool, forward: bool) -> None:
+    @pytest.mark.parametrize(
+        ("x0", "x1", "x", "c", "pieces"),
+        [
+            # Through the three blocks
+            (
+                0.2,
+                4.8,
+                [0.2, 1.0, 2.0, 3.0, 4.0, 4.8],
+                [1.0, np.nan, 2.0, np.nan, 3.0],
+                [([0.2, 1.0], [1.0]), ([2.0, 3.0], [2.0]), ([4.0, 4.8], [3.0])],
+            ),
+            # Within the diamond's edge: no node of it within the line's ends
+            (2.2, 2.8, [2.2, 2.8], [2.0], [([2.2, 2.8], [2.0])]),
+            # Along the whole edge: its nodes at the line's ends
+            (2.0, 3.0, [2.0, 3.0], [2.0], [([2.0, 3.0], [2.0])]),
+        ],
+        ids=["through", "within", "edge"],
+    )
+    def test_middle_block(
+        self,
+        single: bool,
+        ordered: bool,
+        forward: bool,
+        x0: float,
+        x1: float,
+        x: list[float],
+        c: list[float],
+        pieces: list[tuple[list[float], list[float]]],
+    ) -> None:
+        """Both APIs give the points at *x*, the values *c* and the *pieces*."""
         ds = _three_blocks(single, ordered)
-        start, end = np.array([0.2, 0.0, 0.0]), np.array([4.8, 0.0, 0.0])
-        x = [0.2, 1.0, 2.0, 3.0, 4.0, 4.8]
-        c = [1.0, np.nan, 2.0, np.nan, 3.0]
+        start, end = np.array([x0, 0.0, 0.0]), np.array([x1, 0.0, 0.0])
         if not forward:
             start, end, x, c = end, start, x[::-1], c[::-1]
+            pieces = [(xs[::-1], cs) for xs, cs in pieces[::-1]]
         batch = _batch(ds, [start], [end], variables=["f", "c"])
         assert batch.status.tolist() == ["end"]
-        np.testing.assert_allclose(batch.points, np.c_[x, np.zeros((6, 2))], atol=1e-12)
+        points = np.c_[x, np.zeros((len(x), 2))]
+        np.testing.assert_allclose(batch.points, points, atol=1e-12)
         np.testing.assert_allclose(batch.values["f"], _linear(*batch.points.T))
         np.testing.assert_array_equal(batch.values["c"], c)
-        pieces = sorted(
+        got = [
             (np.asarray(z["x"]).tolist(), np.asarray(z["c"]).tolist())
             for z in ds.slice_line(start, end).zones
-        )
-        want = [([0.2, 1.0], [1.0]), ([2.0, 3.0], [2.0]), ([4.0, 4.8], [3.0])]
-        if not forward:
-            want = [(xs[::-1], cs) for xs, cs in want]
-            pieces = sorted(pieces, key=lambda p: p[0][-1])
-        assert len(pieces) == 3
-        for (got_x, got_c), (want_x, want_c) in zip(pieces, want, strict=True):
+        ]
+        got.sort(key=lambda p: p[0][0], reverse=not forward)
+        assert len(got) == len(pieces)
+        for (got_x, got_c), (want_x, want_c) in zip(got, pieces, strict=True):
             np.testing.assert_allclose(got_x, want_x, atol=1e-12)
             assert got_c == want_c
 

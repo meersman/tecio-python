@@ -397,9 +397,11 @@ def _touched(src: Source, cut: Cut, ordered: bool, piece: Piece | None) -> Piece
 
     A zone can hold a line along an edge of some of its cells, as of a box
     turned about the line, where the first plane only touches them, while it
-    cuts other cells, apart from them. Nodes on the line in no piece of it show
-    such cells: the line is cut there by other planes through it, and the
-    pieces of them not in *piece* added. Only where there are such nodes.
+    cuts other cells, apart from them. A stretch of the line between two nodes
+    on it, within its ends, in no piece of it shows such cells, whether the
+    nodes are within the ends or past them: the line is cut there by other
+    planes through it, and the pieces of them not in *piece* added. Only where
+    there are such stretches.
 
     Returns:
         *piece* with the pieces added.
@@ -420,7 +422,11 @@ def _touched(src: Source, cut: Cut, ordered: bool, piece: Piece | None) -> Piece
     )
     length = cut.clip[1][1] + start  # end . unit - start . unit
     tol = 64 * float(np.finfo(np.float64).eps) * (abs(start) + abs(length) + 1.0)
-    t = t[(t > tol) & (t < length - tol)]
+    # The middle of each stretch between nodes next along the line, within its
+    # ends: an edge of a cell the line runs along may be there
+    t = np.unique(t)
+    lo, hi = np.maximum(t[:-1], 0.0), np.minimum(t[1:], length)
+    t = 0.5 * (lo + hi)[hi - lo > tol]
     for other in _other_planes(cut.planes):
         missing = ~_covered(t, piece, clip, start, tol)
         if not missing.any():
