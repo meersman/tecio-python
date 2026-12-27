@@ -7,9 +7,10 @@ The geometry is in :mod:`tecio._cut`. Here the pieces become zones:
   crosses the plane once on every line.
 - ``group="all"``: one zone per time, of every zone cut at that time, points
   of different zones joined where each coordinate differs by roundoff of their
-  nodes, or by the ``tolerance`` given; within a zone, cells join only at
-  nodes they share. A joined point takes the first finite value of its zones,
-  taken in strand order, with a warning where those values differ. Its strand is
+  nodes, or by the ``tolerance`` given, each to the nearest point of each
+  other zone only; within a zone, cells join only at nodes they share. A
+  joined point takes the first finite value of its zones, taken in strand
+  order, with a warning where those values differ. Its strand is
   that of the zones it is cut from: a time cutting other zones gives another.
 - ``group="region"``: as ``"all"``, one zone per connected region. A region is
   known by the strands of the zones it is cut from, so it keeps its strand
@@ -495,8 +496,9 @@ def _add_new(
 
     *tol* along the line finds the stretches *piece* misses. A point of *other*
     is an end of a segment of *piece* only if it is the end nearest along the
-    line, the two come from a node in common, and every coordinate of the two
-    differs by roundoff of the nodes of *grid* they come from: cells that touch
+    line, the two come from a node in common, every coordinate of the two
+    differs by roundoff of the nodes of *grid* they come from, and no point of
+    *other* nearer joins that end: cells that touch
     without sharing nodes stay apart, as in any cut of one zone, and a gap stays
     a gap however far the mesh is moved. Points elsewhere in *piece* play no
     part.
@@ -528,6 +530,12 @@ def _add_new(
         same = (np.abs(a - b) <= bound).all(axis=1)
         same &= _shared_node(wa, wb)
         rep[near[~same]] = -1
+        # one point at most to an end: the nearest, so no two points become one
+        distance = np.abs(a - b).max(axis=1)
+        joined = np.flatnonzero(same)
+        order = joined[np.lexsort((joined, distance[joined], rep[near[joined]]))]
+        ends = rep[near[order]]
+        rep[near[order[1:][ends[1:] == ends[:-1]]]] = -1
     new = rep < 0
     index = np.where(new, count + np.cumsum(new) - 1, rep)
     cells = [*piece.fe_cells(), (index[local], owners)]
@@ -693,31 +701,118 @@ def _make_shapes(
 def _join(members: Sequence[Member], coords: FloatArray, tolerance: float) -> IntArray:
     """Return for each point the first point of another member at its place.
 
-    Points of two members are at one place where every coordinate differs by
-    at most the rounding of the nodes they come from (:func:`_node_rounding`),
-    or by *tolerance*. Points of
-    one member are apart: within a zone only shared nodes join cells. The
-    test is local, so extending a slice, moving the mesh, or a zone far away
-    changes nothing.
+    Points of two members may join where every coordinate differs by at most
+    the rounding of the nodes they come from (:func:`_node_rounding`), or by
+    *tolerance*. Of these, a point joins only the nearest point of each other
+    member, and only if it is the nearest of its own member to that point too,
+    so exact matches win and a joined point is never two points of a member:
+    points of one member are apart, as within a zone only shared nodes join
+    cells. The test is local, so extending a slice, moving the mesh, or a zone
+    far away changes nothing.
     """
-    from scipy.spatial import KDTree
-
     count = len(coords)
     member = np.repeat(np.arange(len(members)), [m.piece.num_points for m in members])
     rounding = np.concatenate([
         m.rounding if m.rounding is not None else _JOIN * _EPS * np.abs(m.piece.coords)
         for m in members
     ])
-    radius = np.maximum(rounding.max(axis=0), tolerance)
-    radius[radius == 0.0] = 1.0  # every coordinate on that axis is 0 exactly
-    pairs = KDTree(coords / radius).query_pairs(1.0, p=np.inf, output_type="ndarray")
-    a, b = pairs[:, 0], pairs[:, 1]
-    bound = np.maximum(np.maximum(rounding[a], rounding[b]), tolerance)
-    same = (np.abs(coords[a] - coords[b]) <= bound).all(axis=1)
-    same &= member[a] != member[b]
-    labels = _cut._components(a[same], b[same], count)
+    bound = np.maximum(rounding, tolerance)
+    a, b = _near_pairs(coords, bound.max(axis=1))
+    a, b = a[member[a] != member[b]], b[member[a] != member[b]]
+    delta = np.abs(coords[a] - coords[b])
+    ok = (delta <= np.maximum(bound[a], bound[b])).all(axis=1)
+    a, b, distance = a[ok], b[ok], delta[ok].max(axis=1, initial=0.0)
+    a, b, distance = _mutual_nearest(a, b, distance, member, count)
+    labels = _cut._components(a, b, count)
+    if _mixed(labels, member):
+        labels = _greedy(a, b, distance, member, count)
     _, first = np.unique(labels, return_index=True)
     return first[labels].astype(np.int64)
+
+
+def _near_pairs(coords: FloatArray, radius: FloatArray) -> tuple[IntArray, IntArray]:
+    """Return the pairs of points within the radius of the first, each way.
+
+    Points are queried in groups of radius within a factor 2, each with the
+    largest of its group, so a coarse or distant zone does not widen the search
+    of a fine one. The radius is padded against rounding of the comparison:
+    the caller tests the pairs exactly.
+    """
+    from scipy.spatial import KDTree
+
+    if not len(coords):
+        return np.zeros(0, np.int64), np.zeros(0, np.int64)
+    tree = KDTree(coords)
+    scale = np.where(radius > 0.0, np.frexp(radius)[1], np.iinfo(np.int32).min)
+    found_a, found_b = [], []
+    for value in np.unique(scale):
+        group = np.flatnonzero(scale == value)
+        reach = float(radius[group].max()) * (1.0 + 4.0 * _EPS)
+        found = KDTree(coords[group]).sparse_distance_matrix(
+            tree, reach, p=np.inf, output_type="ndarray"
+        )
+        found_a.append(group[found["i"]])
+        found_b.append(found["j"].astype(np.int64))
+    a, b = np.concatenate(found_a), np.concatenate(found_b)
+    return np.r_[a, b], np.r_[b, a]
+
+
+def _mutual_nearest(
+    a: IntArray, b: IntArray, distance: FloatArray, member: IntArray, count: int
+) -> tuple[IntArray, IntArray, FloatArray]:
+    """Return the pairs whose points are each the nearest of their member to the other.
+
+    The pairs come each way; ties go to the lower point.
+    """
+    order = np.lexsort((b, distance, member[b], a))
+    a, b, distance = a[order], b[order], distance[order]
+    first = np.ones(len(a), dtype=bool)
+    first[1:] = (a[1:] != a[:-1]) | (member[b[1:]] != member[b[:-1]])
+    a, b, distance = a[first], b[first], distance[first]
+    span = np.int64(count)
+    mutual = np.isin(a * span + b, b * span + a)
+    return a[mutual], b[mutual], distance[mutual]
+
+
+def _mixed(labels: IntArray, member: IntArray) -> bool:
+    """Return whether a joined point holds two points of one member.
+
+    Returns:
+        ``True`` if a label is on two points of a member.
+    """
+    pairs = np.unique(np.column_stack([labels, member]), axis=0)
+    return len(pairs) < len(labels)
+
+
+def _greedy(
+    a: IntArray, b: IntArray, distance: FloatArray, member: IntArray, count: int
+) -> IntArray:
+    """Join the pairs nearest first, skipping one that would join two of a member.
+
+    Returns:
+        The label of each point.
+    """
+    parent = list(range(count))
+    held: dict[int, set[int]] = {}
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for k in np.argsort(distance, kind="stable"):
+        ra, rb = root(int(a[k])), root(int(b[k]))
+        if ra == rb:
+            continue
+        ma = held.pop(ra, {int(member[ra])})
+        mb = held.pop(rb, {int(member[rb])})
+        if ma & mb:
+            held[ra], held[rb] = ma, mb
+            continue
+        parent[rb] = ra
+        held[ra] = ma | mb
+    return np.array([root(i) for i in range(count)], dtype=np.int64)
 
 
 def _cell_sources(pieces: Sequence[Piece]) -> tuple[IntArray, IntArray]:

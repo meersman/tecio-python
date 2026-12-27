@@ -24,7 +24,9 @@
   origin could close a small gap between zones, and give the interpolated
   values of one zone to the other. A gap now stays a gap, however small next
   to the slice, and a float32 face one rounding off the next zone's, which
-  0.5.4 kept apart, now joins.
+  0.5.4 kept apart, now joins. A point joins only the nearest point of each
+  other zone, so fine float32 cells far from the origin, where a rounding is
+  near a cell, keep every point.
 - **Cells of one zone that touch without sharing nodes stay apart** in
   `Dataset.slice_line`, whichever axis the line runs along. A line along an
   edge of a turned block joined them, and one along another axis did not.

@@ -4988,7 +4988,9 @@ class Dataset:
         every coordinate differs by no more than the rounding of the nodes they
         are cut from, so zones that meet at nodes they both have join there, and
         a gap stays a gap however small, wherever the mesh is and however far
-        the slice reaches. Within a zone, cells join only at nodes they share.
+        the slice reaches. A point joins only the nearest point of each other
+        zone, so a joined point is never two points of one zone, and within a
+        zone cells join only at nodes they share.
 
         Args:
             x: Value of the first grid variable, or values for many slices.
@@ -5008,8 +5010,9 @@ class Dataset:
             tolerance: Distance in each coordinate within which points of
                 different zones also join, for zones whose faces meet only
                 approximately. 0, the default, joins only within rounding.
-                Keep it well below the size of the cells: joined points join
-                in chains, so a larger one can join points of one zone.
+                Keep it below the size of the cells: a point joins only the
+                nearest point of each other zone, but a larger one can still
+                join neighbouring points where zones meet.
 
         Returns:
             A new dataset of the slices, with the variables, grid and metadata of

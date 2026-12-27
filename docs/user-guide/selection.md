@@ -264,8 +264,9 @@ none. A volume cuts to a surface, a surface to a line and a line to points:
   the rounding of the nodes they are cut from, so a gap between zones stays,
   however small, and zones meeting at nodes they both have join. For zones
   whose faces meet only approximately, `tolerance=` gives a distance in each
-  coordinate to join within. Within one zone, cells join only at nodes they
-  share.
+  coordinate to join within. A point joins only the nearest point of each
+  other zone, so a merged point is never two points of one zone, and within one
+  zone cells join only at nodes they share.
 - A merged point has one value: the first finite value of the zones meeting
   there, in strand order, so a zone where the variable is passive leaves it to
   the next. Where those values differ, as across a discontinuity between

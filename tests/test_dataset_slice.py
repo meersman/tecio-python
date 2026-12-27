@@ -22,8 +22,10 @@ Run directly:
 from __future__ import annotations
 
 import sys
+import warnings
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import numpy.typing as npt
@@ -38,7 +40,7 @@ from create_test_data import (
 )
 
 import tecio
-from tecio import Dataset, ZoneType
+from tecio import Dataset, ZoneType, _slicing
 
 FORMATS: list[str] = ["szplt", "plt", "dat"]
 
@@ -998,6 +1000,99 @@ class TestInterfaces:
         """A tolerance below 0 or not finite is refused."""
         with pytest.raises(ValueError, match="tolerance"):
             self._blocks(0.0).slice(y=0.5, group="all", tolerance=tolerance)
+
+    @pytest.mark.parametrize("shift", [0.0, 1e6, -1e6])
+    def test_fine_float32_plane(self, shift: float) -> None:
+        """Conforming blocks 4 float32 roundings apart per cell keep every point.
+
+        At 1e6 a rounding of the stored coordinates is more than a cell, yet
+        exact matches win and no point is joined to its neighbour.
+        """
+        ds = Dataset()
+        for x0 in (0.0, 1.0):
+            i, j, k = np.meshgrid(
+                [x0, x0 + 1.0], np.linspace(0, 1, 5), [0.0, 0.5, 1.0], indexing="ij"
+            )
+            data = {"x": i + shift, "y": j + shift, "z": k}
+            ds.create_ordered_zone(
+                data={n: v.astype(np.float32) for n, v in data.items()}
+            )
+        ds.set_grid("x", "y", "z")
+        zone = ds.slice(z=0.5, group="all").zones[0]
+        cells = np.asarray(zone.node_map)
+        assert (zone.num_nodes, len(cells)) == (15, 8)
+        assert all(len(set(cell)) == 4 for cell in cells.tolist())
+
+    @pytest.mark.parametrize("shift", [0.0, 1e6])
+    def test_fine_float32_line(self, shift: float) -> None:
+        """A line over 2-D blocks of float32 cells of 4 roundings keeps 5 points."""
+        ds = Dataset()
+        for x0 in (0.0, 0.5):
+            i, j = np.meshgrid(np.linspace(0, 0.5, 3), [0.0, 0.5, 1.0], indexing="ij")
+            data = {"x": i + x0 + shift, "y": j}
+            ds.create_ordered_zone(
+                data={n: v.astype(np.float32) for n, v in data.items()}
+            )
+        ds.set_grid("x", "y")
+        line = ds.slice_line((shift, 0.5), (shift + 1.0, 0.5))
+        assert [z.num_nodes for z in line.zones] == [5]
+        assert [z.num_nodes for z in ds.slice(y=0.5, group="all").zones] == [5]
+
+    def test_tolerance_exact(self) -> None:
+        """Faces exactly *tolerance* apart join: the search does not round it away."""
+        ds = Dataset()
+        for x0, x1 in ((0.0, 0.05), (0.08, 1.0)):
+            i, j, k = np.meshgrid([x0, x1], [0.0, 1.0], [0.0, 1.0], indexing="ij")
+            ds.create_ordered_zone(data={"x": i, "y": j, "z": k})
+        ds.set_grid("x", "y", "z")
+        assert 0.08 - 0.05 <= 0.03
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)  # x differs at the join
+            plane = ds.slice(y=0.5, group="region", tolerance=0.03)
+            line = ds.slice_line((0.01, 0.5, 0.5), (0.9, 0.5, 0.5), tolerance=0.03)
+        assert (len(plane.zones), len(line.zones)) == (1, 1)
+
+    @pytest.mark.parametrize("far", [10.0, 1e6])
+    def test_far_zone_search(self, far: float, monkeypatch) -> None:
+        """A distant float32 zone does not widen the search of a fine one."""
+        found = []
+        near_pairs = _slicing._near_pairs
+
+        def spy(coords, radius):
+            pairs = near_pairs(coords, radius)
+            found.append(len(pairs[0]))
+            return pairs
+
+        monkeypatch.setattr(_slicing, "_near_pairs", spy)
+        ds = Dataset()
+        for x0, n in ((0.0, 2001), (far, 2)):
+            i, j = np.meshgrid(np.linspace(x0, x0 + 1.0, n), [0.0, 1.0], indexing="ij")
+            ds.create_ordered_zone(
+                data={"x": i.astype(np.float32), "y": j.astype(np.float32)}
+            )
+        ds.set_grid("x", "y")
+        out = ds.slice(y=0.5, group="all")
+        assert [z.num_nodes for z in out.zones] == [2003]
+        assert found and max(found) <= 2 * 2003  # each point with itself, each way
+
+    def test_one_point_of_a_zone(self) -> None:
+        """A joined point never holds two points of one zone, even in a chain.
+
+        Points 0.1 apart in zones A, B, C, A within a tolerance of 0.15: A-B,
+        B-C and C-A are each nearest pairs, so the nearest first decide.
+        """
+        coords = np.array([[0.0, 0.0], [0.1, 0.0], [0.2, 0.0], [0.3, 0.0]])
+        pieces = [coords[[0, 3]], coords[[1]], coords[[2]]]
+        members = [
+            SimpleNamespace(
+                piece=SimpleNamespace(num_points=len(p), coords=p), rounding=None
+            )
+            for p in pieces
+        ]
+        rep = _slicing._join(members, np.concatenate(pieces), 0.15)
+        a1, a2 = rep[0], rep[1]
+        assert a1 != a2
+        assert len(set(rep.tolist())) == 2
 
     def test_one_zone(self) -> None:
         """Within a zone, cells touching at nodes they do not share stay apart.
