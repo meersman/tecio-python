@@ -409,15 +409,19 @@ to keep only some.
   across its shorter diagonal, or across the other where that one lies outside
   it. A ring of five or more, which an isosurface need not hold flat, is fanned
   about a point added at its middle, whose values are the mean of the ring's.
-  A concave ring that does not wind once about its middle, as from a concave
-  polyhedron, is cut into triangles of its own points instead.
+  A concave ring that does not wind once about its middle is cut into
+  triangles of its own points instead. In a concave polyhedron, where the
+  middle or a diagonal can be outside the cell, a ring is cut into the
+  triangles of its points of least area that stay inside the cell; a ring
+  with none is left out, with a warning, rather than leave the cell.
 - A face whose nodes are above and below the value in turn, a saddle, is cut
   the same from both its cells, so the surface has no holes where the zone has
   none. Each run of nodes below the value is cut off, the nodes above joined
   across the face, on bricks and on convex faces of polyhedra and polygons
-  alike, however the nodes are numbered. A concave face is cut so where the
-  cuts stay inside it, else the other way round. An ordered zone whose lines
-  cross the value from either side is cut cell by cell for this, unstructured.
+  alike, however the nodes are numbered. A concave face or polygon is cut into
+  triangles of its nodes first, the same for both its cells, so the surface or
+  contour line bends round inside it. An ordered zone whose lines cross the
+  value from either side is cut cell by cell for this, unstructured.
 - A node at the value counts as above it: the surface is that just below the
   value, its points at such nodes merged. A layer of nodes at the value is cut
   from the cells below it: once where the cells on its other side are above,

@@ -5108,7 +5108,9 @@ class Dataset:
           ring of five points or more is fanned about a point added at the
           middle of the ring, its values the mean of the ring's, unless the
           ring is concave about it: then it is cut into triangles of its own
-          points.
+          points. In a concave polyhedron, the triangles are those of the
+          ring's points that stay inside the cell; a ring with none is left
+          out, with a warning.
         - An ordered zone whose lines of one index each cross the value once,
           all from the same side, gives an ordered zone of the other indices,
           as a shock crossing each grid line from a body once. It keeps the
@@ -5125,9 +5127,9 @@ class Dataset:
         times, its nodes above and below the value in turn, joins the nodes
         above it across the face, the same from both of its cells and however
         its nodes are numbered, so the surface has no holes where the zone has
-        none; a concave face of a polyhedron or polygon joins those below where
-        the others' join would leave it. Zones where *variable* is passive are
-        not cut.
+        none. A concave face of a polyhedron, or a concave polygon, is cut into
+        triangles of its nodes first, so the surface or line bends round
+        inside it. Zones where *variable* is passive are not cut.
 
         Nodal values are interpolated, a cell keeps the value of the cell it was
         cut from. The surface depends on the values, so the isosurfaces of each

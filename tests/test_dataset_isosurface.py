@@ -174,13 +174,33 @@ def _normals(zone) -> npt.NDArray[np.float64]:
     return np.cross(b - a, c - a)
 
 
-def _prism(x, y) -> Dataset:
+U_X = np.array([0.0, 3.0, 3.0, 2.0, 2.0, 1.0, 1.0, 0.0])
+U_Y = np.array([0.0, 0.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0])
+
+# Values at the U's nodes that a segment between two crossings would take
+# across the notch: the bottom below, or the inner corners above
+U_VALUES = {
+    "bottom": [-3.0, -3.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+    "corners": [-1.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0],
+}
+
+
+def _in_notch(points: npt.NDArray[np.float64]) -> npt.NDArray[np.bool_]:
+    """Return which points ``(x, y)`` are inside the U's notch, off its edges."""
+    x, y = points[..., 0], points[..., 1]
+    return (x > 1.0 + 1e-9) & (x < 2.0 - 1e-9) & (y > 1.0 + 1e-9)
+
+
+def _prism(x, y, v=None) -> Dataset:
     """Return a polygon of points ``x``, ``y`` raised to a unit-high polyhedron.
 
-    Its ``f`` is ``z``, ``g`` is ``y``.
+    Its ``f`` is ``z``, ``g`` is ``y``, ``v`` is *v* at each node of the
+    polygon, on both its faces.
     """
     m = len(x)
-    if 0.5 * (x * np.roll(y, -1) - np.roll(x, -1) * y).sum() < 0.0:
+    v = np.zeros(m) if v is None else np.asarray(v, dtype=float)
+    lx, ly = x - x[0], y - y[0]  # from its first point: far ones would cancel
+    if 0.5 * (lx * np.roll(ly, -1) - np.roll(lx, -1) * ly).sum() < 0.0:
         x, y = x[::-1], y[::-1]  # counterclockwise
     z = np.r_[np.zeros(m), np.ones(m)]
     faces = [list(range(m))[::-1], [m + k for k in range(m)]]
@@ -188,7 +208,14 @@ def _prism(x, y) -> Dataset:
     ds = Dataset()
     ds.create_poly_zone(
         zone_type="FEPOLYHEDRON",
-        data={"x": np.r_[x, x], "y": np.r_[y, y], "z": z, "f": z, "g": np.r_[y, y]},
+        data={
+            "x": np.r_[x, x],
+            "y": np.r_[y, y],
+            "z": z,
+            "f": z,
+            "g": np.r_[y, y],
+            "v": np.r_[v, v],
+        },
         face_nodes=np.concatenate(faces),
         face_node_counts=[len(f) for f in faces],
         face_left_elements=np.zeros(len(faces), dtype=int),
@@ -587,38 +614,66 @@ class TestZoneTypes:
         ],
         ids=["u", "arrowhead"],
     )
-    def test_concave_polyhedra(self, x, y, area: float) -> None:
+    @pytest.mark.parametrize("shift", [0.0, 3e8])
+    def test_concave_polyhedra(self, x, y, area: float, shift: float) -> None:
         """A concave cell's surface covers its section, and only it.
 
         Demonstrates:
         - A ring not winding once about its middle is cut into triangles of
           its own points, a quadrilateral across the diagonal inside it
+        - The same far from the origin: a ring's normal is taken from its own
+          first point
         """
-        ds = _prism(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
+        ds = _prism(
+            np.asarray(x, dtype=float) + shift, np.asarray(y, dtype=float) + shift
+        )
         (iso,) = ds.isosurface("f", 0.5).zones
-        assert _triangle_area(iso) == pytest.approx(area)
+        assert _triangle_area(iso) == pytest.approx(area, rel=1e-6)
         assert (_normals(iso)[:, 2] > 0.0).all()
 
+    @pytest.mark.parametrize("shift", [0.0, 3e8])
     @pytest.mark.parametrize("sign", [1.0, -1.0])
-    def test_concave_faces(self, sign: float) -> None:
+    def test_concave_faces(self, sign: float, shift: float) -> None:
         """A U cut across both arms is two pieces of one cell, the arms' sections.
 
         Demonstrates:
-        - A concave face crossed four times pairs its crossings inside it,
-          joining the nodes above the value or those below, as fits
+        - A concave face crossed four times is cut through triangles of its
+          nodes, so its contour stays inside it, the arms above the value or
+          below it, and as far from the origin
         """
-        ds = _prism(
-            np.array([0.0, 3.0, 3.0, 2.0, 2.0, 1.0, 1.0, 0.0]),
-            np.array([0.0, 0.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0]),
-        )
-        ds.zones[0]["g"] = sign * np.asarray(ds.zones[0]["g"])
+        ds = _prism(U_X + shift, U_Y + shift)
+        ds.zones[0]["g"] = sign * (np.asarray(ds.zones[0]["g"]) - shift)
         (iso,) = ds.isosurface("g", sign * 1.5).zones
-        assert _triangle_area(iso) == pytest.approx(2.0)
-        x = _xyz(iso)[:, 0]
+        assert _triangle_area(iso) == pytest.approx(2.0, rel=1e-6)
+        x = _xyz(iso)[:, 0] - shift
         arm = (x >= 2.0)[np.asarray(iso.node_map)]
         assert (arm.all(axis=1) | ~arm.any(axis=1)).all()  # each in one arm
         assert (x <= 1.0).any() and (x >= 2.0).any()
-        np.testing.assert_allclose(iso["g"], sign * 1.5)
+        np.testing.assert_allclose(iso["g"], sign * 1.5, atol=1e-6)
+
+    @pytest.mark.parametrize("shift", [0.0, 3e8])
+    @pytest.mark.parametrize("values", list(U_VALUES), ids=list(U_VALUES))
+    def test_concave_faces_curved(self, values: str, shift: float) -> None:
+        """A concave face whose contour must bend round its notch stays inside it.
+
+        Demonstrates:
+        - The face is cut into triangles of its nodes, and the contour runs
+          through points on their diagonals: no triangle reaches the notch
+        - The cell is concave: its ring, bent round the notch, is cut into
+          triangles of its points inside the cell, not fanned about its middle
+        """
+        ds = _prism(U_X + shift, U_Y + shift, U_VALUES[values])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            (iso,) = ds.isosurface("v", 0.0).zones
+        xyz = _xyz(iso) - [shift, shift, 0.0]
+        corners = xyz[np.asarray(iso.node_map)]
+        weights = np.array([(p, q, 4 - p - q) for p in range(5) for q in range(5 - p)])
+        spread = np.einsum("sk,tkd->tsd", weights / 4.0, corners)  # over each
+        assert not _in_notch(spread).any()
+        np.testing.assert_allclose(iso["v"], 0.0, atol=1e-15)
+        _, counts = _edges(iso)
+        assert counts.max() <= 2
 
     @pytest.mark.parametrize("seed", [0, 1])
     def test_polyhedra_as_bricks(self, seed: int) -> None:
@@ -701,30 +756,44 @@ class TestLines:
         np.testing.assert_allclose(_xyz(line), _xyz(cut), atol=1e-12)
         _assert_plane(line, 1.7)
 
-    @pytest.mark.parametrize("sign", [1.0, -1.0])
-    def test_concave_polygon(self, sign: float) -> None:
-        """A U-shaped polygon cut across both arms gives the two pieces inside it.
+    @pytest.mark.parametrize(
+        ("values", "level"),
+        [(U_Y, 1.5), (-U_Y, -1.5), *((v, 0.0) for v in U_VALUES.values())],
+        ids=["arms-above", "arms-below", *U_VALUES],
+    )
+    def test_concave_polygon(self, values, level: float) -> None:
+        """A U-shaped polygon's contour lines stay inside it.
 
         Demonstrates:
-        - The arms are above the value, or below it: either way the crossings
-          pair inside the polygon
+        - The polygon is cut into triangles of its nodes first, so a line
+          bends round the notch, through points on their diagonals
+        - Cut across both arms, the lines are the arms' sections, of length 2
         """
-        x = np.array([0.0, 3.0, 3.0, 2.0, 2.0, 1.0, 1.0, 0.0])
-        y = np.array([0.0, 0.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0])
         ring = np.arange(8)
         ds = Dataset()
         ds.create_poly_zone(
             zone_type="FEPOLYGON",
-            data={"x": x, "y": y, "h": sign * y},
+            data={"x": U_X, "y": U_Y, "h": np.asarray(values, dtype=float)},
             face_nodes=np.column_stack([ring, np.roll(ring, -1)]).ravel(),
             face_left_elements=np.zeros(8, dtype=int),
             face_right_elements=np.full(8, -1),
         )
         ds.set_grid("x", "y")
-        (zone,) = ds.isosurface("h", sign * 1.5).zones
-        xs = np.ravel(zone["x"])
-        pieces = sorted(sorted(xs[list(cell)].tolist()) for cell in zone.node_map)
-        assert pieces == [[0.0, 1.0], [2.0, 3.0]]
+        (zone,) = ds.isosurface("h", level).zones
+        xy = _xyz(zone, "xy")
+        if zone.zone_type is ZoneType.ORDERED:  # chained into one line
+            k = np.arange(len(xy) - 1)
+            segments = xy[np.column_stack([k, k + 1])]
+        else:
+            segments = xy[np.asarray(zone.node_map)]
+        along = np.linspace(0.0, 1.0, 21)[:, None, None]
+        samples = segments[:, 0] + along * (segments[:, 1] - segments[:, 0])
+        assert not _in_notch(samples).any()
+        np.testing.assert_allclose(zone["h"], level, atol=1e-15)
+        if level != 0.0:
+            np.testing.assert_allclose(xy[:, 1], 1.5)
+            length = np.linalg.norm(segments[:, 1] - segments[:, 0], axis=1).sum()
+            assert length == pytest.approx(2.0)
 
     def test_polygon_numbering(self) -> None:
         """A polygon's saddle is cut by its nodes, not by how they are numbered.

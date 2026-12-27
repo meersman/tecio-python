@@ -750,12 +750,21 @@ def _make_shapes(
         found = _surface_shapes(
             coords, cells, cut, group, all(p.polygons for p in pieces)
         )
+    # Sorted once for every shape: each finds its own in them
+    by_rep = by_kept = None
+    if rep is not None:
+        order = np.argsort(rep, kind="stable")
+        by_rep = rep[order], order
+    if duplicates is not None:
+        dropped, kept = duplicates
+        order = np.argsort(kept, kind="stable")
+        by_kept = kept[order], dropped[order]
     for shape in found:
         shape.region = _region_of(shape, member_of, source_cell)
-        if rep is not None:
-            shape.point_pairs = _joined(shape.take, rep)
-            if shape.cell_take is not None and duplicates is not None:
-                shape.cell_pairs = _joined_cells(shape.cell_take, duplicates)
+        if by_rep is not None:
+            shape.point_pairs = _joined(shape.take, by_rep)
+            if shape.cell_take is not None and by_kept is not None:
+                shape.cell_pairs = _joined_cells(shape.cell_take, by_kept)
     return found
 
 
@@ -1097,25 +1106,27 @@ def _region_of(
     return (members, (int(member_of[first]), int(source_cell[first])))
 
 
-def _joined(take: IntArray, rep: IntArray) -> tuple[IntArray, IntArray]:
+def _joined(
+    take: IntArray, by_rep: tuple[IntArray, IntArray]
+) -> tuple[IntArray, IntArray]:
     """Return ``(output point, gathered point)`` for every point joined into one.
 
-    Pairs run by output point, then gathered point, the first zone first.
+    *by_rep* is the point each gathered point joins, sorted stably, and the
+    gathered points in that order. Pairs run by output point, then gathered
+    point, the first zone first.
     """
-    order = np.argsort(rep, kind="stable")
-    return _expand(take, rep[order], order)
+    return _expand(take, *by_rep)
 
 
 def _joined_cells(
-    take: IntArray, duplicates: tuple[IntArray, IntArray]
+    take: IntArray, by_kept: tuple[IntArray, IntArray]
 ) -> tuple[IntArray, IntArray]:
     """Return ``(output cell, gathered cell)``, dropped repeats with their kept cell.
 
-    Pairs run by output cell, the cell kept first.
+    *by_kept* is the kept cell of each dropped one, sorted stably, and the
+    dropped cells in that order. Pairs run by output cell, the cell kept first.
     """
-    dropped, kept = duplicates
-    order = np.argsort(kept, kind="stable")
-    extra_out, extra_src = _expand(take, kept[order], dropped[order])
+    extra_out, extra_src = _expand(take, *by_kept)
     out = np.r_[np.arange(len(take)), extra_out]
     src = np.r_[take, extra_src]
     rank = np.r_[np.zeros(len(take)), np.ones(len(extra_out))]

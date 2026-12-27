@@ -28,16 +28,19 @@ the surface just below the level would, and points at a node merge after. A
 face of a classic cell, cut once for each of its two cells, crossed four times
 pairs its crossings by sign, each run of nodes below the level cut off, the same
 from both cells. A face or polygon of a poly zone is cut once: convex, it pairs
-them so too; concave, so where the segments stay inside it, else the other way
-round, else along the line through its two farthest crossings. A cell with a
-node that is not finite is not cut. The rings of an isosurface are not flat:
-those of five points or more are fanned into triangles about a point added at
-their middle, unless they do not wind once about it seen along their normal,
-as a concave ring may not, when they are cut into triangles of their own
-points; quadrilaterals split across their shorter diagonal unless it lies
-outside them. The triangles of a ring turn together to face the way the field
-grows at their points, along the edges they are on, or where they are all at
-nodes along the edges the ring is cut on. A layer of nodes at the level
+them so too; concave, it is cut into triangles of its nodes first and they are
+cut, so its contour stays inside it. A cell with a node that is not finite is
+not cut. The rings of an isosurface are not flat: those of five points or more
+are fanned into triangles about a point added at their middle, unless they do
+not wind once about it seen along their normal, as a concave ring may not,
+when they are cut into triangles of their own points; quadrilaterals split
+across their shorter diagonal unless it lies outside them. A ring of a concave
+poly cell, whose middle or diagonals may be outside the cell, is cut into the
+triangles of its points of least area inside the cell, or left out with a
+warning. Normals are taken from a ring's own first point, so a mesh far from
+the origin is cut as one near it. The triangles of a ring turn together to
+face the way the field grows at their points, along the edges they are on, or
+where they are all at nodes along the edges the ring is cut on. A layer of nodes at the level
 between cells below it on both sides is a ring of each: two sheets, facing
 apart. An ordered piece, cut only where all its lines cross from the same side,
 keeps at each point the edge it was cut on, though the point is at a node.
@@ -46,6 +49,8 @@ keeps at each point the edge it was cut on, though the point is at a node.
 from __future__ import annotations
 
 import hashlib
+import itertools
+import warnings
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -905,7 +910,17 @@ def _field_piece(
         return None
     coords = _apply(weights, src, None)
     up = _uphill(weights, f, src.grid)
-    weights, coords, up, rings = _fan(weights, coords, up, rings)
+    concave = _ConcaveCells(src, ring_owner) if src.is_poly else None
+    weights, coords, up, rings = _fan(weights, coords, up, rings, concave)
+    if concave is not None and concave.dropped:
+        warnings.warn(
+            f"{concave.dropped} rings of concave cells could not be cut into "
+            "triangles inside their cells, and were left out: the isosurface has "
+            "holes there.",
+            stacklevel=4,
+        )
+    if not rings:
+        return None
     triangles, tags = [], []
     for corners, tag in rings:
         split, source = _split_quads(corners, coords)
@@ -1071,6 +1086,7 @@ def _fan(
     coords: FloatArray,
     up: FloatArray,
     rings: list[tuple[IntArray, IntArray]],
+    concave: _ConcaveCells | None = None,
 ) -> tuple[sparse.csr_array, FloatArray, FloatArray, list[tuple[IntArray, IntArray]]]:
     """Fan rings of five points or more into triangles about their middles.
 
@@ -1079,7 +1095,10 @@ def _fan(
     does not wind once about its middle seen along its normal, as a concave
     one may not, is cut into triangles of its own points instead, see
     :func:`_ear_clip`, unless it crosses itself seen so, as a ring bent like a
-    saddle may: that one is fanned all the same.
+    saddle may: that one is fanned all the same, inside its cell if the cell is
+    convex. A ring of a *concave* cell, whose middle or diagonals may be
+    outside it, is cut instead into triangles of its points inside the cell,
+    see :class:`_ConcaveCells`, or left out.
 
     Returns:
         The weights, coordinates and uphill directions with the middles after
@@ -1092,6 +1111,17 @@ def _fan(
     added = 0
     for corners, tags in rings:
         width = corners.shape[1]
+        if concave is not None:
+            careful = concave.of(tags)
+            for row in np.flatnonzero(careful):
+                inside = concave.triangulate(coords[corners[row]], int(tags[row]))
+                if inside is not None:
+                    group = kept.setdefault(3, ([], []))
+                    group[0].append(corners[row][inside])
+                    group[1].append(np.full(len(inside), tags[row], dtype=np.int64))
+            corners, tags = corners[~careful], tags[~careful]
+            if not len(corners):
+                continue
         if width <= 4:
             group = kept.setdefault(width, ([], []))
             group[0].append(corners)
@@ -1141,8 +1171,13 @@ def _fan(
 
 
 def _newell(corners: FloatArray) -> FloatArray:
-    """Return the normal of each ring of points ``(r, w, 3)``, twice its area."""
-    return np.cross(corners, np.roll(corners, -1, axis=1)).sum(axis=1)
+    """Return the normal of each ring of points ``(r, w, 3)``, twice its area.
+
+    From the ring's first point, not the origin: far from the origin the cross
+    products of the points themselves would cancel to rounding.
+    """
+    local = corners - corners[:, :1, :]
+    return np.cross(local, np.roll(local, -1, axis=1)).sum(axis=1)
 
 
 def _star_shaped(corners: FloatArray, normal: FloatArray) -> npt.NDArray[np.bool_]:
@@ -1195,7 +1230,8 @@ def _clip_ears(corners: FloatArray, normal: FloatArray, axis: int) -> IntArray |
     u[(axis + 1) % 3] = 1.0
     u -= normal * (u @ normal) / (normal @ normal)
     v = np.cross(normal, u)
-    flat = list(zip((corners @ u).tolist(), (corners @ v).tolist(), strict=True))
+    local = corners - corners[0]  # small numbers, however far from the origin
+    flat = list(zip((local @ u).tolist(), (local @ v).tolist(), strict=True))
 
     def turn(a: int, b: int, c: int) -> float:  # counterclockwise if positive
         (ax, ay), (bx, by), (cx, cy) = flat[a], flat[b], flat[c]
@@ -1221,6 +1257,247 @@ def _clip_ears(corners: FloatArray, normal: FloatArray, axis: int) -> IntArray |
         else:
             return None
     out.append((left[0], left[1], left[2]))
+    return np.asarray(out, dtype=np.int64)
+
+
+class _ConcaveCells:
+    """The concave cells of a poly zone among those an isosurface cuts.
+
+    A ring's points are on its cell's faces, so in a convex cell the fan about
+    their mean, and any triangle of them, is inside the cell. In a concave one
+    it may not be: its rings are cut into triangles of their own points, the
+    least area of those whose middles and the middles of whose sides are inside
+    the cell, see :func:`_inside_triangles`.
+    """
+
+    def __init__(self, src: Source, ring_owner: IntArray) -> None:
+        self.offsets, self.nodes, self.left, self.right = src.faces()
+        self.points = np.column_stack([
+            np.asarray(g, dtype=np.float64) for g in src.grid
+        ])
+        self.ring_owner = ring_owner
+        self.cells = _concave(
+            np.unique(ring_owner),
+            self.offsets,
+            self.nodes,
+            self.left,
+            self.right,
+            self.points,
+        )
+        self.dropped = 0
+        self._boundary: dict[int, FloatArray] = {}
+
+    def of(self, tags: IntArray) -> npt.NDArray[np.bool_]:
+        """Return which rings, by tag, are of concave cells."""
+        if not len(self.cells):
+            return np.zeros(len(tags), dtype=bool)
+        return np.isin(self.ring_owner[tags], self.cells)
+
+    def triangulate(self, corners: FloatArray, tag: int) -> IntArray | None:
+        """Return triangles of a ring's points inside its cell, ``None`` if none."""
+        cell = int(self.ring_owner[tag])
+        if cell not in self._boundary:
+            self._boundary[cell] = self._faces_of(cell)
+        found = _inside_triangles(corners, self._boundary[cell])
+        if found is None:
+            self.dropped += 1
+        return found
+
+    def _faces_of(self, cell: int) -> FloatArray:
+        """Return the faces of *cell* as triangles ``(t, 3, 3)``, facing out."""
+        out = []
+        for face in np.flatnonzero((self.left == cell) | (self.right == cell)):
+            ring = self.nodes[self.offsets[face] : self.offsets[face + 1]]
+            if self.right[face] == cell:  # its nodes run about the other cell
+                ring = ring[::-1]
+            corners = self.points[ring]
+            normal = _newell(corners[None])[0]
+            local = None if len(ring) == 3 else _ear_clip(corners, normal)
+            if local is None:
+                width = len(ring)
+                local = np.column_stack([
+                    np.zeros(width - 2, dtype=np.int64),
+                    np.arange(1, width - 1),
+                    np.arange(2, width),
+                ])
+            triangles = corners[local]
+            turned = (
+                np.einsum(
+                    "ij,j->i",
+                    np.cross(
+                        triangles[:, 1] - triangles[:, 0],
+                        triangles[:, 2] - triangles[:, 0],
+                    ),
+                    normal,
+                )
+                < 0.0
+            )
+            triangles[turned] = triangles[turned][:, ::-1]
+            out.append(triangles)
+        return np.concatenate(out) if out else np.zeros((0, 3, 3))
+
+
+def _concave(
+    cells: IntArray,
+    offsets: IntArray,
+    nodes: IntArray,
+    left: IntArray,
+    right: IntArray,
+    points: FloatArray,
+) -> IntArray:
+    """Return those of *cells* of a poly zone that are concave.
+
+    A cell is convex when each of its nodes is on the inner side of the plane
+    of each of its faces, to a rounding of its size.
+
+    Returns:
+        The concave cells, sorted.
+    """
+    counts = np.diff(offsets)
+    face_of = np.repeat(np.arange(len(counts)), counts)
+    own_left, own_right = np.isin(left, cells), np.isin(right, cells)
+    entries = np.flatnonzero((own_left | own_right)[face_of])
+    if not len(entries):
+        return np.zeros(0, dtype=np.int64)
+    face = face_of[entries]
+    following = np.where(entries + 1 == offsets[face + 1], offsets[face], entries + 1)
+    anchor = points[nodes[offsets[face]]]
+    turn = np.cross(points[nodes[entries]] - anchor, points[nodes[following]] - anchor)
+    normal = np.zeros((len(counts), 3))
+    for axis in range(3):
+        normal[:, axis] = np.bincount(
+            face, weights=turn[:, axis], minlength=len(counts)
+        )
+    # Each cell with its faces, facing out of it, and with its nodes
+    row_face = np.r_[np.flatnonzero(own_left), np.flatnonzero(own_right)]
+    row_cell = np.r_[left[own_left], right[own_right]]
+    row_sign = np.r_[np.ones(own_left.sum()), -np.ones(own_right.sum())]
+    in_left, in_right = own_left[face], own_right[face]
+    span = np.int64(len(points))
+    keys = np.unique(
+        np.r_[left[face][in_left], right[face][in_right]] * span
+        + np.r_[nodes[entries][in_left], nodes[entries][in_right]]
+    )
+    pairs = np.column_stack([keys // span, keys % span])
+    lo = np.searchsorted(pairs[:, 0], row_cell, side="left")
+    hi = np.searchsorted(pairs[:, 0], row_cell, side="right")
+    count = hi - lo
+    row = np.repeat(np.arange(len(row_cell)), count)
+    within = np.arange(int(count.sum())) - np.repeat(np.cumsum(count) - count, count)
+    node = pairs[np.repeat(lo, count) + within, 1]
+    f = row_face[row]
+    offset = points[node] - points[nodes[offsets[f]]]
+    unit = normal[f] / np.maximum(np.linalg.norm(normal[f], axis=1), 1e-300)[:, None]
+    out = np.einsum("ij,ij->i", offset, unit) * row_sign[row]
+    scale = np.linalg.norm(offset, axis=1)
+    beyond = out > 1e-9 * scale + 1e-300
+    return np.unique(row_cell[row[beyond]])
+
+
+def _winding(points: FloatArray, triangles: FloatArray) -> FloatArray:
+    """Return how many times closed triangles ``(t, 3, 3)`` wind about each point.
+
+    1 inside a closed surface of triangles facing out, 0 outside, a half on it:
+    the sum of the solid angles the triangles take, over 4 pi.
+    """
+    a = triangles[None, :, 0] - points[:, None]
+    b = triangles[None, :, 1] - points[:, None]
+    c = triangles[None, :, 2] - points[:, None]
+    la, lb, lc = (np.linalg.norm(v, axis=2) for v in (a, b, c))
+    top = np.einsum("ptk,ptk->pt", a, np.cross(b, c))
+    bottom = (
+        la * lb * lc
+        + np.einsum("ptk,ptk->pt", a, b) * lc
+        + np.einsum("ptk,ptk->pt", a, c) * lb
+        + np.einsum("ptk,ptk->pt", b, c) * la
+    )
+    return 2.0 * np.arctan2(top, bottom).sum(axis=1) / (4.0 * np.pi)
+
+
+def _on_surface(
+    points: FloatArray, triangles: FloatArray, tolerance: float
+) -> npt.NDArray[np.bool_]:
+    """Return which points are within *tolerance* of some of the triangles."""
+    a = triangles[None, :, 0]
+    first = triangles[None, :, 1] - a
+    second = triangles[None, :, 2] - a
+    offset = points[:, None] - a
+    normal = np.cross(first, second)
+    length = np.maximum(np.linalg.norm(normal, axis=2), 1e-300)
+    near = np.abs(np.einsum("ptk,ptk->pt", offset, normal)) <= tolerance * length
+    # Where on the triangle's plane, by its own sides, to within the tolerance
+    d00 = np.einsum("ptk,ptk->pt", first, first)
+    d01 = np.einsum("ptk,ptk->pt", first, second)
+    d11 = np.einsum("ptk,ptk->pt", second, second)
+    d20 = np.einsum("ptk,ptk->pt", offset, first)
+    d21 = np.einsum("ptk,ptk->pt", offset, second)
+    det = np.maximum(d00 * d11 - d01 * d01, 1e-300)
+    u = (d11 * d20 - d01 * d21) / det
+    v = (d00 * d21 - d01 * d20) / det
+    slack = tolerance / np.sqrt(np.maximum(np.minimum(d00, d11), 1e-300))
+    within = (u >= -slack) & (v >= -slack) & (u + v <= 1.0 + slack)
+    return (near & within).any(axis=1)
+
+
+def _inside_triangles(corners: FloatArray, boundary: FloatArray) -> IntArray | None:
+    """Cut a ring of points into triangles of them inside a closed surface.
+
+    Of the triangles whose middles and the middles of whose sides are inside
+    *boundary* or on it, those of least area in all: by dynamic programming
+    over the ring, no projection, so a ring bent round a cell's notch is cut
+    along the cell and not across the notch. A point within a rounding of the
+    surface, as one interpolated on a face, is on it.
+
+    Returns:
+        The triangles ``(w - 2, 3)``, as positions in the ring, ``None`` if no
+        such triangles cover the ring.
+    """
+    width = len(corners)
+    i, k, j = (
+        np.asarray(v, dtype=np.int64)
+        for v in zip(*itertools.combinations(range(width), 3), strict=True)
+    )
+    a, b, c = corners[i], corners[k], corners[j]
+    tests = np.concatenate([
+        (a + b + c) / 3.0,
+        (a + b) / 2.0,
+        (b + c) / 2.0,
+        (a + c) / 2.0,
+    ])
+    size = max(float(np.ptp(boundary.reshape(-1, 3), axis=0).max()), 1e-300)
+    far = float(np.abs(boundary).max())
+    tolerance = 1e-9 * size + 64.0 * float(np.spacing(far))
+    inside = _on_surface(tests, boundary, tolerance)
+    inside[~inside] = np.abs(_winding(tests[~inside], boundary)) > 0.5
+    inside = inside.reshape(4, -1)
+    area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    good = inside.all(axis=0) & (area > 1e-12 * size * size)
+    cost = dict(
+        zip(
+            zip(i.tolist(), k.tolist(), j.tolist(), strict=True),
+            np.where(good, area, np.inf).tolist(),
+            strict=True,
+        )
+    )
+    best: dict[tuple[int, int], float] = {(p, p + 1): 0.0 for p in range(width - 1)}
+    choice: dict[tuple[int, int], int] = {}
+    for span in range(2, width):
+        for p in range(width - span):
+            q = p + span
+            values = [best[p, m] + best[m, q] + cost[p, m, q] for m in range(p + 1, q)]
+            pick = int(np.argmin(values))
+            best[p, q] = values[pick]
+            choice[p, q] = p + 1 + pick
+    if not np.isfinite(best[0, width - 1]):
+        return None
+    out, stack = [], [(0, width - 1)]
+    while stack:
+        p, q = stack.pop()
+        if q - p < 2:
+            continue
+        m = choice[p, q]
+        out.append((p, m, q))
+        stack += [(p, m), (m, q)]
     return np.asarray(out, dtype=np.int64)
 
 
@@ -1514,7 +1791,8 @@ def _cut_faces(
     face may have its cell on either side. A polygon or face crossed four times
     or more pairs its crossings along the line through them: the face is cut
     once, for both its cells, so they agree. For a *field*, every crossing is
-    keyed by its edge.
+    keyed by its edge, and faces and polygons are cut by their rings of nodes,
+    see :func:`_pair_rings`.
 
     Returns:
         The segments as point keys, and the cell of each.
@@ -1532,41 +1810,34 @@ def _cut_faces(
             return pair_crossings(
                 _edge_keys(u, v, f, n), cells, _crossing(u, v, f, grid)
             )
-        # A field's polygons crossed four times or more pair by their rings
-        many = np.flatnonzero(np.bincount(cells) > 2) if len(cells) else cells
-        two = ~np.isin(cells, many)
-        segments, owners = pair_crossings(
-            _edge_keys(u[two], v[two], f, n, True),
-            cells[two],
-            _crossing(u[two], v[two], f, grid),
-        )
-        if not len(many):
-            return segments, owners
-        own_left, own_right = np.isin(left, many), np.isin(right, many)
+        # A field's polygons are cut by their rings of nodes, see _pair_rings
+        crossed = np.unique(cells)
+        own_left, own_right = np.isin(left, crossed), np.isin(right, crossed)
         found = rings_of(
             np.concatenate([left[own_left], right[own_right]]),
             np.concatenate([start[own_left], start[own_right]]),
             np.concatenate([end[own_left], end[own_right]]),
             n,
         )
-        extra = [_pair_rings(r, c, positive, f, grid) for r, c in found]
-        return _join(segments, owners, _stack(extra))
+        return _stack([_pair_rings(r, c, positive, f, grid) for r, c in found])
     segments, owners = [], []
     for count in np.unique(counts):
         faces = np.flatnonzero(counts == count)
         rings = nodes[offsets[faces][:, None] + np.arange(count)]
         side = positive[rings]
         crossings = (side != np.roll(side, -1, axis=1)).sum(axis=1)
+        if field:  # by the rings of nodes, see _pair_rings
+            crossed = crossings > 0
+            seg, own = _pair_rings(rings[crossed], faces[crossed], positive, f, grid)
+            segments.append(seg)
+            owners.append(own)
+            continue
         simple = crossings == 2
         seg, own = _cut_rings(rings[simple], faces[simple], positive, f, n, field)
         segments.append(seg)
         owners.append(own)
         many = crossings > 2  # a concave face: pair its crossings along the line
-        if many.any() and field:
-            seg, own = _pair_rings(rings[many], faces[many], positive, f, grid)
-            segments.append(seg)
-            owners.append(own)
-        elif many.any():
+        if many.any():
             cross = side[many] != np.roll(side[many], -1, axis=1)
             row, at = np.nonzero(cross)
             u = rings[many][row, at]
@@ -1599,26 +1870,47 @@ def _pair_rings(
     f: FloatArray,
     grid: Sequence[npt.NDArray[Any]],
 ) -> tuple[IntArray, IntArray]:
-    """Pair the crossings of a field's polygons or faces crossed four times or more.
+    """Cut a field's polygons or poly faces, rings of nodes of one width.
 
     A convex one joins the nodes above the level across it, cutting off each
     run of nodes below, as the faces of classic cells: by its nodes and not
-    their numbers. A concave one does so where those segments stay inside it,
-    joins the nodes below where theirs do, and otherwise pairs its crossings
-    in turn along the line through the two farthest apart, from the least of
-    them by its coordinates, see :func:`_pair_concave`.
+    their numbers. A concave one, where a segment between two crossings may
+    leave it, is cut into triangles of its nodes first, as
+    :func:`_ear_clip` cuts a ring, the same whatever its numbering, and its
+    triangles are cut: the contour stays inside it, through points on the
+    diagonals. A face is cut once for both its cells, so they agree. One
+    crossing itself, seen along its normal, is cut as a convex one.
 
     Returns:
         The segments as point keys, and the owner of each.
     """
     n = len(f)
     corners = _ring_points(rings, grid)
-    convex = _convex(corners)
+    convex = _convex(corners) if rings.shape[1] > 3 else np.ones(len(rings), bool)
+    normals = _newell(corners)
+    triangles, of = [], []
+    crossing = 0
+    for row in np.flatnonzero(~convex):
+        clipped = _ear_clip(corners[row], normals[row])
+        if clipped is None:
+            convex[row] = True
+            crossing += 1
+            continue
+        triangles.append(rings[row][clipped])
+        of.append(np.full(len(clipped), owners[row], dtype=np.int64))
+    if crossing:
+        warnings.warn(
+            f"{crossing} concave faces cross themselves seen along their normals, "
+            "and are cut as if convex: the isosurface may leave them there.",
+            stacklevel=5,
+        )
     found = [_cut_rings(rings[convex], owners[convex], positive, f, n, True)]
-    for ring, owner, points in zip(
-        rings[~convex], owners[~convex], corners[~convex], strict=True
-    ):
-        found.append(_pair_concave(ring, owner, points, positive, f))
+    if triangles:
+        found.append(
+            _cut_rings(
+                np.concatenate(triangles), np.concatenate(of), positive, f, n, True
+            )
+        )
     return _stack(found)
 
 
@@ -1642,94 +1934,6 @@ def _convex(corners: FloatArray) -> npt.NDArray[np.bool_]:
     turn = np.einsum("rwd,rd->rw", np.cross(np.roll(edges, 1, axis=1), edges), normal)
     scale = np.abs(turn).max(axis=1, keepdims=True)
     return (turn >= -1e-12 * scale).all(axis=1)
-
-
-def _pair_concave(
-    ring: IntArray,
-    owner: int,
-    points: FloatArray,
-    positive: npt.NDArray[np.bool_],
-    f: FloatArray,
-) -> tuple[IntArray, IntArray]:
-    """Pair the crossings of one concave ring of nodes, see :func:`_pair_rings`.
-
-    Returns:
-        The segments as point keys, and the owner of each.
-    """
-    n = len(f)
-    width = len(ring)
-    side = positive[ring]
-    at = np.flatnonzero(side != np.roll(side, -1))
-    u, v = ring[at], ring[(at + 1) % width]
-    keys = _edge_keys(u, v, f, n, True)
-    fu, fv = f[u], f[v]
-    w = (fu / (fu - fv))[:, None]
-    cross = points[at] * (1.0 - w) + points[(at + 1) % width] * w
-    flat = _flatten(points, cross)
-    ring_flat, cross_flat = flat[:width], flat[width:]
-    for above in (True, False):  # join the nodes above, else those below
-        first = 0 if side[at[0]] == above else 1
-        order = np.roll(np.arange(len(at)), -first)
-        pairs = order.reshape(-1, 2)
-        if all(
-            _chord_inside(ring_flat, cross_flat[a], cross_flat[b], at[a], at[b])
-            for a, b in pairs
-        ):
-            return keys[pairs], np.full(len(pairs), owner, dtype=np.int64)
-    # Along the line through the two crossings farthest apart, from the least
-    gap = cross[:, None, :] - cross[None, :, :]
-    a, b = np.unravel_index(
-        np.argmax(np.einsum("ijk,ijk->ij", gap, gap)), gap.shape[:2]
-    )
-    if tuple(cross[b]) < tuple(cross[a]):
-        a, b = b, a
-    along = np.lexsort((*cross.T[::-1], (cross - cross[a]) @ (cross[b] - cross[a])))
-    pairs = along[: len(along) // 2 * 2].reshape(-1, 2)
-    return keys[pairs], np.full(len(pairs), owner, dtype=np.int64)
-
-
-def _flatten(points: FloatArray, extra: FloatArray) -> FloatArray:
-    """Return a ring's points, then *extra*, in the plane across its normal."""
-    normal = _newell(points[None])[0]
-    axis = int(np.argmax(np.abs(normal)))
-    u = np.zeros(3)
-    u[(axis + 1) % 3] = 1.0
-    if normal.any():
-        u -= normal * (u @ normal) / (normal @ normal)
-    v = np.cross(normal, u) if normal.any() else np.roll(u, 1)
-    both = np.vstack([points, extra])
-    return np.column_stack([both @ u, both @ v])
-
-
-def _chord_inside(
-    ring: FloatArray, p: FloatArray, q: FloatArray, edge_p: int, edge_q: int
-) -> bool:
-    """Return whether the segment ``p``-``q`` is inside a ring of points ``(w, 2)``.
-
-    The segment runs from edge *edge_p* of the ring to edge *edge_q*.
-    """
-    width = len(ring)
-    middle = 0.5 * (p + q)
-    a, b = ring, np.roll(ring, -1, axis=0)
-    # Inside: the middle is, by the edges crossing a ray from it, and the segment
-    # crosses no edge but those it ends on
-    up = (a[:, 1] > middle[1]) != (b[:, 1] > middle[1])
-    with np.errstate(divide="ignore", invalid="ignore"):
-        at = a[:, 0] + (middle[1] - a[:, 1]) * (b[:, 0] - a[:, 0]) / (b[:, 1] - a[:, 1])
-    if int((up & (at > middle[0])).sum()) % 2 == 0:
-        return False
-
-    def side(o: FloatArray, s: FloatArray, t: FloatArray) -> FloatArray:
-        return (s[..., 0] - o[..., 0]) * (t[..., 1] - o[..., 1]) - (
-            s[..., 1] - o[..., 1]
-        ) * (t[..., 0] - o[..., 0])
-
-    others = np.ones(width, dtype=bool)
-    others[[edge_p, edge_q]] = False
-    s1, s2 = side(p, q, a), side(p, q, b)
-    t1, t2 = side(a, b, p), side(a, b, q)
-    crossing = (s1 * s2 < 0.0) & (t1 * t2 < 0.0) & others
-    return not crossing.any()
 
 
 def _sides(
@@ -2055,10 +2259,7 @@ def orient(rings: IntArray, coords: FloatArray, normal: Sequence[float]) -> IntA
     """Return *rings* turned so that each runs counterclockwise about *normal*."""
     if coords.shape[1] != 3 or not len(rings):
         return rings
-    corners = coords[rings]
-    following = np.roll(corners, -1, axis=1)
-    area = np.cross(corners, following).sum(axis=1)
-    flip = area @ np.asarray(normal, dtype=np.float64) < 0
+    flip = _newell(coords[rings]) @ np.asarray(normal, dtype=np.float64) < 0
     rings = rings.copy()
     rings[flip] = rings[flip][:, ::-1]
     return rings
