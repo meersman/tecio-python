@@ -1221,6 +1221,34 @@ class TestInterfaces:
             zone = ds.slice(z=0.5, group="all").zones[0]
         assert (zone.num_nodes, len(np.asarray(zone.node_map))) == (15, 8)
 
+    @pytest.mark.parametrize("group", ["all", "region"])
+    def test_tee_walls(self, group: str) -> None:
+        """Three walls meeting along an edge give three lines across it, none lost.
+
+        Walls y = 0 from x = -1 to 0 and 0 to 1, and x = 0 from y = 0 to 1, as
+        surface zones, cut at z = 0.5: three lines meet at a point.
+        """
+        ds = Dataset()
+        for (x0, x1), (y0, y1) in (
+            ((-1, 0), (0, 0)),
+            ((0, 1), (0, 0)),
+            ((0, 0), (0, 1)),
+        ):
+            s, k = np.meshgrid(np.linspace(0, 1, 3), [0.0, 1.0], indexing="ij")
+            ds.create_ordered_zone(
+                data={"x": x0 + (x1 - x0) * s, "y": y0 + (y1 - y0) * s, "z": k}
+            )
+        ds.set_grid("x", "y", "z")
+        out = ds.slice(z=0.5, group=group)
+        segments = sum(
+            len(np.asarray(z.node_map))
+            if z.zone_type is ZoneType.FELINESEG
+            else z.num_nodes - 1
+            for z in out.zones
+        )
+        assert segments == 6
+        assert sum(z.num_nodes for z in out.zones) == (7 if group == "all" else 9)
+
     @pytest.mark.parametrize(
         "segments",
         [[[0, 1], [1, 2], [1, 3]], [[0, 1], [1, 2], [3, 1], [1, 4], [4, 5]]],
