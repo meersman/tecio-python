@@ -174,8 +174,11 @@ def _normals(zone) -> npt.NDArray[np.float64]:
     return np.cross(b - a, c - a)
 
 
-def _prism(x, y, values=None) -> Dataset:
-    """Return a polygon of points ``x``, ``y`` raised to a unit-high polyhedron."""
+def _prism(x, y) -> Dataset:
+    """Return a polygon of points ``x``, ``y`` raised to a unit-high polyhedron.
+
+    Its ``f`` is ``z``, ``g`` is ``y``.
+    """
     m = len(x)
     if 0.5 * (x * np.roll(y, -1) - np.roll(x, -1) * y).sum() < 0.0:
         x, y = x[::-1], y[::-1]  # counterclockwise
@@ -185,7 +188,7 @@ def _prism(x, y, values=None) -> Dataset:
     ds = Dataset()
     ds.create_poly_zone(
         zone_type="FEPOLYHEDRON",
-        data={"x": np.r_[x, x], "y": np.r_[y, y], "z": z, "f": z.copy()},
+        data={"x": np.r_[x, x], "y": np.r_[y, y], "z": z, "f": z, "g": np.r_[y, y]},
         face_nodes=np.concatenate(faces),
         face_node_counts=[len(f) for f in faces],
         face_left_elements=np.zeros(len(faces), dtype=int),
@@ -596,6 +599,27 @@ class TestZoneTypes:
         assert _triangle_area(iso) == pytest.approx(area)
         assert (_normals(iso)[:, 2] > 0.0).all()
 
+    @pytest.mark.parametrize("sign", [1.0, -1.0])
+    def test_concave_faces(self, sign: float) -> None:
+        """A U cut across both arms is two pieces of one cell, the arms' sections.
+
+        Demonstrates:
+        - A concave face crossed four times pairs its crossings inside it,
+          joining the nodes above the value or those below, as fits
+        """
+        ds = _prism(
+            np.array([0.0, 3.0, 3.0, 2.0, 2.0, 1.0, 1.0, 0.0]),
+            np.array([0.0, 0.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0]),
+        )
+        ds.zones[0]["g"] = sign * np.asarray(ds.zones[0]["g"])
+        (iso,) = ds.isosurface("g", sign * 1.5).zones
+        assert _triangle_area(iso) == pytest.approx(2.0)
+        x = _xyz(iso)[:, 0]
+        arm = (x >= 2.0)[np.asarray(iso.node_map)]
+        assert (arm.all(axis=1) | ~arm.any(axis=1)).all()  # each in one arm
+        assert (x <= 1.0).any() and (x >= 2.0).any()
+        np.testing.assert_allclose(iso["g"], sign * 1.5)
+
     @pytest.mark.parametrize("seed", [0, 1])
     def test_polyhedra_as_bricks(self, seed: int) -> None:
         """Bricks given as polyhedra give the bricks' surface, saddles and all.
@@ -677,21 +701,27 @@ class TestLines:
         np.testing.assert_allclose(_xyz(line), _xyz(cut), atol=1e-12)
         _assert_plane(line, 1.7)
 
-    def test_concave_polygon(self) -> None:
-        """A U-shaped polygon cut across both arms gives the two pieces inside it."""
+    @pytest.mark.parametrize("sign", [1.0, -1.0])
+    def test_concave_polygon(self, sign: float) -> None:
+        """A U-shaped polygon cut across both arms gives the two pieces inside it.
+
+        Demonstrates:
+        - The arms are above the value, or below it: either way the crossings
+          pair inside the polygon
+        """
         x = np.array([0.0, 3.0, 3.0, 2.0, 2.0, 1.0, 1.0, 0.0])
         y = np.array([0.0, 0.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0])
         ring = np.arange(8)
         ds = Dataset()
         ds.create_poly_zone(
             zone_type="FEPOLYGON",
-            data={"x": x, "y": y, "h": y.copy()},
+            data={"x": x, "y": y, "h": sign * y},
             face_nodes=np.column_stack([ring, np.roll(ring, -1)]).ravel(),
             face_left_elements=np.zeros(8, dtype=int),
             face_right_elements=np.full(8, -1),
         )
         ds.set_grid("x", "y")
-        (zone,) = ds.isosurface("h", 1.5).zones
+        (zone,) = ds.isosurface("h", sign * 1.5).zones
         xs = np.ravel(zone["x"])
         pieces = sorted(sorted(xs[list(cell)].tolist()) for cell in zone.node_map)
         assert pieces == [[0.0, 1.0], [2.0, 3.0]]

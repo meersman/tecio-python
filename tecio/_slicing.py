@@ -215,7 +215,9 @@ def slice_dataset(
                 zone = ds.zones[index]
                 members = [Member(zone, piece, index, roundings[id(piece)])]
                 found = _shapes(members, cut, (id(piece),), "zone", shapes, tolerance)
-                gathered: dict[tuple[Any, ...], Any] = {}
+                gathered: dict[tuple[Any, ...], Any] | None = (
+                    {} if len(found) > 1 else None
+                )
                 for part, shape in enumerate(found):
                     strand = strands.of((number, zone.strand_id), zone.strand_id)
                     aux = dict(zone.auxdata.items())
@@ -257,7 +259,8 @@ def slice_dataset(
                     for n, shape in enumerate(found)
                 ]
             )
-            gathered = {}  # the values of all the pieces, each shape taking its own
+            # The values of all the pieces, each shape taking its own from them
+            gathered = {} if len(found) > 1 else None
             for region, (shape, name) in enumerate(ranked):
                 label = f"{cut.kind}: {cut.label}"
                 if group == "region" and len(found) > 1:

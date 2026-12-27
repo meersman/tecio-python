@@ -1605,7 +1605,8 @@ def _pair_rings(
     run of nodes below, as the faces of classic cells: by its nodes and not
     their numbers. A concave one does so where those segments stay inside it,
     joins the nodes below where theirs do, and otherwise pairs its crossings
-    along the line through the two farthest apart, see :func:`_pair_concave`.
+    in turn along the line through the two farthest apart, from the least of
+    them by its coordinates, see :func:`_pair_concave`.
 
     Returns:
         The segments as point keys, and the owner of each.
@@ -1675,7 +1676,16 @@ def _pair_concave(
             for a, b in pairs
         ):
             return keys[pairs], np.full(len(pairs), owner, dtype=np.int64)
-    return pair_crossings(keys, np.full(len(keys), owner, dtype=np.int64), cross)
+    # Along the line through the two crossings farthest apart, from the least
+    gap = cross[:, None, :] - cross[None, :, :]
+    a, b = np.unravel_index(
+        np.argmax(np.einsum("ijk,ijk->ij", gap, gap)), gap.shape[:2]
+    )
+    if tuple(cross[b]) < tuple(cross[a]):
+        a, b = b, a
+    along = np.lexsort((*cross.T[::-1], (cross - cross[a]) @ (cross[b] - cross[a])))
+    pairs = along[: len(along) // 2 * 2].reshape(-1, 2)
+    return keys[pairs], np.full(len(pairs), owner, dtype=np.int64)
 
 
 def _flatten(points: FloatArray, extra: FloatArray) -> FloatArray:
@@ -2084,7 +2094,7 @@ def _split_quads(rings: IntArray, coords: FloatArray) -> tuple[IntArray, IntArra
 
         by_first = unfolded(np.cross(corners[:, 1] - corners[:, 0], -first))
         by_second = unfolded(np.cross(corners[:, 2] - corners[:, 1], -second))
-        shorter = np.where(by_first & by_second, shorter, by_first)
+        shorter = np.where(by_first == by_second, shorter, by_first)
     split = np.where(
         shorter[:, None, None],
         np.array([[0, 1, 2], [0, 2, 3]]),
@@ -2101,14 +2111,14 @@ def facing(
 
     The triangles of a ring run its way round, so they turn together: the way
     *up* takes them, weighted by area, decides. A ring where it is 0 is kept.
+    *rings* numbers the ring of each triangle, from 0.
     """
     if coords.shape[1] != 3 or not len(triangles):
         return triangles
     corners = coords[triangles]
     normal = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
-    _, ring = np.unique(rings, return_inverse=True)
-    vote = np.bincount(np.ravel(ring), weights=np.einsum("ij,ij->i", normal, up))
-    flip = vote[np.ravel(ring)] < 0.0
+    vote = np.bincount(rings, weights=np.einsum("ij,ij->i", normal, up))
+    flip = vote[rings] < 0.0
     triangles = triangles.copy()
     triangles[flip] = triangles[flip][:, ::-1]
     return triangles
@@ -2119,7 +2129,8 @@ def uphill_triangles(
 ) -> tuple[IntArray, IntArray]:
     """Split triangles and quadrilaterals into triangles facing the way *up* grows.
 
-    *up* is at the points: a triangle faces the sum of it at its points.
+    *up* is at the points: the two triangles of a quadrilateral turn together,
+    as :func:`facing` turns a ring's.
 
     Returns:
         The triangles, and the ring each came from.
