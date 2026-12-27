@@ -2,6 +2,11 @@
 
 ### Added
 
+- **`Dataset.isosurface`:** the surfaces where a variable takes values, as
+  FETRIANGLE zones facing the way it grows, contour lines on surfaces, and
+  ordered zones where every grid line of one index crosses the value once.
+  Closed through saddles, NaN-blanked cells left out, cell-centered variables
+  averaged to the nodes, and the zones, groups and strands of `slice`.
 - **`tolerance=` for `Dataset.slice` and `Dataset.slice_line`:** a distance in
   each coordinate within which points of different zones also join, for zones
   whose faces meet only approximately.

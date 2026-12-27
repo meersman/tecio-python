@@ -60,6 +60,7 @@
       ~Dataset.guess_tensors
       ~Dataset.guess_vectors
       ~Dataset.isel
+      ~Dataset.isosurface
       ~Dataset.merge
       ~Dataset.merge_connectivity
       ~Dataset.merge_grids

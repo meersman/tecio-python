@@ -371,6 +371,52 @@ profiles = next(ds.slice_lines(starts[:10], ends[:10])).to_dataset()
   second, either way along the line. A variable normalized in some zones and
   not in others is an error, as for `slice_line`.
 
+## Isosurfaces
+
+{meth}`~tecio.Dataset.isosurface` cuts the zones where a variable takes a
+value, as {meth}`~tecio.Dataset.slice` cuts them by a plane: by linear
+interpolation along the edges of the cells, so the variable is the value on
+it, and each other variable is interpolated:
+
+```python
+sonic = ds.isosurface("mach", 1.0, group="all")  # one surface of all the blocks
+shells = ds.isosurface("temp", [300.0, 400.0, 500.0])  # a zone per value
+isobars = ds.isosurface("pres", 1.0e5, zones=["wing"])  # lines on a surface
+sonic.write("sonic.szplt")  # only the surface: a small file
+```
+
+| Zone cut | Isosurface |
+| --- | --- |
+| Ordered, each line of one index crossing the value once | Ordered, of the other indices |
+| Other ordered zones, FE, FEMIXED and FEPOLYHEDRON volumes | FETRIANGLE |
+| Surfaces | Contour lines: an I-ordered line, or FELINESEG when the pieces do not chain into one |
+| Lines | Points, one I-ordered zone |
+
+- Each triangle runs counterclockwise about the way the variable grows, so its
+  normal points to higher values: outward on a sphere of a growing radius.
+- A cell is cut in a ring of points, one on each edge crossing the value. A
+  ring of three or four points is one or two triangles, a quadrilateral split
+  across its shorter diagonal. A ring of five or more, which an isosurface need
+  not hold flat, is fanned about a point added at its middle, whose values are
+  the mean of the ring's.
+- A face whose nodes are above and below the value in turn, a saddle, is cut
+  the same from both its cells, so the surface has no holes where the zone has
+  none: on a brick, each run of nodes below the value is cut off; on a
+  polyhedron or a polygon, the crossings pair along the line through them.
+- A node at the value counts as above it: the surface is that just below the
+  value, its points at such nodes merged. A layer of nodes at the value is cut
+  once, from the cells below it, and the surface may touch itself at a node
+  only.
+- Cells with a node where the variable is not finite, as blanked by NaN, are
+  not cut. Zones where the variable is passive are not cut.
+- A cell-centered variable is averaged to the nodes first, as
+  {meth}`~tecio.Located.as_nodal` does. A cut cell keeps the values of its
+  cell, and cell-centered values make the surface unstructured.
+- `zones=`, `group=`, `strand_id=` and `tolerance=` are as for `slice`, and
+  each surface has an auxiliary item `Isosurface` describing it. The surface
+  depends on the values, so each time is cut on its own and the surfaces of
+  transient zones do not share their grid.
+
 ## Probing points
 
 {meth}`~tecio.Dataset.probe` returns the values at points, one I-ordered zone of

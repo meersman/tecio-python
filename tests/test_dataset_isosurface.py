@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""pytest tests for isosurfaces of a dataset: ``Dataset.isosurface``.
+
+An isosurface of a field linear in the grid is a plane, so it is checked against
+the slice by that plane: the same surface, the same values. A sphere and a random
+field check what a plane cannot: the surface is closed where the zone has no
+boundary, each triangle faces the way the field grows, and blocks joined give the
+surface of one block. The tests double as a reference:
+
+* Every zone type, ordered output where the zone allows it, triangles otherwise.
+* Nodes exactly at the value, values that are not finite, cell-centered values.
+* Contour lines of surfaces, many values, transient zones, writing to every format.
+
+Run directly:
+
+    $ python tests/test_dataset_isosurface.py -v
+"""
+
+from __future__ import annotations
+
+import sys
+from collections.abc import Callable
+from pathlib import Path
+
+import numpy as np
+import numpy.typing as npt
+import pytest
+from create_test_data import (
+    create_femixed_block,
+    create_femixed_volume,
+    create_polyhedron_cube_pair,
+    create_polyhedron_mixed_faces,
+)
+
+import tecio
+from tecio import Dataset, ZoneType
+
+FORMATS: list[str] = ["szplt", "plt", "dat"]
+
+
+@pytest.fixture(autouse=True)
+def _in_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run in an empty directory, away from an alias file of the machine."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+
+def _linear(x, y, z):
+    """Return ``1 + 2 x - 3 y + 0.5 z``: its isosurfaces are planes."""
+    return 1.0 + 2.0 * x - 3.0 * y + 0.5 * z
+
+
+def _plane(level: float) -> tuple[float, float, float, float]:
+    """Return the plane where :func:`_linear` is *level*."""
+    return (2.0, -3.0, 0.5, 1.0 - level)
+
+
+def _grid(n: int, lo: float = 0.0, hi: float = 1.0, warp: bool = True):
+    """Return the coordinates of an ``n``-cube of nodes, warped unless told not."""
+    g = np.linspace(lo, hi, n)
+    x, y, z = np.meshgrid(g, g, g, indexing="ij")
+    if warp:
+        x = x + 0.05 * np.sin(3.0 * y)
+        y = y + 0.03 * z
+    return x, y, z
+
+
+def _block(n: int = 6, warp: bool = True, **fields: Callable) -> Dataset:
+    """Return one ordered block with ``f``, linear, and *fields* of x, y, z."""
+    x, y, z = _grid(n, warp=warp)
+    data = {"x": x, "y": y, "z": z, "f": _linear(x, y, z)}
+    data.update({name: fn(x, y, z) for name, fn in fields.items()})
+    ds = Dataset()
+    ds.create_ordered_zone(title="block", data=data)
+    ds.set_grid("x", "y", "z")
+    return ds
+
+
+def _ball(n: int = 21) -> Dataset:
+    """Return a block of [-1, 1]^3 with ``r``, the distance from the origin."""
+    x, y, z = _grid(n, -1.0, 1.0)
+    ds = Dataset()
+    ds.create_ordered_zone(
+        title="ball", data={"x": x, "y": y, "z": z, "r": np.sqrt(x**2 + y**2 + z**2)}
+    )
+    ds.set_grid("x", "y", "z")
+    return ds
+
+
+def _random(n: int = 10, seed: int = 0, values=None) -> Dataset:
+    """Return a unit block of a random field ``v``: saddles in many cells."""
+    x, y, z = _grid(n, warp=False)
+    rng = np.random.default_rng(seed)
+    v = rng.standard_normal((n, n, n)) if values is None else values(rng, n)
+    ds = Dataset()
+    ds.create_ordered_zone(title="random", data={"x": x, "y": y, "z": z, "v": v})
+    ds.set_grid("x", "y", "z")
+    return ds
+
+
+def _xyz(zone) -> npt.NDArray[np.float64]:
+    return np.column_stack([np.ravel(zone[n]).astype(np.float64) for n in "xyz"])
+
+
+def _triangle_area(zone) -> float:
+    xyz = _xyz(zone)
+    t = np.asarray(zone.node_map)
+    a, b, c = (xyz[t[:, k]] for k in range(3))
+    return float(0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1).sum())
+
+
+def _quad_area(zone) -> float:
+    """Return the area of an FE surface of quadrilaterals, or of an ordered one."""
+    xyz = _xyz(zone)
+    if zone.zone_type is ZoneType.ORDERED:
+        dims = [d for d in zone.dimensions if d > 1]
+        grid = xyz.reshape((*dims, 3), order="F")
+        a, b = grid[:-1, :-1], grid[1:, :-1]
+        c, d = grid[1:, 1:], grid[:-1, 1:]
+        return float(0.5 * np.linalg.norm(np.cross(c - a, d - b), axis=-1).sum())
+    cells = np.asarray(zone.node_map)
+    a, b, c, d = (xyz[cells[:, n]] for n in range(4))
+    return float(0.5 * np.linalg.norm(np.cross(c - a, d - b), axis=1).sum())
+
+
+def _edges(zone) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """Return each edge of the triangles once, and how many triangles have it."""
+    t = np.asarray(zone.node_map)
+    edges = np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]])
+    return np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
+
+
+def _on_box(xyz: npt.NDArray[np.float64], lo: float, hi: float) -> npt.NDArray:
+    return (np.isclose(xyz, lo) | np.isclose(xyz, hi)).any(axis=1)
+
+
+def _assert_closed(zone, lo: float = 0.0, hi: float = 1.0) -> None:
+    """Check every edge is two triangles', but on the box, run both ways."""
+    xyz = _xyz(zone)
+    edges, counts = _edges(zone)
+    assert counts.max() <= 2
+    single = edges[counts == 1]
+    assert _on_box(xyz[single[:, 0]], lo, hi).all()
+    assert _on_box(xyz[single[:, 1]], lo, hi).all()
+    t = np.asarray(zone.node_map)
+    directed = np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]])
+    _, twice = np.unique(directed, axis=0, return_counts=True)
+    assert (twice == 1).all()  # neighbors run a shared edge opposite ways
+
+
+def _assert_plane(zone, level: float) -> None:
+    """Check the points are on the plane of *level*, and ``f`` is *level*."""
+    xyz = _xyz(zone)
+    np.testing.assert_allclose(_linear(*xyz.T), level, atol=1e-12)
+    np.testing.assert_allclose(np.ravel(zone["f"]), level, atol=1e-12)
+
+
+# ======================================================================================
+# Surfaces
+# ======================================================================================
+
+
+class TestSurfaces:
+    """Isosurfaces of volumes: where, which way, and what they are made of."""
+
+    @pytest.mark.parametrize("warp", [False, True])
+    def test_plane_of_linear_field(self, warp: bool) -> None:
+        """A linear field's isosurface is the slice by its plane: points and area.
+
+        Demonstrates:
+        - FE zones give FETRIANGLE zones, rings of five or six points fanned
+        - The area is that of the slice of quadrilaterals
+        """
+        ds = _block(warp=warp).to_fe()
+        (iso,) = ds.isosurface("f", 0.4).zones
+        assert iso.zone_type is ZoneType.FETRIANGLE
+        _assert_plane(iso, 0.4)
+        (cut,) = ds.slice(plane=_plane(0.4)).zones
+        assert _triangle_area(iso) == pytest.approx(_quad_area(cut), rel=1e-12)
+
+    def test_ordered(self) -> None:
+        """An ordered block each of whose I lines crosses the value once stays ordered.
+
+        Demonstrates:
+        - The surface is an ordered zone of J and K, as the slice by the plane
+        """
+        ds = _block()
+        (iso,) = ds.isosurface("f", 0.7).zones
+        (cut,) = ds.slice(plane=_plane(0.7)).zones
+        assert iso.zone_type is ZoneType.ORDERED
+        assert iso.dimensions == cut.dimensions
+        np.testing.assert_allclose(_xyz(iso), _xyz(cut), atol=1e-12)
+
+    def test_sphere(self) -> None:
+        """A sphere is closed, faces outward, and holds the value exactly.
+
+        Demonstrates:
+        - Each triangle runs counterclockwise about the way ``r`` grows
+        - Interpolated ``r`` is the value to roundoff
+        """
+        (iso,) = _ball(21).isosurface("r", 0.6).zones
+        edges, counts = _edges(iso)
+        assert (counts == 2).all()
+        assert iso.num_nodes - len(edges) + iso.num_elements == 2  # a sphere
+        xyz = _xyz(iso)
+        t = np.asarray(iso.node_map)
+        a, b, c = (xyz[t[:, k]] for k in range(3))
+        outward = np.einsum("ij,ij->i", np.cross(b - a, c - a), a + b + c)
+        assert (outward > 0.0).all()
+        np.testing.assert_allclose(iso["r"], 0.6, rtol=1e-14)
+        assert _triangle_area(iso) == pytest.approx(4.0 * np.pi * 0.36, rel=0.01)
+
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_saddles_closed(self, seed: int) -> None:
+        """A random field, saddles on faces and in cells, gives a closed surface.
+
+        Demonstrates:
+        - A face crossed four times is cut the same from both its cells
+        - Ordered and FE zones give the same surface
+        """
+        ds = _random(seed=seed)
+        (iso,) = ds.isosurface("v", 0.1).zones
+        _assert_closed(iso)
+        (fe,) = ds.to_fe().isosurface("v", 0.1).zones
+        np.testing.assert_array_equal(np.asarray(iso.node_map), fe.node_map)
+        np.testing.assert_allclose(_xyz(iso), _xyz(fe))
+
+    @pytest.mark.parametrize("level", [0.0, 1.0])
+    def test_nodes_at_value(self, level: float) -> None:
+        """Nodes exactly at the value close the surface: no holes, no repeats.
+
+        Demonstrates:
+        - A node at the value counts as above it, the surface just below it
+        - Triangles never repeat a point, and only the box leaves edges open
+        """
+
+        def integers(rng, n):
+            return np.round(rng.uniform(-1.5, 1.5, (n, n, n)))
+
+        (iso,) = _random(12, values=integers).isosurface("v", level).zones
+        t = np.asarray(iso.node_map)
+        assert (np.diff(np.sort(t, axis=1), axis=1) > 0).all()
+        xyz = _xyz(iso)
+        edges, counts = _edges(iso)
+        single = edges[counts == 1]
+        assert _on_box(xyz[single.ravel()], 0.0, 1.0).all()
+        np.testing.assert_allclose(iso["v"], level, atol=1e-15)
+
+    def test_plane_through_nodes(self) -> None:
+        """A value at a layer of nodes gives that layer once, the cells below it cut.
+
+        Demonstrates:
+        - The cells above, their nodes all at or above the value, are not cut
+        """
+        ds = _block(6, warp=False, g=lambda x, y, z: x).to_fe()
+        (iso,) = ds.isosurface("g", 0.6).zones
+        np.testing.assert_allclose(_xyz(iso)[:, 0], 0.6, atol=1e-15)
+        assert _triangle_area(iso) == pytest.approx(1.0)
+        _, counts = _edges(iso)
+        assert counts.max() == 2
+
+    def test_value_outside(self) -> None:
+        """A value no node reaches, or only the lowest nodes, gives no zone."""
+        ds = _block()
+        f = np.asarray(ds.zones[0]["f"])
+        assert not ds.isosurface("f", f.max() + 1.0).zones
+        assert not ds.isosurface("f", float(f.min())).zones
+
+    def test_not_finite(self) -> None:
+        """Cells with a node not finite are not cut, the rest are.
+
+        Demonstrates:
+        - NaN blanks: no surface within the blanked cells, every value finite
+        """
+        x, y, z = _grid(11, -1.0, 1.0, warp=False)
+        r = np.sqrt(x**2 + y**2 + z**2)
+        r[x > 0.5] = np.nan
+        ds = Dataset()
+        ds.create_ordered_zone(data={"x": x, "y": y, "z": z, "r": r})
+        ds.set_grid("x", "y", "z")
+        (iso,) = ds.isosurface("r", 0.7).zones
+        assert np.isfinite(_xyz(iso)).all()
+        assert _xyz(iso)[:, 0].max() <= 0.4 + 1e-12  # cells reaching x 0.6 not cut
+        np.testing.assert_allclose(iso["r"], 0.7, rtol=1e-14)
+
+    def test_cell_centered(self) -> None:
+        """A cell-centered variable is cut as its average at the nodes.
+
+        Demonstrates:
+        - The surface is that of ``as_nodal()``; cells keep their own values
+        """
+        ds = _block(warp=False).to_fe()
+        zone = ds.zones[0]
+        cells = np.asarray(zone["f"].as_cell_centered()) ** 2
+        zone["c"] = cells
+        nodal = np.asarray(zone["c"].as_nodal())
+        zone["n"] = nodal
+        level = float(np.median(nodal)) + 1e-3
+        (by_cell,) = ds.isosurface("c", level).zones
+        (by_node,) = ds.isosurface("n", level).zones
+        np.testing.assert_allclose(_xyz(by_cell), _xyz(by_node))
+        assert (
+            by_cell.variables["c"].value_location is tecio.ValueLocation.CELL_CENTERED
+        )
+        assert set(np.unique(by_cell["c"])) <= set(cells.ravel())
+
+
+# ======================================================================================
+# Zone types
+# ======================================================================================
+
+
+def _femixed(builder: Callable, *args) -> Dataset:
+    *coords, shapes, maps = builder(*args)
+    ds = Dataset()
+    ds.create_femixed_zone(
+        data={**dict(zip("xyz", coords, strict=True)), "f": _linear(*coords)},
+        cell_shapes=shapes,
+        node_maps=maps,
+    )
+    ds.set_grid("x", "y", "z")
+    return ds
+
+
+def _polyhedra(builder: Callable) -> Dataset:
+    x, y, z, nodes, counts, left, right = builder()
+    ds = Dataset()
+    ds.create_poly_zone(
+        zone_type="FEPOLYHEDRON",
+        data={"x": x, "y": y, "z": z, "f": _linear(x, y, z)},
+        face_nodes=nodes,
+        face_node_counts=counts,
+        face_left_elements=left,
+        face_right_elements=right,
+    )
+    ds.set_grid("x", "y", "z")
+    return ds
+
+
+class TestZoneTypes:
+    """Every kind of volume gives the plane of a linear field, as triangles."""
+
+    @pytest.mark.parametrize(
+        ("make", "level"),
+        [
+            (lambda: _femixed(create_femixed_volume), 0.55),
+            (lambda: _femixed(create_femixed_block, 4), 1.3),
+            (lambda: _polyhedra(create_polyhedron_cube_pair), 0.3),
+            (lambda: _polyhedra(create_polyhedron_mixed_faces), 6.0),
+            (lambda: _block(5).to_fe().to_fe(), 0.25),
+        ],
+        ids=["femixed", "femixed-block", "polyhedra", "polyhedra-mixed", "brick"],
+    )
+    def test_linear(self, make: Callable, level: float) -> None:
+        """The triangles hold the value, and cover the slice by the plane.
+
+        The values are off the nodes: at a node the two differ, a node on a
+        plane being on it and a node at a value above it.
+        """
+        ds = make()
+        assert not np.isin(level, np.asarray(ds.zones[0]["f"]))
+        (iso,) = ds.isosurface("f", level).zones
+        assert iso.zone_type is ZoneType.FETRIANGLE
+        _assert_plane(iso, level)
+        (cut,) = ds.slice(plane=_plane(level)).zones
+        if cut.zone_type is ZoneType.FEQUADRILATERAL:
+            assert _triangle_area(iso) == pytest.approx(_quad_area(cut))
+
+    def test_tetrahedra(self) -> None:
+        """Tetrahedra give a triangle or a quadrilateral split in two per cell."""
+        ds = _ball(9).to_fe()
+        cells = np.asarray(ds.zones[0].node_map)
+        # Six about the diagonal 0-6 of each brick: neighbors split a face alike
+        tets = np.concatenate([
+            cells[:, [0, a, b, 6]]
+            for a, b in ((1, 2), (2, 3), (3, 7), (7, 4), (4, 5), (5, 1))
+        ])
+        zone = ds.zones[0]
+        tet = Dataset()
+        tet.create_fe_zone(
+            zone_type="FETETRAHEDRON",
+            node_map=tets,
+            data={n: np.asarray(zone[n]) for n in ("x", "y", "z", "r")},
+        )
+        tet.set_grid("x", "y", "z")
+        (iso,) = tet.isosurface("r", 0.6).zones
+        assert iso.num_elements <= 2 * len(tets)
+        np.testing.assert_allclose(iso["r"], 0.6, rtol=1e-14)
+        edges, counts = _edges(iso)
+        assert (counts == 2).all()
+
+
+# ======================================================================================
+# Lines, groups and time
+# ======================================================================================
+
+
+def _disk(n: int = 30, fe: bool = False) -> Dataset:
+    g = np.linspace(0.0, 1.0, n)
+    x, y = np.meshgrid(g, g, indexing="ij")
+    ds = Dataset()
+    ds.create_ordered_zone(
+        title="disk", data={"x": x, "y": y, "r": np.hypot(x - 0.5, y - 0.5)}
+    )
+    ds.set_grid("x", "y")
+    return ds.to_fe() if fe else ds
+
+
+class TestLines:
+    """Surfaces give contour lines, lines give points."""
+
+    @pytest.mark.parametrize("fe", [False, True])
+    def test_circle(self, fe: bool) -> None:
+        """A circle on a 2-D grid is one closed I-ordered line, its ends one point."""
+        (line,) = _disk(fe=fe).isosurface("r", 0.3).zones
+        assert line.zone_type is ZoneType.ORDERED
+        xy = np.column_stack([np.ravel(line["x"]), np.ravel(line["y"])])
+        np.testing.assert_array_equal(xy[0], xy[-1])
+        np.testing.assert_allclose(line["r"], 0.3, rtol=1e-14)
+
+    def test_concave_polygon(self) -> None:
+        """A U-shaped polygon cut across both arms gives the two pieces inside it."""
+        x = np.array([0.0, 3.0, 3.0, 2.0, 2.0, 1.0, 1.0, 0.0])
+        y = np.array([0.0, 0.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0])
+        ring = np.arange(8)
+        ds = Dataset()
+        ds.create_poly_zone(
+            zone_type="FEPOLYGON",
+            data={"x": x, "y": y, "h": y.copy()},
+            face_nodes=np.column_stack([ring, np.roll(ring, -1)]).ravel(),
+            face_left_elements=np.zeros(8, dtype=int),
+            face_right_elements=np.full(8, -1),
+        )
+        ds.set_grid("x", "y")
+        (zone,) = ds.isosurface("h", 1.5).zones
+        xs = np.ravel(zone["x"])
+        pieces = sorted(sorted(xs[list(cell)].tolist()) for cell in zone.node_map)
+        assert pieces == [[0.0, 1.0], [2.0, 3.0]]
+
+    def test_points(self) -> None:
+        """A line zone gives the points where its variable takes the value."""
+        x = np.linspace(0.0, 1.0, 11)
+        ds = Dataset()
+        ds.create_ordered_zone(data={"x": x, "s": np.sin(6.0 * x)})
+        ds.set_grid("x")
+        (points,) = ds.isosurface("s", 0.5).zones
+        np.testing.assert_allclose(points["s"], 0.5, atol=1e-12)
+        assert points.dimensions[0] == 2
+
+
+class TestGroups:
+    """Many values, many zones, and the zones and times they come from."""
+
+    def test_values(self) -> None:
+        """Each value is a zone, titled and described by it."""
+        out = _ball().isosurface("r", [0.3, 0.6])
+        assert [z.title for z in out.zones] == ["ball: r = 0.3", "ball: r = 0.6"]
+        assert out.zones[1].auxdata["Isosurface"] == "r = 0.6"
+
+    @pytest.mark.parametrize("group", ["all", "region"])
+    def test_blocks_join(self, group: str) -> None:
+        """Two blocks meeting at a face give the surface of one block."""
+        n = 12
+        whole = _random(n)
+        x, y, z, v = (np.asarray(whole.zones[0][k]) for k in "xyzv")
+        split = Dataset()
+        for lo, hi in ((0, 7), (6, n)):
+            split.create_ordered_zone(
+                title=f"b{lo}",
+                data={"x": x[lo:hi], "y": y[lo:hi], "z": z[lo:hi], "v": v[lo:hi]},
+            )
+        split.set_grid("x", "y", "z")
+        (one,) = whole.isosurface("v", 0.2).zones
+        out = split.isosurface("v", 0.2, group=group)
+        assert sum(z.num_nodes for z in out.zones) == one.num_nodes
+        assert sum(z.num_elements for z in out.zones) == one.num_elements
+        for zone in out.zones:
+            _assert_closed(zone)
+            assert zone.title.startswith("Isosurface: v = 0.2")
+
+    def test_passive(self) -> None:
+        """A zone where the variable is passive is not cut."""
+        ds = _ball(9)
+        x, y, z = (np.asarray(ds.zones[0][k]) for k in "xyz")
+        ds.create_ordered_zone(title="other", data={"x": x + 3.0, "y": y, "z": z})
+        out = ds.isosurface("r", 0.5)
+        assert [z.title for z in out.zones] == ["ball: r = 0.5"]
+
+    def test_transient(self) -> None:
+        """Each time is cut on its own, a strand per value, the grid not shared."""
+        ds = Dataset()
+        x, y, z = _grid(9, -1.0, 1.0)
+        r = np.sqrt(x**2 + y**2 + z**2)
+        for t in (0.0, 1.0):
+            ds.create_ordered_zone(
+                title=f"t{t:g}",
+                data={"x": x, "y": y, "z": z, "r": r * (1.0 + 0.5 * t)},
+                solution_time=t,
+                strand_id=1,
+            )
+            if t:
+                ds.zones[-1].share_variables(["x", "y", "z"], ds.zones[0])
+        ds.set_grid("x", "y", "z")
+        out = ds.isosurface("r", 0.6)
+        assert [(z.solution_time, z.strand_id) for z in out.zones] == [
+            (0.0, 1),
+            (1.0, 1),
+        ]
+        first, second = out.zones
+        assert first.num_nodes != second.num_nodes
+        np.testing.assert_allclose(second["r"], 0.6, rtol=1e-14)
+
+    def test_errors(self) -> None:
+        """An unknown variable, no value or a value not finite is refused."""
+        ds = _ball(5)
+        with pytest.raises(KeyError, match="No variable"):
+            ds.isosurface("nope", 0.5)
+        with pytest.raises(ValueError, match="Give a value"):
+            ds.isosurface("r", [])
+        with pytest.raises(ValueError, match="finite"):
+            ds.isosurface("r", np.nan)
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_write(fmt: str) -> None:
+    """Isosurfaces write to every format and read back as FETRIANGLE zones."""
+    out = _ball(9).isosurface("r", 0.6)
+    out.write(f"iso.{fmt}")
+    back = tecio.load_tecplot(f"iso.{fmt}")
+    (zone,) = back.zones
+    assert zone.zone_type is ZoneType.FETRIANGLE
+    np.testing.assert_allclose(zone["r"], 0.6, rtol=1e-6)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, *sys.argv[1:]]))

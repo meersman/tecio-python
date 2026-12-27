@@ -1,5 +1,9 @@
 """Slices of a dataset: zones made of the pieces a plane leaves of other zones.
 
+An isosurface is made the same way, of the pieces a variable's value leaves:
+its surfaces are triangles facing the way the variable grows, and it is cut
+again at each time, as the values change.
+
 The geometry is in :mod:`tecio._cut`. Here the pieces become zones:
 
 - ``group="zone"``: one zone per zone cut, with its title, time, strand and
@@ -58,12 +62,22 @@ CELLS_AUX = "SliceCells"  # the digest of where a slice's points and cells come 
 
 @dataclass
 class Cut:
-    """One slice: planes cut one after another, and how to name the result."""
+    """One slice: planes cut one after another, and how to name the result.
+
+    Or one isosurface: with *iso*, the zones are cut where a variable takes a
+    value, and *planes* are not used.
+    """
 
     planes: list[Plane]
     label: str
     clip: list[Plane] = field(default_factory=list)  # keep the positive side
     direction: tuple[float, ...] | None = None  # orient lines along it
+    iso: tuple[str, float] | None = None  # variable and value
+
+    @property
+    def kind(self) -> str:
+        """What the cut makes, to name its zones."""
+        return "Slice" if self.iso is None else "Isosurface"
 
 
 @dataclass
@@ -182,7 +196,7 @@ def slice_dataset(
     def piece_of(index: int, number: int, cut: Cut) -> Piece | None:
         zone = ds.zones[index]
         ordered = allow_ordered and not _has_cell_values(zone)
-        key = (_grid_key(zone, grid), number, ordered)
+        key = (_grid_key(zone, grid), number, ordered, _field_key(zone, cut))
         if key not in pieces:
             src = sources.get(index) or sources.setdefault(
                 index, _cut.source_of(zone, grid)
@@ -204,7 +218,7 @@ def slice_dataset(
                 for part, shape in enumerate(found):
                     strand = strands.of((number, zone.strand_id), zone.strand_id)
                     aux = dict(zone.auxdata.items())
-                    aux["Slice"] = cut.label
+                    aux[cut.kind] = cut.label
                     aux[CELLS_AUX] = _digest(members, "zone", part)
                     out.add_zone(
                         _zone(
@@ -242,12 +256,12 @@ def slice_dataset(
                 ]
             )
             for region, (shape, name) in enumerate(ranked):
-                label = f"Slice: {cut.label}"
+                label = f"{cut.kind}: {cut.label}"
                 if group == "region" and len(found) > 1:
                     label += f", region {region + 1}"
                 static = time is None
                 strand = 0 if static else strands.of((number, name), 1)
-                aux = {"Slice": cut.label, CELLS_AUX: _digest(members, group, region)}
+                aux = {cut.kind: cut.label, CELLS_AUX: _digest(members, group, region)}
                 out.add_zone(
                     _zone(
                         label,
@@ -262,8 +276,9 @@ def slice_dataset(
                     )
                 )
     if differ:
+        what = "plane" if all(c.iso is None for c in cuts) else "isosurface"
         warnings.warn(
-            f"Zones cut by the plane meet at points where their values of "
+            f"Zones cut by the {what} meet at points where their values of "
             f"{sorted(differ)} differ: a joined point keeps the first zone's value. "
             "Use group='zone' to keep each zone's values.",
             stacklevel=3,
@@ -355,8 +370,32 @@ def _by_time(
     ]
 
 
+def _field_key(zone: Zone, cut: Cut) -> Any:
+    """Return what decides an isosurface of *zone* besides its grid: the values."""
+    if cut.iso is None:
+        return None
+    var = zone._vars[_cut.var_position(zone, cut.iso[0])]
+    return (id(var._values), var._location)
+
+
+def _field(zone: Zone, name: str, value: float) -> FloatArray | None:
+    """Return a variable less *value* at the nodes, ``None`` if it is passive.
+
+    Cell-centered values go to the nodes as the averages of the cells around.
+    """
+    var = zone._vars[_cut.var_position(zone, name)]
+    if var._values is None:
+        return None
+    values = var._values
+    if var._location is not ValueLocation.NODAL:
+        values = np.asarray(zone[name].as_nodal())
+    return np.ravel(values, order="F").astype(np.float64) - value
+
+
 def _cut_all(src: Source, cut: Cut, ordered: bool) -> Piece | None:
     """Cut a zone by each plane of *cut* in turn, then clip it.
+
+    Or, for an isosurface, where its variable takes its value.
 
     A zone or piece lying in a plane already meets it: it stays as it is for the
     next plane, so a line on a surface is the surface cut by the other plane.
@@ -371,6 +410,9 @@ def _cut_all(src: Source, cut: Cut, ordered: bool) -> Piece | None:
         The piece left, ``None`` if a plane misses the zone, or the zone lies in
         every plane.
     """
+    if cut.iso is not None:
+        f = _field(src.zone, *cut.iso)
+        return None if f is None else _cut.cut_field(src, f, ordered)
     planes = list(cut.planes)
     found = _cut_planes(src, planes, ordered)
     if isinstance(found, _cut.Touch) and len(planes) == 2:
@@ -685,6 +727,11 @@ def _make_shapes(
         ]
     elif dimension == 1:
         found = _line_shapes(coords, cells, cut, group, len(coords))
+    elif cut.iso is not None:
+        up = np.concatenate([
+            np.zeros_like(p.coords) if p.up is None else p.up for p in pieces
+        ])
+        found = _surface_shapes(coords, cells, cut, group, False, up)
     else:
         found = _surface_shapes(
             coords, cells, cut, group, all(p.polygons for p in pieces)
@@ -1186,9 +1233,21 @@ def _surface_shapes(
     cut: Cut,
     group: str,
     polygons: bool,
+    up: npt.NDArray[np.float64] | None = None,
 ) -> list[Shape]:
-    normal = cut.planes[-1][0]
-    rings = [(_cut.orient(c, coords, normal), o) for c, o in cells]
+    """Return the surfaces of *cells*: by region, or one.
+
+    An isosurface, with *up*, is of triangles facing the way its field grows.
+    Slices run counterclockwise about the normal of their last plane.
+    """
+    if up is not None:
+        rings = []
+        for c, o in cells:
+            triangles, source = _cut.uphill_triangles(c, coords, up)
+            rings.append((triangles, o[source]))
+    else:
+        normal = cut.planes[-1][0]
+        rings = [(_cut.orient(c, coords, normal), o) for c, o in cells]
     if group == "region":
         flat_owner = np.concatenate([
             np.repeat(np.arange(len(c)) + s, c.shape[1])
@@ -1209,9 +1268,9 @@ def _surface_shapes(
                 mask = region[s : s + len(c)] == label
                 if mask.any():
                     picked.append((c[mask], o[mask]))
-            out.append(_surface(picked, polygons))
+            out.append(_surface(picked, polygons, up is not None))
         return out
-    return [_surface(rings, polygons)]
+    return [_surface(rings, polygons, up is not None)]
 
 
 def _starts(rings: Sequence[tuple[IntArray, IntArray]]) -> list[int]:
@@ -1219,10 +1278,20 @@ def _starts(rings: Sequence[tuple[IntArray, IntArray]]) -> list[int]:
     return list(np.cumsum([0, *sizes[:-1]]))
 
 
-def _surface(rings: Sequence[tuple[IntArray, IntArray]], polygons: bool) -> Shape:
-    """Return a surface zone of rings: quadrilaterals, or polygons."""
+def _surface(
+    rings: Sequence[tuple[IntArray, IntArray]], polygons: bool, triangles: bool = False
+) -> Shape:
+    """Return a surface zone of rings: quadrilaterals, polygons or triangles."""
     if polygons:
         return _polygon_shape(rings)
+    if triangles:
+        used, local = _compact(np.concatenate([c for c, _ in rings]))
+        return Shape(
+            ZoneType.FETRIANGLE,
+            used,
+            cell_take=np.concatenate([o for _, o in rings]),
+            node_map=local,
+        )
     quads, cell_take = [], []
     for corners, owner in rings:
         q, source = _cut.quads_of(corners)
