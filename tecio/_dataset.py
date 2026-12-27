@@ -5008,6 +5008,8 @@ class Dataset:
             tolerance: Distance in each coordinate within which points of
                 different zones also join, for zones whose faces meet only
                 approximately. 0, the default, joins only within rounding.
+                Keep it well below the size of the cells: joined points join
+                in chains, so a larger one can join points of one zone.
 
         Returns:
             A new dataset of the slices, with the variables, grid and metadata of

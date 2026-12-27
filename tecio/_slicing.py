@@ -72,7 +72,7 @@ class Member:
     zone: Zone
     piece: Piece
     index: int = 0  # of the zone in its dataset
-    scale: FloatArray | None = None  # largest node coordinates of each point
+    rounding: FloatArray | None = None  # of each coordinate of each point
 
     @property
     def identity(self) -> tuple[int, int]:
@@ -170,7 +170,7 @@ def slice_dataset(
     picked = pick_zones(ds, zones, grid)
     sources: dict[int, Source] = {}
     pieces: dict[tuple[Any, ...], Piece | None] = {}
-    scales: dict[int, FloatArray] = {}
+    roundings: dict[int, FloatArray] = {}
     strands = _Strands(strand_id)
     out = ds.select(zones=[])
     names = list(ds.variable_names)
@@ -188,7 +188,7 @@ def slice_dataset(
             )
             pieces[key] = piece = _cut_all(src, cut, ordered)
             if piece is not None:
-                scales[id(piece)] = _node_scale(piece.weights, src.grid)
+                roundings[id(piece)] = _node_rounding(piece.weights, src.grid)
         return pieces[key]
 
     for number, cut in enumerate(cuts):
@@ -198,7 +198,7 @@ def slice_dataset(
                 if piece is None:
                     continue
                 zone = ds.zones[index]
-                members = [Member(zone, piece, index, scales[id(piece)])]
+                members = [Member(zone, piece, index, roundings[id(piece)])]
                 found = _shapes(members, cut, (id(piece),), "zone", shapes, tolerance)
                 for part, shape in enumerate(found):
                     strand = strands.of((number, zone.strand_id), zone.strand_id)
@@ -225,7 +225,7 @@ def slice_dataset(
                 piece = piece_of(index, number, cut)
                 if piece is not None:
                     members.append(
-                        Member(ds.zones[index], piece, index, scales[id(piece)])
+                        Member(ds.zones[index], piece, index, roundings[id(piece)])
                     )
             if not members:
                 continue
@@ -524,8 +524,8 @@ def _add_new(
     if len(near):
         wa, wb = piece.weights[rep[near]], other.weights[used[near]]
         a, b = piece.coords[rep[near]], other.coords[used[near]]
-        scale = np.maximum(_node_scale(wa, grid), _node_scale(wb, grid))
-        same = (np.abs(a - b) <= _JOIN * _EPS * scale).all(axis=1)
+        bound = np.maximum(_node_rounding(wa, grid), _node_rounding(wb, grid))
+        same = (np.abs(a - b) <= bound).all(axis=1)
         same &= _shared_node(wa, wb)
         rep[near[~same]] = -1
     new = rep < 0
@@ -546,9 +546,25 @@ def _node_scale(weights: Any, grid: Sequence[Any]) -> FloatArray:
     rows = np.repeat(np.arange(weights.shape[0]), np.diff(weights.indptr))
     scale = np.zeros((weights.shape[0], len(grid)))
     for axis, g in enumerate(grid):
-        values = np.abs(np.asarray(g, dtype=np.float64)[weights.indices])
+        values = np.abs(np.asarray(g)[weights.indices]).astype(np.float64)
         np.maximum.at(scale[:, axis], rows, values)
     return scale
+
+
+def _node_rounding(weights: Any, grid: Sequence[Any]) -> FloatArray:
+    """Return how far each coordinate of each point may be off by rounding.
+
+    That is the rounding of float64 arithmetic, and a few roundings of the
+    stored coordinates, at the largest magnitude of the nodes of the point: two
+    zones storing one face in float32 may differ there by a rounding or two.
+    """
+    stored = np.array([
+        _cut._ROUNDINGS * float(np.finfo(g.dtype).eps)
+        if np.issubdtype(np.asarray(g).dtype, np.floating)
+        else 0.0
+        for g in grid
+    ])
+    return _node_scale(weights, grid) * (_JOIN * _EPS + stored)
 
 
 def _shared_node(a: Any, b: Any) -> npt.NDArray[np.bool_]:
@@ -678,7 +694,8 @@ def _join(members: Sequence[Member], coords: FloatArray, tolerance: float) -> In
     """Return for each point the first point of another member at its place.
 
     Points of two members are at one place where every coordinate differs by
-    at most roundoff of the nodes they come from, or by *tolerance*. Points of
+    at most the rounding of the nodes they come from (:func:`_node_rounding`),
+    or by *tolerance*. Points of
     one member are apart: within a zone only shared nodes join cells. The
     test is local, so extending a slice, moving the mesh, or a zone far away
     changes nothing.
@@ -687,14 +704,15 @@ def _join(members: Sequence[Member], coords: FloatArray, tolerance: float) -> In
 
     count = len(coords)
     member = np.repeat(np.arange(len(members)), [m.piece.num_points for m in members])
-    scale = np.concatenate([
-        m.scale if m.scale is not None else np.abs(m.piece.coords) for m in members
+    rounding = np.concatenate([
+        m.rounding if m.rounding is not None else _JOIN * _EPS * np.abs(m.piece.coords)
+        for m in members
     ])
-    radius = np.maximum(_JOIN * _EPS * scale.max(axis=0), tolerance)
+    radius = np.maximum(rounding.max(axis=0), tolerance)
     radius[radius == 0.0] = 1.0  # every coordinate on that axis is 0 exactly
     pairs = KDTree(coords / radius).query_pairs(1.0, p=np.inf, output_type="ndarray")
     a, b = pairs[:, 0], pairs[:, 1]
-    bound = np.maximum(_JOIN * _EPS * np.maximum(scale[a], scale[b]), tolerance)
+    bound = np.maximum(np.maximum(rounding[a], rounding[b]), tolerance)
     same = (np.abs(coords[a] - coords[b]) <= bound).all(axis=1)
     same &= member[a] != member[b]
     labels = _cut._components(a[same], b[same], count)

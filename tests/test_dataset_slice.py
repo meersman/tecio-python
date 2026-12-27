@@ -937,6 +937,16 @@ class TestInterfaces:
         }
         assert regions == {0.0: 2, 1e-6: 3}
 
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_gap_stored(self, dtype: type) -> None:
+        """A gap of 1e-6 stays in a float32 grid too, 8 of its roundings at x = 1."""
+        ds = self._blocks(1e-6)
+        for zone in ds.zones:
+            for n in "xyz":
+                zone[n] = np.asarray(zone[n]).astype(dtype)
+        assert len(ds.slice_line((0.2, 0.5, 0.5), (1.8, 0.5, 0.5)).zones) == 2
+        assert len(ds.slice(y=0.5, group="region").zones) == 3
+
     def test_tolerance(self) -> None:
         """Faces meeting only approximately join within *tolerance*."""
         ds = self._blocks(1e-10)
@@ -947,6 +957,41 @@ class TestInterfaces:
         ]
         assert len(ds.slice(y=0.5, group="region", tolerance=1e-9).zones) == 2
         assert len(ds.slice_line(*line, group="zone", tolerance=1e-9).zones) == 2
+
+    @pytest.mark.parametrize("x0", [0.0, 1e3])
+    @pytest.mark.parametrize(
+        ("dtype", "ulps", "pieces"),
+        [
+            (np.float32, 1, 1),
+            (np.float32, -2, 1),
+            (np.float32, 4, 1),
+            (np.float32, 16, 2),
+            (np.float64, 4, 1),
+            (np.float64, 16, 1),
+            (np.float64, 64, 2),
+        ],
+    )
+    def test_stored_rounding(
+        self, dtype: type, ulps: int, pieces: int, x0: float
+    ) -> None:
+        """Faces stored a few roundings apart join, in float32 and float64.
+
+        The face of B at x = 1 is moved by *ulps* roundings of its type.
+        """
+        ds = Dataset()
+        for b, start in enumerate((x0, x0 + 1.0)):
+            i, j, k = np.meshgrid(*(np.linspace(0.0, 1.0, 3),) * 3, indexing="ij")
+            x = (i + start).astype(dtype)
+            if b:
+                way = np.array(np.inf if ulps > 0 else -np.inf, dtype=dtype)
+                for _ in range(abs(ulps)):
+                    x[0] = np.nextafter(x[0], way)
+            data = {"x": x, "y": j.astype(dtype), "z": k.astype(dtype)}
+            ds.create_ordered_zone(data=data)
+        ds.set_grid("x", "y", "z")
+        line = ds.slice_line((x0 + 0.2, 0.5, 0.5), (x0 + 1.8, 0.5, 0.5))
+        assert len(line.zones) == pieces
+        assert len(ds.slice(y=0.5, group="region").zones) == pieces
 
     @pytest.mark.parametrize("tolerance", [-1.0, np.nan, np.inf])
     def test_tolerance_errors(self, tolerance: float) -> None:
