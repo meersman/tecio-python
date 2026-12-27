@@ -37,10 +37,11 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import numpy.typing as npt
+from scipy import sparse
 
 from . import _cut
 from ._constants import ValueLocation, ZoneType
-from ._cut import IntArray, Piece, Source
+from ._cut import FloatArray, IntArray, Piece, Source
 from ._nondim import NondimState, get_state, set_state
 
 if TYPE_CHECKING:
@@ -342,21 +343,33 @@ def _cut_all(src: Source, cut: Cut, ordered: bool) -> Piece | None:
 
     A zone or piece lying in a plane already meets it: it stays as it is for the
     next plane, so a line on a surface is the surface cut by the other plane.
+    A line along an edge of a volume can have a plane that only touches the
+    volume there, as along the edge of a box turned 45 degrees about it: the
+    other plane, or the planes halfway between them, which hold the same line,
+    cut it first. Where the first plane cuts some cells of a zone and only
+    touches others along the line, apart from them, those pieces are added from
+    the other planes.
 
     Returns:
         The piece left, ``None`` if a plane misses the zone, or the zone lies in
         every plane.
     """
-    piece: Piece | None = None
-    for normal, offset in cut.planes:
-        if piece is None:
-            found = _cut.cut_source(src, normal, offset, ordered)
-        else:
-            found = _cut.cut_piece(piece, normal, offset)
-        if found is None:
-            return None
-        if not isinstance(found, _cut.Within):
-            piece = found
+    planes = list(cut.planes)
+    found = _cut_planes(src, planes, ordered)
+    if isinstance(found, _cut.Touch) and len(planes) == 2:
+        for other in _other_planes(planes):
+            found = _cut_planes(src, other, ordered)
+            if not isinstance(found, _cut.Touch):
+                break
+    piece = None if found is None or isinstance(found, _cut.Touch) else found
+    piece = _clip(piece, cut)
+    if len(planes) == 2 and cut.clip and cut.direction is not None:
+        piece = _touched(src, cut, ordered, piece)
+    return piece
+
+
+def _clip(piece: Piece | None, cut: Cut) -> Piece | None:
+    """Return the part of *piece* on the positive side of the clip planes of *cut*."""
     for normal, offset in cut.clip:
         if piece is None:
             return None
@@ -364,6 +377,206 @@ def _cut_all(src: Source, cut: Cut, ordered: bool) -> Piece | None:
             piece = _cut.clip_points(piece, normal, offset)
         else:
             piece = _cut.clip_lines(piece, normal, offset)
+    return piece
+
+
+def _other_planes(
+    planes: Sequence[tuple[Any, float]],
+) -> list[list[tuple[Any, float]]]:
+    """Return other pairs of planes holding the line of two: swapped, and halfway."""
+    (n1, o1), (n2, o2) = planes
+    half = np.sqrt(0.5)
+    a, b = np.asarray(n1, dtype=np.float64), np.asarray(n2, dtype=np.float64)
+    plus = (tuple(half * (a + b)), half * (o1 + o2))
+    minus = (tuple(half * (a - b)), half * (o1 - o2))
+    return [[planes[1], planes[0]], [plus, minus], [minus, plus]]
+
+
+def _touched(src: Source, cut: Cut, ordered: bool, piece: Piece | None) -> Piece | None:
+    """Add the pieces of a line in cells its first plane only touches.
+
+    A zone can hold a line along an edge of some of its cells, as of a box
+    turned about the line, where the first plane only touches them, while it
+    cuts other cells, apart from them. A stretch of the line between two nodes
+    on it, within its ends, in no piece of it shows such cells, whether the
+    nodes are within the ends or past them: the line is cut there by other
+    planes through it, and the pieces of them not in *piece* added. Only where
+    there are such stretches.
+
+    Returns:
+        *piece* with the pieces added.
+    """
+    ((n1, o1), (n2, o2)), (clip, start) = cut.planes, cut.clip[0]
+    f = src.plane(n1, o1)
+    idx = np.flatnonzero(np.abs(f) <= _cut._on_plane(src.arithmetic, n1, o1))
+    if not len(idx):
+        return piece
+    # The other plane and the distance along the line at those nodes only
+    xyz = [np.asarray(g[idx], dtype=np.float64) for g in src.grid]
+    f2 = sum((c * v for c, v in zip(n2, xyz, strict=True)), np.full(len(idx), o2))
+    on = np.abs(f2) <= _cut._on_plane(src.arithmetic, n2, o2)
+    if not on.any():
+        return piece
+    t = sum(
+        (c * v[on] for c, v in zip(clip, xyz, strict=True)), np.full(on.sum(), start)
+    )
+    length = cut.clip[1][1] + start  # end . unit - start . unit
+    tol = 64 * float(np.finfo(np.float64).eps) * (abs(start) + abs(length) + 1.0)
+    # The middle of each stretch between nodes next along the line, within its
+    # ends: an edge of a cell the line runs along may be there
+    t = np.unique(t)
+    lo, hi = np.maximum(t[:-1], 0.0), np.minimum(t[1:], length)
+    t = 0.5 * (lo + hi)[hi - lo > tol]
+    for other in _other_planes(cut.planes):
+        missing = ~_covered(t, piece, clip, start, tol)
+        if not missing.any():
+            break
+        t = t[missing]
+        found = _cut_planes(src, other, ordered)
+        if found is None or isinstance(found, _cut.Touch):
+            continue
+        piece = _add_new(piece, _clip(found, cut), clip, start, tol, src.grid)
+    return piece
+
+
+def _intervals(
+    piece: Piece, clip: Sequence[float], start: float
+) -> tuple[FloatArray, FloatArray, IntArray, IntArray]:
+    """Return where each segment of a line piece starts and ends along the line.
+
+    Returns:
+        The lower and upper distances, and the segments and their cells.
+    """
+    segments = np.concatenate([c for c, _ in piece.fe_cells()])
+    owners = np.concatenate([o for _, o in piece.fe_cells()])
+    t = piece.coords @ np.asarray(clip, dtype=np.float64) + start
+    lo, hi = t[segments].min(axis=1), t[segments].max(axis=1)
+    return lo, hi, segments, owners
+
+
+def _covered(
+    t: FloatArray, piece: Piece | None, clip: Sequence[float], start: float, tol: float
+) -> npt.NDArray[np.bool_]:
+    """Return which distances *t* along the line are within a segment of *piece*."""
+    if piece is None or not len(t):
+        return np.zeros(len(t), dtype=bool)
+    lo, hi, _, _ = _intervals(piece, clip, start)
+    order = np.argsort(lo)
+    lo, top = lo[order], np.maximum.accumulate(hi[order])
+    k = np.searchsorted(lo, t + tol, side="right") - 1
+    return (k >= 0) & (top[np.maximum(k, 0)] >= t - tol)
+
+
+def _add_new(
+    piece: Piece | None,
+    other: Piece | None,
+    clip: Sequence[float],
+    start: float,
+    tol: float,
+    grid: Sequence[Any],
+) -> Piece | None:
+    """Return *piece* with the segments of *other* along the line it has not.
+
+    *tol* along the line finds the stretches *piece* misses. A point of *other*
+    is an end of a segment of *piece* only if it is the end nearest along the
+    line and every coordinate of the two differs by roundoff of the nodes of
+    *grid* they come from, so a gap stays a gap however far the mesh is
+    moved. Points elsewhere in *piece* play no part.
+    """
+    if other is None:
+        return piece
+    lo, hi, segments, owners = _intervals(other, clip, start)
+    keep = (hi - lo > tol) & ~_covered(0.5 * (lo + hi), piece, clip, start, tol)
+    if not keep.any():
+        return piece
+    segments, owners = segments[keep], owners[keep]
+    used, local = np.unique(segments, return_inverse=True)
+    local = local.reshape(segments.shape)
+    if piece is None:
+        return Piece(
+            sparse.csr_array(other.weights[used]),
+            other.coords[used],
+            1,
+            [(local, owners)],
+            precision=other.precision,
+        )
+    count = piece.num_points
+    rep = _at_ends(piece, other.coords[used], clip, start)
+    near = np.flatnonzero(rep >= 0)
+    if len(near):
+        a, b = piece.coords[rep[near]], other.coords[used[near]]
+        scale = np.maximum(
+            _node_scale(piece.weights[rep[near]], grid),
+            _node_scale(other.weights[used[near]], grid),
+        )
+        same = (np.abs(a - b) <= _JOIN * _EPS * scale).all(axis=1)
+        rep[near[~same]] = -1
+    new = rep < 0
+    index = np.where(new, count + np.cumsum(new) - 1, rep)
+    cells = [*piece.fe_cells(), (index[local], owners)]
+    weights = sparse.csr_array(sparse.vstack([piece.weights, other.weights[used[new]]]))
+    coords = np.vstack([piece.coords, other.coords[used[new]]])
+    return Piece(weights, coords, 1, cells, precision=piece.precision)
+
+
+_EPS = float(np.finfo(np.float64).eps)
+_JOIN = 16.0  # roundings of a node coordinate two points at one place may differ by
+
+
+def _node_scale(weights: Any, grid: Sequence[Any]) -> FloatArray:
+    """Return the largest magnitude of each coordinate of the nodes of each point."""
+    weights = sparse.csr_array(weights)
+    rows = np.repeat(np.arange(weights.shape[0]), np.diff(weights.indptr))
+    scale = np.zeros((weights.shape[0], len(grid)))
+    for axis, g in enumerate(grid):
+        values = np.abs(np.asarray(g, dtype=np.float64)[weights.indices])
+        np.maximum.at(scale[:, axis], rows, values)
+    return scale
+
+
+def _at_ends(
+    piece: Piece, coords: FloatArray, clip: Sequence[float], start: float
+) -> IntArray:
+    """Return for each point the end of a segment of *piece* nearest along the line.
+
+    -1 where *piece* has no segment.
+    """
+    _, _, segments, _ = _intervals(piece, clip, start)
+    ends = np.unique(segments)
+    if not len(ends):
+        return np.full(len(coords), -1, dtype=np.int64)
+    unit = np.asarray(clip, dtype=np.float64)
+    t_ends = piece.coords[ends] @ unit + start
+    order = np.argsort(t_ends)
+    ends, t_ends = ends[order], t_ends[order]
+    t = coords @ unit + start
+    k = np.searchsorted(t_ends, t)
+    below, above = np.maximum(k - 1, 0), np.minimum(k, len(ends) - 1)
+    nearest = np.where(t - t_ends[below] <= t_ends[above] - t, below, above)
+    return ends[nearest].astype(np.int64)
+
+
+def _cut_planes(
+    src: Source, planes: Sequence[tuple[Any, float]], ordered: bool
+) -> Piece | _cut.Touch | None:
+    """Cut a zone by *planes* in turn.
+
+    Returns:
+        The piece, ``None`` if a plane misses the zone or it lies in every plane,
+        or :data:`~tecio._cut.TOUCH` if the first plane only touches the zone.
+    """
+    piece: Piece | None = None
+    for normal, offset in planes:
+        if piece is None:
+            found = _cut.cut_source(src, normal, offset, ordered)
+            if isinstance(found, _cut.Touch):
+                return found
+        else:
+            found = _cut.cut_piece(piece, normal, offset)
+        if found is None:
+            return None
+        if not isinstance(found, _cut.Within):
+            piece = found
     return piece
 
 

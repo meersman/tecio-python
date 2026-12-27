@@ -19,8 +19,14 @@ A line leaves a cell through the first face past where it came in. A line throug
 node or along an edge can touch a cell at one point only; it then goes on in a cell
 around the nodes of that point that holds a piece of the line after it. A node on a
 plane counts as on its positive side, as for slices, so a line along a face goes
-through the cells on the negative side of its first plane; on the boundary, where
-that side has no cell, the sides of its planes are turned.
+through the cells on the negative side of its first plane. On the boundary, where
+that side has no cell, as past a step in a wall, the sides of its planes are
+turned, and turned back where that side has a cell again: the cells
+``slice_line`` takes. A first plane that only touches the cells at a line's
+start, as along the edge of a box turned 45 degrees about it, gives way to other
+planes through the line; so does one that only touches a zone ahead, where the
+line passes through a node of its boundary. A node within the rounding of
+float64 of a plane is on it.
 
 Neighbors come from the index in ordered zones and from one pass over the faces of
 other zones, once per grid and call.
@@ -57,6 +63,9 @@ OUTSIDE = "outside"  # no cell holds its start
 # The sides of the planes a line along the boundary tries after its own, by the
 # number of planes: its plane turned in a 2-D grid, either or both in 3-D
 _TURNS = {1: ([-1.0],), 2: ([-1.0, 1.0], [1.0, -1.0], [-1.0, -1.0])}
+# Other planes through a line, for a 3-D line whose first plane only touches the
+# cells at its start, as along an edge of a box turned 45 degrees about it
+_ROTATIONS = ("swap", "half", "half swap")
 
 _QUAD_EDGES = ((0, 1), (1, 2), (2, 3), (3, 0))
 # The face across each face of an ordered cell, and the index it steps along
@@ -67,6 +76,10 @@ _ORDERED_STEP = {
 _ORDERED_OPPOSITE = {3: (1, 0, 4, 5, 2, 3), 2: (2, 3, 0, 1)}
 _HOPS = 64  # cells tried around a node or edge before a line is given up
 _OUTSIDE = 1e-3  # how far, for the size of its cell, a start may be outside it
+# Roundings of a coordinate a point may be off a plane and be on it, as for slices
+_ROUNDINGS_EPS = 4.0 * float(np.finfo(np.float64).eps)
+# A piece of a line shorter than this, for its length and coordinates, is a point
+_SPAN = 1e3 * 16 * float(np.finfo(np.float64).eps)
 # Roundings of float64 a distance along a line may be off by
 _ROUNDING = 16 * float(np.finfo(np.float64).eps)
 
@@ -426,12 +439,35 @@ class _Lines:
     length: FloatArray  # (m,)
     normals: FloatArray  # (m, planes, d)
     offsets: FloatArray  # (m, planes)
+    # The planes as made, which a line along a face goes back to where it can
+    base_normals: FloatArray = field(default_factory=lambda: np.zeros((0, 0, 0)))
+    base_offsets: FloatArray = field(default_factory=lambda: np.zeros((0, 0)))
+
+    def __post_init__(self) -> None:
+        if self.base_normals.shape != self.normals.shape:
+            self.base_normals = self.normals.copy()
+            self.base_offsets = self.offsets.copy()
+
+    def turned(self, rows: IntArray) -> BoolArray:
+        """Return which lines of *rows* have planes other than as made."""
+        return (self.normals[rows] != self.base_normals[rows]).any(axis=(1, 2))
 
     def turn(self, rows: IntArray, turn: Sequence[float]) -> None:
         """Turn the sides of the planes of lines *rows*: ``-1`` turns a plane."""
         sign = np.asarray(turn, dtype=np.float64)
         self.normals[rows] *= sign[None, :, None]
         self.offsets[rows] *= sign[None, :]
+
+    def rotate(self, kind: str) -> None:
+        """Make every line's two planes others through it.
+
+        ``"swap"`` takes the second first, ``"half"`` and ``"half swap"`` the planes
+        halfway between them, the sum first or second.
+        """
+        self.normals, self.offsets = _rotated(self.normals, self.offsets, kind)
+        # The planes the line is made with, as ``slice_line`` keeps them
+        self.base_normals = self.normals.copy()
+        self.base_offsets = self.offsets.copy()
 
     def take(self, rows: IntArray) -> _Lines:
         return _Lines(
@@ -440,7 +476,31 @@ class _Lines:
             self.length[rows],
             self.normals[rows],
             self.offsets[rows],
+            self.base_normals[rows],
+            self.base_offsets[rows],
         )
+
+
+def _rotated(
+    normals: FloatArray, offsets: FloatArray, kind: str
+) -> tuple[FloatArray, FloatArray]:
+    """Return two planes through each line other than *normals* and *offsets*.
+
+    ``"swap"`` takes the second first, ``"half"`` and ``"half swap"`` the planes
+    halfway between them, the sum first or second.
+    """
+    n1, n2 = normals[:, 0], normals[:, 1]
+    o1, o2 = offsets[:, 0], offsets[:, 1]
+    if kind == "swap":
+        pairs = ((n2, o2), (n1, o1))
+    else:
+        h = np.sqrt(0.5)
+        plus, minus = (h * (n1 + n2), h * (o1 + o2)), (h * (n1 - n2), h * (o1 - o2))
+        pairs = (plus, minus) if kind == "half" else (minus, plus)
+    return (
+        np.stack([pairs[0][0], pairs[1][0]], axis=1),
+        np.stack([pairs[0][1], pairs[1][1]], axis=1),
+    )
 
 
 def _lines(starts: FloatArray, ends: FloatArray) -> _Lines:
@@ -505,9 +565,13 @@ def crossings(
     x = mesh.xyz(rings)  # (r, faces, ring, d)
     n1 = lines.normals[which, 0]
     # The sides of the first plane as slice_line takes them, the same at a node
-    # from every cell; the points from the line's start, so that their rounding
-    # is of their distance from it, not of the size of the coordinates
+    # from every cell, a node within the rounding of its coordinates on it; the
+    # points from the line's start, so that their rounding is of their distance
+    # from it, not of the size of the coordinates
     f1 = np.einsum("rfkd,rd->rfk", x, n1) + lines.offsets[which, 0][:, None, None]
+    near = np.abs(f1) <= _on_planes(mesh, lines, which, 0)[:, None, None]
+    if near.any():
+        f1[near] = 0.0
     pos1 = f1 >= 0.0
     x -= lines.start[which][:, None, None, :]
     if mesh.dimension == 2:
@@ -520,7 +584,14 @@ def crossings(
         weights = np.column_stack([1 - w, w])
     else:
         r, fc, nodes, weights, p = _face_pieces(
-            rings, x, f1, pos1, lines, which, along=mesh.poly
+            rings,
+            x,
+            f1,
+            pos1,
+            lines,
+            which,
+            along=mesh.poly,
+            on2=_on_planes(mesh, lines, which, 1),
         )
     t = np.einsum("kd,kd->k", p, lines.unit[which[r]])
     # The same point from the cells on either side of the face differs by the
@@ -529,7 +600,24 @@ def crossings(
     return _Crossings(r, fc, t, nodes, weights, _ROUNDING * (scale + np.abs(t)))
 
 
-def _face_pieces(rings, x, f1, pos1, lines: _Lines, which: IntArray, *, along: bool):
+def _on_planes(mesh: Mesh, lines: _Lines, which: IntArray, plane: int) -> FloatArray:
+    """Return how far from plane *plane* of each line a point is on it.
+
+    By the rounding of float64 arithmetic on the zone's coordinates along the
+    normal, and on the plane's offset, as :func:`tecio._cut.snap` takes it for
+    ``slice_line``.
+    """
+    normals = lines.normals[which, plane]
+    scale = np.linalg.norm(normals, axis=1)
+    return (
+        np.abs(normals) @ mesh.src.arithmetic
+        + _ROUNDINGS_EPS * np.abs(lines.offsets[which, plane])
+    ) / np.where(scale > 0, scale, 1.0)
+
+
+def _face_pieces(
+    rings, x, f1, pos1, lines: _Lines, which: IntArray, *, along: bool, on2: FloatArray
+):
     """Cut faces by the first plane, and the pieces by the second.
 
     A face crossed twice gives one piece. A face crossed more often gives a piece
@@ -569,6 +657,9 @@ def _face_pieces(rings, x, f1, pos1, lines: _Lines, which: IntArray, *, along: b
         rows, ia, ib = pairs
         f2a = np.einsum("kd,kd->k", xe[rows, ia], n2[r[rows]])
         f2b = np.einsum("kd,kd->k", xe[rows, ib], n2[r[rows]])
+        near = on2[r[rows]]
+        f2a[np.abs(f2a) <= near] = 0.0
+        f2b[np.abs(f2b) <= near] = 0.0
         cut = (f2a >= 0.0) != (f2b >= 0.0)
         if not cut.any():
             continue
@@ -892,43 +983,114 @@ def walk(
 
     A line along a face takes the cells on the negative side of its planes. On the
     boundary of the zones, where that side has no cell, it is followed again with
-    the sides of its planes turned, through the cells on the other side.
+    the sides of its planes turned, through the cells on the other side; in 3-D
+    then with other planes through it, for a first plane that only touches the
+    cells at its start.
 
     Returns:
         The points, the status of each line, and the zone and cell it ended in.
     """
-    trace, status, zone, cell, located = _walk(meshes, lines, zones, cells)
-    for turn in _TURNS[lines.normals.shape[1]]:
-        rows = np.flatnonzero((status == OUTSIDE) & located)
+    trace, status, zone, cell, first = _walk(meshes, lines, zones, cells)
+    located = first[1] >= 0
+    planes = lines.normals.shape[1]
+    turns: list[list[float] | None] = list(_TURNS[planes])
+    variants = [(None, turn) for turn in turns]
+    if planes == 2:
+        variants += [(r, t) for r in _ROTATIONS for t in [None, *turns]]
+    touching: BoolArray | None = None
+    for rotation, turn in variants:
+        if rotation is not None and touching is None:
+            # Other planes only for a first plane that touches the start's cell
+            # without crossing it, as along the edge of a box turned about it
+            touching = _touching(meshes, lines, *first)
+        rows = np.flatnonzero(
+            (status == OUTSIDE) & (located if rotation is None else touching)
+        )
         if not len(rows):
+            if rotation is None:
+                continue
             break
         turned = lines.take(rows)
-        turned.turn(np.arange(len(rows)), turn)
+        if rotation is not None:
+            turned.rotate(rotation)
+        if turn is not None:
+            turned.turn(np.arange(len(rows)), turn)
         again, status_of, zone_of, cell_of, _ = _walk(
             meshes,
             turned,
             None if zones is None else zones[rows],
             None if cells is None else np.asarray(cells)[rows],
         )
-        offset = trace.size
+        # Only a piece of the line, not a point of it by rounding, counts
+        real = _real(again, turned)
+        new_index = np.full(again.size, -1, dtype=np.int64)
+        at = 0
         for k, line in enumerate(again.line):
-            trace.add(
-                rows[line],
-                again.t[k],
-                again.zone[k],
-                again.cell[k],
-                again.nodes[k],
-                again.weights[k],
+            keep = real[line]
+            new_index[at : at + len(line)][keep] = trace.size + np.arange(
+                int(keep.sum())
             )
+            at += len(line)
+            if keep.any():
+                trace.add(
+                    rows[line[keep]],
+                    again.t[k][keep],
+                    again.zone[k][keep],
+                    again.cell[k][keep],
+                    again.nodes[k][keep],
+                    again.weights[k][keep],
+                )
         for k, point in enumerate(again.other):
-            trace.add_other(
-                point + offset,
-                again.other_zone[k],
-                again.other_nodes[k],
-                again.other_weights[k],
-            )
-        status[rows], zone[rows], cell[rows] = status_of, zone_of, cell_of
+            keep = new_index[point] >= 0
+            if keep.any():
+                trace.add_other(
+                    new_index[point[keep]],
+                    again.other_zone[k][keep],
+                    again.other_nodes[k][keep],
+                    again.other_weights[k][keep],
+                )
+        took = rows[real]
+        status[took], zone[took], cell[took] = (
+            status_of[real],
+            zone_of[real],
+            cell_of[real],
+        )
     return trace, status, zone, cell
+
+
+def _real(trace: _Trace, lines: _Lines) -> BoolArray:
+    """Return which lines have points apart by more than rounding along them."""
+    count = len(lines.length)
+    if not trace.line:
+        return np.zeros(count, dtype=bool)
+    line, t = np.concatenate(trace.line), np.concatenate(trace.t)
+    low, high = np.full(count, np.inf), np.full(count, -np.inf)
+    np.minimum.at(low, line, t)
+    np.maximum.at(high, line, t)
+    size = lines.length + np.abs(lines.start).max(axis=1)
+    return high - low > _SPAN * size
+
+
+def _touching(
+    meshes: list[Mesh], lines: _Lines, zone: IntArray, cell: IntArray
+) -> BoolArray:
+    """Return which lines' first plane meets the cell of their start, not crossing it.
+
+    No node of the cell is on the far side of the plane, and one is on it.
+    """
+    out = np.zeros(len(cell), dtype=bool)
+    for z, mesh in enumerate(meshes):
+        rows = np.flatnonzero((zone == z) & (cell >= 0))
+        if not len(rows):
+            continue
+        x = mesh.xyz(mesh.cell_nodes(cell[rows]))  # (r, k, d)
+        f = np.einsum("rkd,rd->rk", x, lines.normals[rows, 0])
+        f += lines.offsets[rows, 0][:, None]
+        f = np.where(np.abs(f) <= _on_planes(mesh, lines, rows, 0)[:, None], 0.0, f)
+        out[rows] = (f == 0.0).any(axis=1) & (
+            (f >= 0.0).all(axis=1) | (f <= 0.0).all(axis=1)
+        )
+    return out
 
 
 def _walk(
@@ -936,16 +1098,16 @@ def _walk(
     lines: _Lines,
     zones: IntArray | None,
     cells: IntArray | None,
-) -> tuple[_Trace, StrArray, IntArray, IntArray, BoolArray]:
+) -> tuple[_Trace, StrArray, IntArray, IntArray, tuple[IntArray, IntArray]]:
     """Follow every line by the sides of its planes as they are.
 
     Returns:
         The points, the status of each line, the zone and cell it ended in, and
-        whether a zone holds its start.
+        the zone and cell holding its start, -1 for none.
     """
     count = len(lines.length)
     zone, cell = _first_cells(meshes, lines, zones, cells)
-    located = cell >= 0
+    first = zone.copy(), cell.copy()
     state = _State(
         zone=zone,
         cell=cell,
@@ -1000,7 +1162,7 @@ def _walk(
         rows = np.flatnonzero(state.pending)
         if len(rows):
             _reenter(meshes, lines, state, trace, rows)
-    return trace, state.status, state.zone, state.cell, located
+    return trace, state.status, state.zone, state.cell, first
 
 
 def _start(
@@ -1206,11 +1368,42 @@ def _advance(
         state.nodes[mine[e]], state.weights[mine[e]] = exit_nodes[e], exit_weights[e]
         state.hops[mine[e]] = 0
     state.t[rows] = t_exit[i]
+    back = _back(mesh, lines, state, rows)
+    if back.any():
+        i, rows = i[~back], rows[~back]
+        if not len(i):
+            return
     other, face = mesh.neighbors(cells[i], c.face[nxt[i]])
     off = other < 0
     state.cell[rows] = np.where(off, cells[i], other)
     state.face[rows] = np.where(off, c.face[nxt[i]], face)
     _leave(state, rows[off])
+
+
+def _back(mesh: Mesh, lines: _Lines, state: _State, rows: IntArray) -> BoolArray:
+    """Take lines with turned planes back to their planes as made, where they can.
+
+    A line along a face whose side ended went on with its planes turned; where
+    a cell on its own side holds a piece of it again, from the point it left
+    its cell by, it goes on there, so it takes the cells ``slice_line`` takes.
+
+    Returns:
+        Which lines of *rows* went back, in a cell around the point.
+    """
+    out = np.zeros(len(rows), dtype=bool)
+    turned = np.flatnonzero(lines.turned(rows))
+    if not len(turned):
+        return out
+    which = rows[turned]
+    normals, offsets = lines.normals[which].copy(), lines.offsets[which].copy()
+    lines.normals[which] = lines.base_normals[which]
+    lines.offsets[which] = lines.base_offsets[which]
+    found = _around(mesh, lines, state, which, state.t[which])
+    ok = found >= 0
+    lines.normals[which[~ok]], lines.offsets[which[~ok]] = normals[~ok], offsets[~ok]
+    state.cell[which[ok]], state.face[which[ok]] = found[ok], -1
+    out[turned[ok]] = True
+    return out
 
 
 def _leave(state: _State, rows: IntArray) -> None:
@@ -1233,9 +1426,39 @@ def _reenter(
 
     A line along the boundary of a zone ahead, where the sides of its planes have
     no cell, comes in with them turned when that is sooner, and keeps them turned.
+    A line with turned planes comes in with its planes as made unless turned it
+    comes in sooner.
     """
     state.pending[rows] = False
-    best, zone, cell, face, nodes, weights, slack = _ahead(meshes, lines, state, rows)
+    touched = np.zeros(len(rows), dtype=bool)
+    # Lines with turned planes come into the next zone with their planes as
+    # made, on the side ``slice_line`` takes, unless turned they come in sooner
+    which = np.flatnonzero(lines.turned(rows))
+    kept = lines.normals[rows[which]].copy(), lines.offsets[rows[which]].copy()
+    lines.normals[rows[which]] = lines.base_normals[rows[which]]
+    lines.offsets[rows[which]] = lines.base_offsets[rows[which]]
+    ahead = _ahead(meshes, lines, state, rows, touched)
+    best, zone, cell, face, nodes, weights, slack = ahead
+    if len(which):
+        base = lines.normals[rows[which]].copy(), lines.offsets[rows[which]].copy()
+        lines.normals[rows[which]], lines.offsets[rows[which]] = kept
+        found = _ahead(meshes, lines, state, rows[which])
+        sooner = found[0] < best[which]
+        for whole, part in zip(ahead, found, strict=True):
+            whole[which[sooner]] = part[sooner]
+        late = rows[which[~sooner]]
+        lines.normals[late], lines.offsets[late] = base[0][~sooner], base[1][~sooner]
+    # No zone goes on at the point: a cell of the zone left may, on the other
+    # side of the line, as past a step in a wall the line goes along
+    on = _turn_around(meshes, lines, state, rows[best > state.t[rows] + slack])
+    if len(on):
+        keep = ~np.isin(rows, on)
+        rows, touched = rows[keep], touched[keep]
+        best, zone, cell, face, nodes, weights, slack = (
+            a[keep] for a in (best, zone, cell, face, nodes, weights, slack)
+        )
+        if not len(rows):
+            return
     # No zone ahead, or one past a gap: a zone along whose boundary the line goes
     # may be nearer with the sides of its planes turned. Every turn is tried from
     # the sides as they are, and the nearest kept
@@ -1254,6 +1477,29 @@ def _reenter(
         chosen[lost[ok]] = k
     for k, turn in enumerate(turns):
         lines.turn(rows[chosen == k], turn)
+    # Still no zone ahead, or one past a gap: in 3-D a zone ahead may meet the
+    # line where its planes only touch it, as along the edge of a box turned
+    # about the line; other planes through the line may find it sooner
+    lost = np.flatnonzero((best > state.t[rows] + slack) & touched)
+    if len(lost) and lines.normals.shape[1] == 2:
+        r = rows[lost]
+        own = lines.normals[r].copy(), lines.offsets[r].copy()
+        planes = own
+        for kind, turn in ((k, t) for k in _ROTATIONS for t in [None, *turns]):
+            lines.normals[r], lines.offsets[r] = _rotated(*own, kind)
+            if turn is not None:
+                lines.turn(r, turn)
+            found = _ahead(meshes, lines, state, r)
+            ok = found[0] < best[lost]
+            for whole, part in zip(
+                (best, zone, cell, face, nodes, weights, slack), found, strict=True
+            ):
+                whole[lost[ok]] = part[ok]
+            planes = (
+                np.where(ok[:, None, None], lines.normals[r], planes[0]),
+                np.where(ok[:, None], lines.offsets[r], planes[1]),
+            )
+        lines.normals[r], lines.offsets[r] = planes
     found = zone >= 0
     gone = rows[~found]
     state.status[gone] = LEFT
@@ -1286,10 +1532,59 @@ def _reenter(
     state.active[go] = True
 
 
-def _ahead(
+def _turn_around(
     meshes: list[Mesh], lines: _Lines, state: _State, rows: IntArray
+) -> IntArray:
+    """Go on, with the sides of their planes turned, in a cell around the point.
+
+    A line along a face whose side ends, as at a step of a wall, goes on in a
+    cell of the same zone on the other side of it, around the point where it
+    left: one that holds a piece of it from there, not only the point. Each
+    turn is tried from the sides the line has; the first that goes on is kept.
+
+    Returns:
+        The lines of *rows* that go on.
+    """
+    if not len(rows):
+        return rows
+    found = np.full(len(rows), -1, dtype=np.int64)
+    chosen = np.full(len(rows), -1, dtype=np.int64)
+    turns = _TURNS[lines.normals.shape[1]]
+    for k, turn in enumerate(turns):
+        open_ = np.flatnonzero(found < 0)
+        if not len(open_):
+            break
+        lines.turn(rows[open_], turn)
+        for z, mesh in enumerate(meshes):
+            mine = open_[state.zone[rows[open_]] == z]
+            if len(mine):
+                cell = _around(mesh, lines, state, rows[mine], state.t[rows[mine]])
+                found[mine], chosen[mine] = cell, np.where(cell >= 0, k, -1)
+        lines.turn(rows[open_], turn)  # back as they were
+    for k, turn in enumerate(turns):
+        lines.turn(rows[chosen == k], turn)
+    on = found >= 0
+    go = rows[on]
+    state.cell[go], state.face[go] = found[on], -1
+    state.hops[go] += 1
+    state.active[go] = True
+    stuck = go[state.hops[go] > _HOPS]
+    state.active[stuck] = False
+    state.status[stuck] = LEFT
+    return go
+
+
+def _ahead(
+    meshes: list[Mesh],
+    lines: _Lines,
+    state: _State,
+    rows: IntArray,
+    touched: BoolArray | None = None,
 ) -> tuple[FloatArray, IntArray, IntArray, IntArray, IntArray, FloatArray, FloatArray]:
     """Return the first boundary face ahead of each line whose cell holds it after.
+
+    *touched*, if given, is set for lines through a node of a boundary face
+    ahead of them: their planes may only touch its cell there.
 
     Returns:
         For each line: the distance of the point there, the zone, cell and face,
@@ -1312,6 +1607,8 @@ def _ahead(
             continue
         cells, faces = bound.cells[hit], bound.faces[hit]
         rings = mesh.rings(cells)[np.arange(len(hit)), faces][:, None, :]
+        if touched is not None:
+            _through(mesh, lines, state, rows, seg, rings[:, 0], touched)
         c = crossings(mesh, cells, lines, rows[seg], rings=rings)
         ahead = c.t >= state.t[rows[seg[c.row]]] - c.slack
         ahead &= c.t < best[seg[c.row]]
@@ -1338,6 +1635,34 @@ def _ahead(
         nodes[line], weights[line] = _pad8(c.nodes[k]), _pad8(c.weights[k])
         slack[line] = c.slack[k]
     return best, zone, cell, face, nodes, weights, slack
+
+
+def _through(
+    mesh: Mesh,
+    lines: _Lines,
+    state: _State,
+    rows: IntArray,
+    seg: IntArray,
+    rings: IntArray,
+    touched: BoolArray,
+) -> None:
+    """Set *touched* for lines ``rows[seg]`` through a node of *rings* ahead.
+
+    A node is on a line when it is on both its planes, within rounding.
+    """
+    which = rows[seg]
+    xyz = mesh.xyz(rings)  # (h, k, d)
+    on = np.ones(rings.shape, dtype=bool)
+    for p in range(lines.normals.shape[1]):
+        f = np.einsum("hkd,hd->hk", xyz, lines.normals[which, p])
+        f += lines.offsets[which, p][:, None]
+        on &= np.abs(f) <= _on_planes(mesh, lines, which, p)[:, None]
+    if not on.any():
+        return
+    t = np.einsum("hkd,hd->hk", xyz - lines.start[which][:, None], lines.unit[which])
+    size = lines.length[which] + np.abs(lines.start[which]).max(axis=1)
+    on &= t > (state.t[which] + _SPAN * size)[:, None]
+    touched[seg[on.any(axis=1)]] = True
 
 
 def _pad8(a: npt.NDArray[Any]) -> npt.NDArray[Any]:
