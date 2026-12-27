@@ -23,6 +23,7 @@ from __future__ import annotations
 import gc
 import sys
 import tracemalloc
+import warnings
 import weakref
 from collections.abc import Callable
 from pathlib import Path
@@ -979,19 +980,22 @@ class TestTurnedBox:
             _both(ds, end, start, x[::-1], [2.0, 1.0])
 
 
-def _three_blocks(single: bool, ordered: bool) -> Dataset:
+def _three_blocks(
+    single: bool, ordered: bool, starts: tuple[float, float, float] = (0.0, 2.0, 4.0)
+) -> Dataset:
     """Return square bricks at x = 0 to 1 and 4 to 5, a diamond at x = 2 to 3.
 
     The diamond's cross section has corners (y, z) = (0, 0), (1, 1), (0, 2),
     (-1, 1): a line along y = z = 0 runs along its lowest edge, where a plane
     z = 0 only touches it. In three zones, or one zone whose bricks share no
-    nodes; cell ``c`` is 1, 2 and 3.
+    nodes; cell ``c`` is 1, 2 and 3, node ``g`` 10, 20 and 30. The blocks
+    start at x = *starts* instead if given.
     """
     square = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
     diamond = [(0.0, 0.0), (1.0, 1.0), (0.0, 2.0), (-1.0, 1.0)]
     bricks = [
         np.array([(x, y, z) for x in (x0, x0 + 1.0) for y, z in ring])
-        for x0, ring in ((0.0, square), (2.0, diamond), (4.0, square))
+        for x0, ring in zip(starts, (square, diamond, square), strict=True)
     ]
     ds = Dataset()
     if single:
@@ -1001,6 +1005,7 @@ def _three_blocks(single: bool, ordered: bool) -> Dataset:
             data={
                 **dict(zip("xyz", xyz.T, strict=True)),
                 "f": _linear(*xyz.T),
+                "g": np.repeat([10.0, 20.0, 30.0], 8),
                 "c": np.array([1.0, 2.0, 3.0]),
             },
             node_map=np.arange(24).reshape(3, 8),
@@ -1021,6 +1026,7 @@ def _three_blocks(single: bool, ordered: bool) -> Dataset:
                     "y": y,
                     "z": z,
                     "f": _linear(x, y, z),
+                    "g": np.full(x.shape, 10.0 * (k + 1)),
                     "c": np.full((1, 1, 1), k + 1.0),
                 },
                 locations={"c": "cell"},
@@ -1092,6 +1098,52 @@ class TestTurnedBlock:
         for (got_x, got_c), (want_x, want_c) in zip(got, pieces, strict=True):
             np.testing.assert_allclose(got_x, want_x, atol=1e-12)
             assert got_c == want_c
+
+    @pytest.mark.parametrize(
+        ("single", "ordered"), [(False, True), (False, False), (True, False)]
+    )
+    @pytest.mark.parametrize("forward", [True, False])
+    @pytest.mark.parametrize("far", [4.0, 1e4, 1e6])
+    @pytest.mark.parametrize(
+        ("gap", "pieces"),
+        [
+            # A gap of 1e-6 between the first block and the diamond stays
+            (1e-6, [([0.2, 1.0], [10.0, 10.0]), ([1.000001, 1.8], [20.0, 20.0])]),
+            # Blocks meeting at x = 1 join there, the value of either
+            (0.0, [([0.2, 1.0, 1.8], [10.0, None, 20.0])]),
+        ],
+        ids=["gap", "meeting"],
+    )
+    def test_far_block(
+        self,
+        single: bool,
+        ordered: bool,
+        forward: bool,
+        far: float,
+        gap: float,
+        pieces: list[tuple[list[float], list[float | None]]],
+    ) -> None:
+        """A block the line misses, far or near, changes nothing of its pieces."""
+        ds = _three_blocks(single, ordered, (0.0, 1.0 + gap, far))
+        start, end = np.array([0.2, 0.0, 0.0]), np.array([1.8, 0.0, 0.0])
+        if not forward:
+            start, end = end, start
+            pieces = [(xs[::-1], gs[::-1]) for xs, gs in pieces[::-1]]
+        with warnings.catch_warnings():
+            # Zones meeting at x = 1 differ in g there
+            warnings.simplefilter("ignore", UserWarning)
+            zones = ds.slice_line(start, end).zones
+        got = [(np.asarray(z["x"]), np.asarray(z["g"])) for z in zones]
+        got.sort(key=lambda p: p[0][0], reverse=not forward)
+        batch = _batch(ds, [start], [end], variables=["g"])
+        assert batch.status.tolist() == ["end"]
+        got.append((batch.points[:, 0], batch.values["g"]))
+        whole = (sum((x for x, _ in pieces), []), sum((g for _, g in pieces), []))
+        assert len(got) == len(pieces) + 1
+        for (got_x, got_g), (want_x, want_g) in zip(got, [*pieces, whole], strict=True):
+            np.testing.assert_allclose(got_x, want_x, rtol=0, atol=1e-12)
+            for g, w in zip(got_g, want_g, strict=True):
+                assert g in (10.0, 20.0) if w is None else g == w
 
 
 class TestZones:
