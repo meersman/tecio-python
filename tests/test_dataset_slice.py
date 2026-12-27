@@ -888,6 +888,92 @@ class TestJoinedPoints:
             self._pair(5.0, 5.0).slice_line((0.0, 0.5), (2.0, 0.5))
 
 
+class TestInterfaces:
+    """Points of zones join within rounding of their nodes, wherever they are.
+
+    Blocks of a unit cube at x = 0 and 1 + *gap*, and one far away that no
+    line of these tests reaches unless said.
+    """
+
+    @staticmethod
+    def _blocks(gap: float, far: float = 4.0, shift: float = 0.0) -> Dataset:
+        ds = Dataset()
+        for title, x0 in (("A", 0.0), ("B", 1.0 + gap), ("C", far)):
+            _block(ds, title, shift + x0, n=3, warp=False)
+        ds.set_grid("x", "y", "z")
+        return ds
+
+    @staticmethod
+    def _xs(out: Dataset, shift: float = 0.0) -> list[list[float]]:
+        return [(np.asarray(z["x"]) - shift).round(7).tolist() for z in out.zones]
+
+    @pytest.mark.parametrize("shift", [0.0, 1e8, -1e8])
+    @pytest.mark.parametrize("end", [1.8, 10000.8])
+    def test_gap(self, shift: float, end: float) -> None:
+        """A gap of 1e-6 stays, however long the line or far the mesh is moved."""
+        ds = self._blocks(1e-6, far=1e4, shift=shift)
+        out = ds.slice_line((shift + 0.2, 0.5, 0.5), (shift + end, 0.5, 0.5))
+        xs = self._xs(out, shift)
+        assert xs[:2] == [
+            [0.2, 0.5, 1.0],
+            [1.000001, 1.500001, 1.8 if end < 2 else 2.000001],
+        ]
+
+    @pytest.mark.parametrize("shift", [0.0, 1e8, -1e8])
+    @pytest.mark.parametrize("end", [1.8, 10000.8])
+    def test_meeting(self, shift: float, end: float) -> None:
+        """Blocks meeting at nodes they both have join, wherever they are."""
+        ds = self._blocks(0.0, far=1e4, shift=shift)
+        out = ds.slice_line((shift + 0.2, 0.5, 0.5), (shift + end, 0.5, 0.5))
+        assert self._xs(out, shift)[0] == [0.2, 0.5, 1.0, 1.5, 1.8 if end < 2 else 2.0]
+
+    @pytest.mark.parametrize("far", [4.0, 1e4])
+    @pytest.mark.parametrize("shift", [0.0, 1e8])
+    def test_plane(self, far: float, shift: float) -> None:
+        """A plane through the blocks gives the same regions wherever they are."""
+        regions = {
+            gap: len(self._blocks(gap, far, shift).slice(y=0.5, group="region").zones)
+            for gap in (0.0, 1e-6)
+        }
+        assert regions == {0.0: 2, 1e-6: 3}
+
+    def test_tolerance(self) -> None:
+        """Faces meeting only approximately join within *tolerance*."""
+        ds = self._blocks(1e-10)
+        line = ((0.2, 0.5, 0.5), (1.8, 0.5, 0.5))
+        assert len(ds.slice_line(*line).zones) == 2
+        assert self._xs(ds.slice_line(*line, tolerance=1e-9)) == [
+            [0.2, 0.5, 1.0, 1.5, 1.8]
+        ]
+        assert len(ds.slice(y=0.5, group="region", tolerance=1e-9).zones) == 2
+        assert len(ds.slice_line(*line, group="zone", tolerance=1e-9).zones) == 2
+
+    @pytest.mark.parametrize("tolerance", [-1.0, np.nan, np.inf])
+    def test_tolerance_errors(self, tolerance: float) -> None:
+        """A tolerance below 0 or not finite is refused."""
+        with pytest.raises(ValueError, match="tolerance"):
+            self._blocks(0.0).slice(y=0.5, group="all", tolerance=tolerance)
+
+    def test_one_zone(self) -> None:
+        """Within a zone, cells touching at nodes they do not share stay apart.
+
+        The two blocks as one FE zone, each with its own nodes, give two lines,
+        while as two zones they give one.
+        """
+        ds = self._blocks(0.0).to_fe()
+        a, b = ds.zones[0], ds.zones[1]
+        xyz = {n: np.r_[np.asarray(a[n]), np.asarray(b[n])] for n in "xyz"}
+        one = Dataset()
+        one.create_fe_zone(
+            zone_type="FEBRICK",
+            data=xyz,
+            node_map=np.r_[a.node_map, b.node_map + a.num_nodes],
+        )
+        one.set_grid("x", "y", "z")
+        out = one.slice_line((0.2, 0.5, 0.5), (1.8, 0.5, 0.5))
+        assert self._xs(out) == [[0.2, 0.5, 1.0], [1.0, 1.5, 1.8]]
+
+
 # ======================================================================================
 # Lines
 # ======================================================================================

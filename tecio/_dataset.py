@@ -4953,6 +4953,7 @@ class Dataset:
         zones: ZoneKeys = None,
         group: str = "zone",
         strand_id: int | None = None,
+        tolerance: float = 0.0,
     ) -> Dataset:
         """Return a dataset of the slices of the zones by planes.
 
@@ -4983,6 +4984,12 @@ class Dataset:
         are none. A grid that does not move is cut once for all times, and the
         slices share their grid and connectivity.
 
+        With ``group="all"`` or ``"region"``, points of different zones join where
+        every coordinate differs by no more than the rounding of the nodes they
+        are cut from, so zones that meet at nodes they both have join there, and
+        a gap stays a gap however small, wherever the mesh is and however far
+        the slice reaches. Within a zone, cells join only at nodes they share.
+
         Args:
             x: Value of the first grid variable, or values for many slices.
             y: Value of the second grid variable.
@@ -4998,6 +5005,9 @@ class Dataset:
                 ``"region"``, as ``"all"`` with one zone per connected region.
             strand_id: First strand of the transient slices. A transient zone's
                 slices take a new strand per plane, numbered from 1 by default.
+            tolerance: Distance in each coordinate within which points of
+                different zones also join, for zones whose faces meet only
+                approximately. 0, the default, joins only within rounding.
 
         Returns:
             A new dataset of the slices, with the variables, grid and metadata of
@@ -5006,8 +5016,8 @@ class Dataset:
 
         Raises:
             ValueError: If no cut or two kinds of cut are given, values for a line or
-                point are not single, *plane* does not fit the grid, or *group* is
-                unknown.
+                point are not single, *plane* does not fit the grid, *group* is
+                unknown, or *tolerance* is negative or not finite.
 
         Example:
             >>> stations = ds.slice(x=np.linspace(0.2, 0.45, 11))
@@ -5068,7 +5078,7 @@ class Dataset:
                 cuts = [Cut(planes, label)]
         else:
             raise ValueError("Give a cut: x, y or z values, plane=, or i, j or k.")
-        return slice_dataset(self, cuts, zones, group, strand_id)
+        return slice_dataset(self, cuts, zones, group, strand_id, tolerance=tolerance)
 
     def slice_line(
         self,
@@ -5078,6 +5088,7 @@ class Dataset:
         zones: ZoneKeys = None,
         group: str = "region",
         strand_id: int | None = None,
+        tolerance: float = 0.0,
     ) -> Dataset:
         """Return the straight line from *start* to *end* through the zones.
 
@@ -5101,13 +5112,16 @@ class Dataset:
                 inside the zones, ``"all"`` one zone per time, ``"zone"`` one per
                 zone cut.
             strand_id: First strand of transient lines, see :meth:`slice`.
+            tolerance: Distance within which points of different zones also
+                join, see :meth:`slice`.
 
         Returns:
             A new dataset of the lines.
 
         Raises:
-            ValueError: If the points do not fit the grid or are the same, or the
-                grid has other than 2 or 3 variables.
+            ValueError: If the points do not fit the grid or are the same, the
+                grid has other than 2 or 3 variables, or *tolerance* is negative
+                or not finite.
 
         Example:
             >>> profile = ds.slice_line((0.4, 0.069, 0.0), (0.4, 0.072, 0.0))
@@ -5127,7 +5141,15 @@ class Dataset:
         clip = [(tuple(unit), float(-unit @ a)), (tuple(-unit), float(unit @ b))]
         label = f"line {tuple(float(v) for v in a)} to {tuple(float(v) for v in b)}"
         cut = Cut(planes, label, clip=clip, direction=tuple(unit))
-        return slice_dataset(self, [cut], zones, group, strand_id, allow_ordered=False)
+        return slice_dataset(
+            self,
+            [cut],
+            zones,
+            group,
+            strand_id,
+            allow_ordered=False,
+            tolerance=tolerance,
+        )
 
     def slice_lines(
         self,

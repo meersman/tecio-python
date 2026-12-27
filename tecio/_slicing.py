@@ -6,7 +6,9 @@ The geometry is in :mod:`tecio._cut`. Here the pieces become zones:
   auxiliary data. An ordered zone gives an ordered slice where one index
   crosses the plane once on every line.
 - ``group="all"``: one zone per time, of every zone cut at that time, points
-  that coincide joined. A joined point takes the first finite value of its zones,
+  of different zones joined where each coordinate differs by roundoff of their
+  nodes, or by the ``tolerance`` given; within a zone, cells join only at
+  nodes they share. A joined point takes the first finite value of its zones,
   taken in strand order, with a warning where those values differ. Its strand is
   that of the zones it is cut from: a time cutting other zones gives another.
 - ``group="region"``: as ``"all"``, one zone per connected region. A region is
@@ -70,6 +72,7 @@ class Member:
     zone: Zone
     piece: Piece
     index: int = 0  # of the zone in its dataset
+    scale: FloatArray | None = None  # largest node coordinates of each point
 
     @property
     def identity(self) -> tuple[int, int]:
@@ -145,20 +148,29 @@ def slice_dataset(
     group: str,
     strand_id: int | None,
     allow_ordered: bool = True,
+    tolerance: float = 0.0,
 ) -> Dataset:
     """Return a dataset of the slices *cuts* of the zones.
 
+    Points of different zones join where each coordinate differs by roundoff
+    of their nodes, or by *tolerance*.
+
     Raises:
-        ValueError: If *group* is unknown, or the grid is not set.
+        ValueError: If *group* is unknown, the grid is not set, or *tolerance*
+            is negative or not finite.
     """
     if group not in GROUPS:
         raise ValueError(f"group must be one of {GROUPS}, got {group!r}.")
+    tolerance = float(tolerance)
+    if not (np.isfinite(tolerance) and tolerance >= 0.0):
+        raise ValueError(f"tolerance must be finite and >= 0, got {tolerance!r}.")
     grid = tuple(ds.grid)
     if not grid:
         raise ValueError("Set the grid first, ds.set_grid(...).")
     picked = pick_zones(ds, zones, grid)
     sources: dict[int, Source] = {}
     pieces: dict[tuple[Any, ...], Piece | None] = {}
+    scales: dict[int, FloatArray] = {}
     strands = _Strands(strand_id)
     out = ds.select(zones=[])
     names = list(ds.variable_names)
@@ -174,7 +186,9 @@ def slice_dataset(
             src = sources.get(index) or sources.setdefault(
                 index, _cut.source_of(zone, grid)
             )
-            pieces[key] = _cut_all(src, cut, ordered)
+            pieces[key] = piece = _cut_all(src, cut, ordered)
+            if piece is not None:
+                scales[id(piece)] = _node_scale(piece.weights, src.grid)
         return pieces[key]
 
     for number, cut in enumerate(cuts):
@@ -184,8 +198,8 @@ def slice_dataset(
                 if piece is None:
                     continue
                 zone = ds.zones[index]
-                members = [Member(zone, piece, index)]
-                found = _shapes(members, cut, (id(piece),), "zone", shapes)
+                members = [Member(zone, piece, index, scales[id(piece)])]
+                found = _shapes(members, cut, (id(piece),), "zone", shapes, tolerance)
                 for part, shape in enumerate(found):
                     strand = strands.of((number, zone.strand_id), zone.strand_id)
                     aux = dict(zone.auxdata.items())
@@ -210,11 +224,13 @@ def slice_dataset(
             for index in indices:
                 piece = piece_of(index, number, cut)
                 if piece is not None:
-                    members.append(Member(ds.zones[index], piece, index))
+                    members.append(
+                        Member(ds.zones[index], piece, index, scales[id(piece)])
+                    )
             if not members:
                 continue
             key = tuple(id(m.piece) for m in members)
-            found = _shapes(members, cut, key, group, shapes)
+            found = _shapes(members, cut, key, group, shapes, tolerance)
             identities = [m.identity for m in members]
             ranked = (
                 _rank_regions(found, identities)
@@ -479,9 +495,11 @@ def _add_new(
 
     *tol* along the line finds the stretches *piece* misses. A point of *other*
     is an end of a segment of *piece* only if it is the end nearest along the
-    line and every coordinate of the two differs by roundoff of the nodes of
-    *grid* they come from, so a gap stays a gap however far the mesh is
-    moved. Points elsewhere in *piece* play no part.
+    line, the two come from a node in common, and every coordinate of the two
+    differs by roundoff of the nodes of *grid* they come from: cells that touch
+    without sharing nodes stay apart, as in any cut of one zone, and a gap stays
+    a gap however far the mesh is moved. Points elsewhere in *piece* play no
+    part.
     """
     if other is None:
         return piece
@@ -504,12 +522,11 @@ def _add_new(
     rep = _at_ends(piece, other.coords[used], clip, start)
     near = np.flatnonzero(rep >= 0)
     if len(near):
+        wa, wb = piece.weights[rep[near]], other.weights[used[near]]
         a, b = piece.coords[rep[near]], other.coords[used[near]]
-        scale = np.maximum(
-            _node_scale(piece.weights[rep[near]], grid),
-            _node_scale(other.weights[used[near]], grid),
-        )
+        scale = np.maximum(_node_scale(wa, grid), _node_scale(wb, grid))
         same = (np.abs(a - b) <= _JOIN * _EPS * scale).all(axis=1)
+        same &= _shared_node(wa, wb)
         rep[near[~same]] = -1
     new = rep < 0
     index = np.where(new, count + np.cumsum(new) - 1, rep)
@@ -532,6 +549,16 @@ def _node_scale(weights: Any, grid: Sequence[Any]) -> FloatArray:
         values = np.abs(np.asarray(g, dtype=np.float64)[weights.indices])
         np.maximum.at(scale[:, axis], rows, values)
     return scale
+
+
+def _shared_node(a: Any, b: Any) -> npt.NDArray[np.bool_]:
+    """Return which rows of weights *a* and *b* use a node in common."""
+    a, b = sparse.csr_array(a), sparse.csr_array(b)
+    ones = [
+        sparse.csr_array((np.ones(w.nnz), w.indices, w.indptr), shape=w.shape)
+        for w in (a, b)
+    ]
+    return np.asarray(ones[0].multiply(ones[1]).sum(axis=1)).ravel() > 0
 
 
 def _at_ends(
@@ -591,15 +618,18 @@ def _shapes(
     key: tuple[Any, ...],
     group: str,
     cache: dict[tuple[Any, ...], list[Shape]],
+    tolerance: float = 0.0,
 ) -> list[Shape]:
     """Return the output zones of *members*, from the cache for a known piece."""
     full = (*key, group)
     if full not in cache:
-        cache[full] = _make_shapes(members, cut, group)
+        cache[full] = _make_shapes(members, cut, group, tolerance)
     return cache[full]
 
 
-def _make_shapes(members: Sequence[Member], cut: Cut, group: str) -> list[Shape]:
+def _make_shapes(
+    members: Sequence[Member], cut: Cut, group: str, tolerance: float = 0.0
+) -> list[Shape]:
     pieces = [m.piece for m in members]
     first = pieces[0]
     if len(pieces) == 1 and first.dims is not None and first.dimension > 0:
@@ -611,7 +641,7 @@ def _make_shapes(members: Sequence[Member], cut: Cut, group: str) -> list[Shape]
     rep = None
     duplicates = None
     if len(pieces) > 1:
-        rep = _cut.merge_points(coords)
+        rep = _join(members, coords, tolerance)
         cells, duplicates = _distinct([(rep[c], o) for c, o in cells])
     if dimension == 0:
         point_cells = np.concatenate([o for _, o in cells])
@@ -642,6 +672,34 @@ def _make_shapes(members: Sequence[Member], cut: Cut, group: str) -> list[Shape]
             if shape.cell_take is not None and duplicates is not None:
                 shape.cell_pairs = _joined_cells(shape.cell_take, duplicates)
     return found
+
+
+def _join(members: Sequence[Member], coords: FloatArray, tolerance: float) -> IntArray:
+    """Return for each point the first point of another member at its place.
+
+    Points of two members are at one place where every coordinate differs by
+    at most roundoff of the nodes they come from, or by *tolerance*. Points of
+    one member are apart: within a zone only shared nodes join cells. The
+    test is local, so extending a slice, moving the mesh, or a zone far away
+    changes nothing.
+    """
+    from scipy.spatial import KDTree
+
+    count = len(coords)
+    member = np.repeat(np.arange(len(members)), [m.piece.num_points for m in members])
+    scale = np.concatenate([
+        m.scale if m.scale is not None else np.abs(m.piece.coords) for m in members
+    ])
+    radius = np.maximum(_JOIN * _EPS * scale.max(axis=0), tolerance)
+    radius[radius == 0.0] = 1.0  # every coordinate on that axis is 0 exactly
+    pairs = KDTree(coords / radius).query_pairs(1.0, p=np.inf, output_type="ndarray")
+    a, b = pairs[:, 0], pairs[:, 1]
+    bound = np.maximum(_JOIN * _EPS * np.maximum(scale[a], scale[b]), tolerance)
+    same = (np.abs(coords[a] - coords[b]) <= bound).all(axis=1)
+    same &= member[a] != member[b]
+    labels = _cut._components(a[same], b[same], count)
+    _, first = np.unique(labels, return_index=True)
+    return first[labels].astype(np.int64)
 
 
 def _cell_sources(pieces: Sequence[Piece]) -> tuple[IntArray, IntArray]:

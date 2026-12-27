@@ -1404,22 +1404,6 @@ def clip_lines(piece: Piece, normal: Sequence[float], offset: float) -> Piece | 
 # ======================================================================================
 
 
-def merge_points(coords: FloatArray, rtol: float = 1e-9) -> IntArray:
-    """Return for each point the first point at the same place, within a tolerance.
-
-    The tolerance is *rtol* times the largest extent of the points.
-    """
-    from scipy.spatial import KDTree
-
-    if len(coords) < 2:
-        return np.arange(len(coords), dtype=np.int64)
-    extent = float(np.ptp(coords, axis=0).max()) or 1.0
-    pairs = KDTree(coords).query_pairs(rtol * extent, output_type="ndarray")
-    labels = _components(pairs[:, 0], pairs[:, 1], len(coords))
-    _, first = np.unique(labels, return_index=True)
-    return first[labels].astype(np.int64)
-
-
 def orient(rings: IntArray, coords: FloatArray, normal: Sequence[float]) -> IntArray:
     """Return *rings* turned so that each runs counterclockwise about *normal*."""
     if coords.shape[1] != 3 or not len(rings):
