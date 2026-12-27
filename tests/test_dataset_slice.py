@@ -1052,44 +1052,126 @@ class TestInterfaces:
             line = ds.slice_line((0.01, 0.5, 0.5), (0.9, 0.5, 0.5), tolerance=0.03)
         assert (len(plane.zones), len(line.zones)) == (1, 1)
 
-    @pytest.mark.parametrize(
-        ("far", "offset", "dims"),
-        [(10.0, 0.0, 2), (1e6, 0.0, 2), (10.0, 1e6, 2), (10.0, 1e6, 3)],
-        ids=["near", "far zone", "far along y", "far along z"],
-    )
-    def test_far_zone_search(
-        self, far: float, offset: float, dims: int, monkeypatch
-    ) -> None:
-        """A float32 mesh far away, or far along another axis, does not widen the search.
-
-        A fine block x = 0 to 1 and a coarse one at x = *far*, both at y (in 2-D)
-        or z (in 3-D) = *offset*, where a rounding of y or z is far over a cell
-        along x.
-        """
-        found = []
+    @staticmethod
+    def _spy_pairs(monkeypatch) -> list[int]:
+        """Record how many candidate pairs each join search makes."""
+        found: list[int] = []
         near_pairs = _slicing._near_pairs
 
-        def spy(coords, radius):
-            pairs = near_pairs(coords, radius)
+        def spy(*args):
+            pairs = near_pairs(*args)
             found.append(len(pairs[0]))
             return pairs
 
         monkeypatch.setattr(_slicing, "_near_pairs", spy)
+        return found
+
+    @staticmethod
+    def _float32_blocks(blocks, n: int) -> Dataset:
+        """Blocks of ``((x0, x1), (y0, y1))`` and z = 0 to 1, *n* points along x."""
         ds = Dataset()
-        for x0, n in ((0.0, 2001), (far, 2)):
-            axes = [np.linspace(x0, x0 + 1.0, n), [0.0, 1.0], [0.0, 1.0]][:dims]
-            grid = list(np.meshgrid(*axes, indexing="ij"))
-            grid[-1] = grid[-1] + offset
+        for (x0, x1), (y0, y1) in blocks:
+            grid = np.meshgrid(
+                np.linspace(x0, x1, n), [y0, y1], [0.0, 1.0], indexing="ij"
+            )
+            ds.create_ordered_zone(
+                data={c: g.astype(np.float32) for c, g in zip("xyz", grid, strict=True)}
+            )
+        ds.set_grid("x", "y", "z")
+        return ds
+
+    @pytest.mark.parametrize(
+        "blocks",
+        [
+            [((0.0, 1.0), (0.0, 1.0)), ((10.0, 11.0), (0.0, 1.0))],
+            [((0.0, 1.0), (0.0, 1.0)), ((1e6, 1e6 + 1), (0.0, 1.0))],
+            [((0.0, 1.0), (1.0, 2.0)), ((0.0, 1.0), (1e6, 1e6 + 1))],
+        ],
+        ids=["near", "far along x", "far along y"],
+    )
+    def test_apart_search(self, blocks, monkeypatch) -> None:
+        """Zones whose boxes are apart make no candidate pairs, however fine."""
+        found = self._spy_pairs(monkeypatch)
+        out = self._float32_blocks(blocks, 1601).slice(z=0.5, group="all")
+        assert [z.num_nodes for z in out.zones] == [2 * 2 * 1601]
+        assert found == [0]
+
+    @pytest.mark.parametrize("offset", [0.0, 1e6])
+    def test_meeting_search(self, offset: float, monkeypatch) -> None:
+        """Zones meeting far along y search little along x, however fine.
+
+        Blocks at y = *offset* to +1 and +1 to +2 share a face along x with
+        1601 points, where a rounding of y is far over a cell along x.
+        """
+        found = self._spy_pairs(monkeypatch)
+        blocks = [
+            ((0.0, 1.0), (offset, offset + 1)),
+            ((0.0, 1.0), (offset + 1, offset + 2)),
+        ]
+        out = self._float32_blocks(blocks, 1601).slice(z=0.5, group="all")
+        assert [z.num_nodes for z in out.zones] == [3 * 1601]
+        assert max(found) <= 3 * 2 * 1601  # each interface point, each way
+
+    @pytest.mark.parametrize("dims", [2, 3])
+    @pytest.mark.parametrize("group", ["all", "region"])
+    def test_chain_far_away(self, dims: int, group: str) -> None:
+        """A chain of float32 points far from the origin joins without two of a zone.
+
+        A below y = 0 from x = 0 to 0.75, B and C above from -1 to 0.25 and 0.5
+        to 1.5, at x + 1e6, where a rounding of x is 0.0625: A-B, B-C and C-A
+        are each within 4 roundings, so the nearest first decide, and A keeps
+        its two points.
+        """
+        ds = Dataset()
+        for (x0, x1), (y0, y1) in (
+            ((0.0, 0.75), (-1.0, 0.0)),
+            ((-1.0, 0.25), (0.0, 1.0)),
+            ((0.5, 1.5), (0.0, 1.0)),
+        ):
+            axes = [np.linspace(x0, x1, 2) + 1e6, [y0, y1], [0.0, 1.0]][:dims]
+            grid = np.meshgrid(*axes, indexing="ij")
             ds.create_ordered_zone(
                 data={
-                    n: g.astype(np.float32) for n, g in zip("xyz", grid, strict=False)
+                    c: g.astype(np.float32) for c, g in zip("xyz", grid, strict=False)
                 }
             )
         ds.set_grid(*"xyz"[:dims])
-        out = ds.slice(**{"xyz"[dims - 1]: offset + 0.5}, group="all")
-        nodes = 2003 if dims == 2 else 2 * 2003
-        assert [z.num_nodes for z in out.zones] == [nodes]
-        assert found and max(found) <= 3 * nodes  # each point with itself, each way
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)  # x differs at the joins
+            out = ds.slice(y=0.0, group=group)
+        xs = [(np.asarray(z["x"], dtype=np.float64) - 1e6).tolist() for z in out.zones]
+        assert xs == [
+            [-1.0, 0.0, 0.75, 1.5]
+            if dims == 2
+            else [0.0, 0.75] * 2 + [-1.0] * 2 + [1.5] * 2
+        ]
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_two_roundings_off(self, reverse: bool) -> None:
+        """A float32 face 2 roundings off joins at every node, however indexed.
+
+        Its nodes 0.125 apart along x, 2 roundings at 1e6, so a node and its
+        neighbour differ by as much in their largest coordinate.
+        """
+        ds = Dataset()
+        for b in range(2):
+            grid = np.meshgrid(
+                np.linspace(0, 0.5, 5) + 1e6,
+                np.array([b, b + 1.0]) + 1e6,
+                [0.0, 1.0],
+                indexing="ij",
+            )
+            x, y, z = (g.astype(np.float32) for g in grid)
+            if b:
+                y[:, 0] = np.nextafter(np.nextafter(y[:, 0], np.inf), np.inf)
+                if reverse:
+                    x, y, z = x[::-1].copy(), y[::-1].copy(), z[::-1].copy()
+            ds.create_ordered_zone(data={"x": x, "y": y, "z": z})
+        ds.set_grid("x", "y", "z")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)  # y differs at the joins
+            zone = ds.slice(z=0.5, group="all").zones[0]
+        assert (zone.num_nodes, len(np.asarray(zone.node_map))) == (15, 8)
 
     def test_one_point_of_a_zone(self) -> None:
         """A joined point never holds two points of one zone, even in a chain.

@@ -531,7 +531,7 @@ def _add_new(
         same &= _shared_node(wa, wb)
         rep[near[~same]] = -1
         # one point at most to an end: the nearest, so no two points become one
-        distance = np.abs(a - b).max(axis=1)
+        distance = np.sqrt(((a - b) ** 2).sum(axis=1))
         joined = np.flatnonzero(same)
         order = joined[np.lexsort((joined, distance[joined], rep[near[joined]]))]
         ends = rep[near[order]]
@@ -703,7 +703,8 @@ def _join(members: Sequence[Member], coords: FloatArray, tolerance: float) -> In
 
     Points of two members may join where every coordinate differs by at most
     the rounding of the nodes they come from (:func:`_node_rounding`), or by
-    *tolerance*. Of these, a point joins only the nearest point of each other
+    *tolerance*. Of these, a point joins only the nearest point, by Euclidean
+    distance, of each other
     member, and only if it is the nearest of its own member to that point too,
     so exact matches win and a joined point is never two points of a member:
     points of one member are apart, as within a zone only shared nodes join
@@ -717,18 +718,17 @@ def _join(members: Sequence[Member], coords: FloatArray, tolerance: float) -> In
         for m in members
     ])
     bound = np.maximum(rounding, tolerance)
-    scale = _axis_scale(bound)  # a power of two per axis: exact
-    a, b = _near_pairs(coords * scale, (bound * scale).max(axis=1))
-    a, b = a[member[a] != member[b]], b[member[a] != member[b]]
+    a, b = _near_pairs(coords, bound, member, len(members))
     delta = np.abs(coords[a] - coords[b])
     ok = (delta <= np.maximum(bound[a], bound[b])).all(axis=1)
-    a, b, distance = a[ok], b[ok], delta[ok].max(axis=1, initial=0.0)
+    # rank by Euclidean distance: the largest coordinate difference ties often
+    a, b, distance = a[ok], b[ok], np.sqrt((delta[ok] ** 2).sum(axis=1))
     a, b, distance = _mutual_nearest(a, b, distance, member, count)
     labels = _cut._components(a, b, count)
     if _mixed(labels, member):
         labels = _greedy(a, b, distance, member, count)
-    _, first = np.unique(labels, return_index=True)
-    return first[labels].astype(np.int64)
+    _, first, inverse = np.unique(labels, return_index=True, return_inverse=True)
+    return first[inverse.ravel()].astype(np.int64)
 
 
 def _axis_scale(bound: FloatArray) -> FloatArray:
@@ -745,31 +745,81 @@ def _axis_scale(bound: FloatArray) -> FloatArray:
     return scale
 
 
-def _near_pairs(coords: FloatArray, radius: FloatArray) -> tuple[IntArray, IntArray]:
-    """Return the pairs of points within the radius of the first, each way.
+def _near_pairs(
+    coords: FloatArray, bound: FloatArray, member: IntArray, count: int
+) -> tuple[IntArray, IntArray]:
+    """Return pairs of points of two members that may be at one place, each way.
+
+    Only members whose boxes, grown by their largest bound, overlap are
+    searched, and only their points in the overlap, one member against the
+    other: points of one member are never paired. Each pair of members is
+    scaled per axis by powers of two (:func:`_axis_scale`), which is exact, so
+    a large bound along one axis widens the search little along another.
+    """
+    empty = np.zeros(0, np.int64)
+    starts = np.searchsorted(member, np.arange(count + 1))
+    spans = [np.arange(starts[m], starts[m + 1]) for m in range(count)]
+    present = [m for m in range(count) if len(spans[m])]
+    if len(present) < 2:
+        return empty, empty
+    lo = np.array([coords[spans[m]].min(axis=0) for m in present])
+    hi = np.array([coords[spans[m]].max(axis=0) for m in present])
+    grow = np.array([bound[spans[m]].max(axis=0) for m in present])
+    found_a, found_b = [], []
+    for n, m in enumerate(present[:-1]):
+        reach = np.maximum(grow[n], grow[n + 1 :])
+        meets = ((lo[n] <= hi[n + 1 :] + reach) & (lo[n + 1 :] <= hi[n] + reach)).all(
+            axis=1
+        )
+        for k in np.flatnonzero(meets) + n + 1:
+            box_lo = np.maximum(lo[n], lo[k]) - reach[k - n - 1]
+            box_hi = np.minimum(hi[n], hi[k]) + reach[k - n - 1]
+            ours, theirs = (
+                span[((coords[span] >= box_lo) & (coords[span] <= box_hi)).all(axis=1)]
+                for span in (spans[m], spans[present[k]])
+            )
+            if not len(ours) or not len(theirs):
+                continue
+            scale = _axis_scale(bound[np.r_[ours, theirs]])
+            for one, other in ((ours, theirs), (theirs, ours)):
+                i, j = _within(
+                    coords[one] * scale,
+                    (bound[one] * scale).max(axis=1),
+                    coords[other] * scale,
+                )
+                found_a.append(one[i] if one is ours else other[j])
+                found_b.append(other[j] if one is ours else one[i])
+    if not found_a:
+        return empty, empty
+    a, b = np.concatenate(found_a), np.concatenate(found_b)
+    key = np.unique(np.column_stack([a, b]), axis=0)
+    a, b = key[:, 0], key[:, 1]
+    return np.r_[a, b], np.r_[b, a]
+
+
+def _within(
+    points: FloatArray, radius: FloatArray, targets: FloatArray
+) -> tuple[IntArray, IntArray]:
+    """Return ``(point, target)`` for targets within the radius of a point.
 
     Points are queried in groups of radius within a factor 2, each with the
-    largest of its group, so a coarse or distant zone does not widen the search
-    of a fine one. The radius is padded against rounding of the comparison:
-    the caller tests the pairs exactly.
+    largest of its group, the radius padded against rounding of the
+    comparison: the caller tests the pairs exactly.
     """
     from scipy.spatial import KDTree
 
-    if not len(coords):
-        return np.zeros(0, np.int64), np.zeros(0, np.int64)
-    tree = KDTree(coords)
+    tree = KDTree(targets)
     scale = np.where(radius > 0.0, np.frexp(radius)[1], np.iinfo(np.int32).min)
-    found_a, found_b = [], []
+    found_i, found_j = [], []
     for value in np.unique(scale):
         group = np.flatnonzero(scale == value)
         reach = float(radius[group].max()) * (1.0 + 4.0 * _EPS)
-        found = KDTree(coords[group]).sparse_distance_matrix(
+        found = KDTree(points[group]).sparse_distance_matrix(
             tree, reach, p=np.inf, output_type="ndarray"
         )
-        found_a.append(group[found["i"]])
-        found_b.append(found["j"].astype(np.int64))
-    a, b = np.concatenate(found_a), np.concatenate(found_b)
-    return np.r_[a, b], np.r_[b, a]
+        found_i.append(group[found["i"]])
+        found_j.append(found["j"].astype(np.int64))
+    return np.concatenate(found_i), np.concatenate(found_j)
 
 
 def _mutual_nearest(
