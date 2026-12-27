@@ -391,30 +391,41 @@ to keep only some.
 
 | Zone cut | Isosurface |
 | --- | --- |
-| Ordered, each line of one index crossing the value once | Ordered, of the other indices |
+| Ordered, each line of one index crossing the value once, all from the same side | Ordered, of the other indices |
 | Other ordered zones, FE, FEMIXED and FEPOLYHEDRON volumes | FETRIANGLE |
 | Surfaces | Contour lines: an I-ordered line, or FELINESEG when the pieces do not chain into one |
 | Lines | Points, one I-ordered zone |
 
 - Each triangle runs counterclockwise about the way the variable grows, so its
-  normal points to higher values: outward on a sphere of a growing radius. A
-  triangle whose points are all at nodes faces away from the cell it is cut
-  from.
+  normal points to higher values: outward on a sphere of a growing radius. The
+  way is that of the edges the triangle's points are cut on, kept for a point
+  at a node too; a triangle whose points are all at nodes faces away from the
+  cell it is cut from. This orients the surface; a physical normal, as for a
+  flux, is the variable's gradient, interpolated to the surface as any other
+  variable. An ordered surface keeps the order of its grid, and faces the way
+  its indices do.
 - A cell is cut in a ring of points, one on each edge crossing the value. A
   ring of three or four points is one or two triangles, a quadrilateral split
-  across its shorter diagonal. A ring of five or more, which an isosurface need
-  not hold flat, is fanned about a point added at its middle, whose values are
-  the mean of the ring's.
+  across its shorter diagonal, or across the other where that one lies outside
+  it. A ring of five or more, which an isosurface need not hold flat, is fanned
+  about a point added at its middle, whose values are the mean of the ring's.
+  A concave ring that does not wind once about its middle, as from a concave
+  polyhedron, is cut into triangles of its own points instead.
 - A face whose nodes are above and below the value in turn, a saddle, is cut
   the same from both its cells, so the surface has no holes where the zone has
-  none: on a brick, each run of nodes below the value is cut off; on a
-  polyhedron or a polygon, the crossings pair along the line through them.
+  none. Each run of nodes below the value is cut off, the nodes above joined
+  across the face, on bricks and on convex faces of polyhedra and polygons
+  alike, however the nodes are numbered. A concave face is cut so where the
+  cuts stay inside it, else the other way round. An ordered zone whose lines
+  cross the value from either side is cut cell by cell for this, unstructured.
 - A node at the value counts as above it: the surface is that just below the
   value, its points at such nodes merged. A layer of nodes at the value is cut
   from the cells below it: once where the cells on its other side are above,
   and twice, two sheets facing apart, where they are below too, as along a
-  ridge at the value. Where nodes at the value meet, the surface can touch
-  itself, more than two triangles sharing an edge.
+  ridge at the value; zones joined with `group="all"` or `"region"` keep both
+  sheets, even where the layer is the face between two zones. Where nodes at
+  the value meet, the surface can touch itself, more than two triangles sharing
+  an edge.
 - Cells with a node where the variable is not finite, as blanked by NaN, are
   not cut. Zones where the variable is passive are not cut.
 - A cell-centered variable is averaged to the nodes first, as

@@ -4969,10 +4969,10 @@ class Dataset:
         so a cut has no holes where the zone has none. A volume gives a surface, a
         surface a line and a line points:
 
-        - An ordered zone whose lines of one index each cross the plane once gives
-          an ordered zone of the other indices, an IJK block cut across I a JK
-          zone. Otherwise, and for zones with cell-centered data, the slice is
-          unstructured.
+        - An ordered zone whose lines of one index each cross the plane once,
+          all from the same side, gives an ordered zone of the other indices,
+          an IJK block cut across I a JK zone. Otherwise, and for zones with
+          cell-centered data, the slice is unstructured.
         - Surfaces cut from volumes are FEQUADRILATERAL zones, a triangle with a
           repeated node, and FEPOLYGON zones when cut from polyhedra.
         - Lines are I-ordered zones when they chain into one line, FELINESEG zones
@@ -5104,13 +5104,16 @@ class Dataset:
         lines:
 
         - Surfaces are FETRIANGLE zones, each triangle facing the way the
-          variable grows. A cell cut in a ring of five points or more is fanned
-          about a point added at the middle of the ring, its values the mean of
-          the ring's.
-        - An ordered zone whose lines of one index each cross the value once
-          gives an ordered zone of the other indices, as a shock crossing each
-          grid line from a body once. Otherwise, and for zones with
-          cell-centered data, the surface is unstructured.
+          variable grows, by the edges its points are cut on. A cell cut in a
+          ring of five points or more is fanned about a point added at the
+          middle of the ring, its values the mean of the ring's, unless the
+          ring is concave about it: then it is cut into triangles of its own
+          points.
+        - An ordered zone whose lines of one index each cross the value once,
+          all from the same side, gives an ordered zone of the other indices,
+          as a shock crossing each grid line from a body once. It keeps the
+          order of its grid, and faces the way its indices do. Otherwise, and
+          for zones with cell-centered data, the surface is unstructured.
         - Lines are I-ordered zones when they chain into one line, FELINESEG
           zones otherwise. Points are an I-ordered zone.
 
@@ -5120,9 +5123,11 @@ class Dataset:
         *variable* are averaged to the nodes first, and cells with a node where
         it is not finite, as blanked by NaN, are not cut. A face crossed four
         times, its nodes above and below the value in turn, joins the nodes
-        above it across the face, the same from both of its cells, so the
-        surface has no holes where the zone has none. Zones where *variable* is
-        passive are not cut.
+        above it across the face, the same from both of its cells and however
+        its nodes are numbered, so the surface has no holes where the zone has
+        none; a concave face of a polyhedron or polygon joins those below where
+        the others' join would leave it. Zones where *variable* is passive are
+        not cut.
 
         Nodal values are interpolated, a cell keeps the value of the cell it was
         cut from. The surface depends on the values, so the isosurfaces of each

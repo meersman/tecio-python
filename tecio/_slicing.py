@@ -215,6 +215,7 @@ def slice_dataset(
                 zone = ds.zones[index]
                 members = [Member(zone, piece, index, roundings[id(piece)])]
                 found = _shapes(members, cut, (id(piece),), "zone", shapes, tolerance)
+                gathered: dict[tuple[Any, ...], Any] = {}
                 for part, shape in enumerate(found):
                     strand = strands.of((number, zone.strand_id), zone.strand_id)
                     aux = dict(zone.auxdata.items())
@@ -231,6 +232,7 @@ def slice_dataset(
                             aux,
                             memo,
                             differ,
+                            gathered,
                         )
                     )
             continue
@@ -255,6 +257,7 @@ def slice_dataset(
                     for n, shape in enumerate(found)
                 ]
             )
+            gathered = {}  # the values of all the pieces, each shape taking its own
             for region, (shape, name) in enumerate(ranked):
                 label = f"{cut.kind}: {cut.label}"
                 if group == "region" and len(found) > 1:
@@ -273,6 +276,7 @@ def slice_dataset(
                         aux,
                         memo,
                         differ,
+                        gathered,
                     )
                 )
     if differ:
@@ -704,11 +708,21 @@ def _make_shapes(
         return [shape]
     coords, cells, dimension = _gather(pieces)
     member_of, source_cell = _cell_sources(pieces)
+    # An isosurface's triangles face the way its field grows before they join:
+    # two at the same points facing apart, as along a ridge, are not repeats
+    oriented = cut.iso is not None and dimension == 2
+    if oriented:
+        up = np.concatenate([
+            np.zeros_like(p.coords) if p.up is None else p.up for p in pieces
+        ])
+        cells = [_oriented(c, o, coords, up) for c, o in cells]
     rep = None
     duplicates = None
     if len(pieces) > 1:
         rep = _join(members, coords, tolerance)
-        cells, duplicates = _distinct([(rep[c], o) for c, o in cells])
+        cells, duplicates = _distinct(
+            [(rep[c], o) for c, o in cells], member_of, oriented
+        )
     if dimension == 0:
         point_cells = np.concatenate([o for _, o in cells])
         points = np.concatenate([c[:, 0] for c, _ in cells])
@@ -727,11 +741,8 @@ def _make_shapes(
         ]
     elif dimension == 1:
         found = _line_shapes(coords, cells, cut, group, len(coords))
-    elif cut.iso is not None:
-        up = np.concatenate([
-            np.zeros_like(p.coords) if p.up is None else p.up for p in pieces
-        ])
-        found = _surface_shapes(coords, cells, cut, group, False, up)
+    elif oriented:
+        found = _surface_shapes(coords, cells, cut, group, False, triangles=True)
     else:
         found = _surface_shapes(
             coords, cells, cut, group, all(p.polygons for p in pieces)
@@ -1121,13 +1132,30 @@ def _expand(
     return out, values[np.repeat(lo, count) + within].astype(np.int64)
 
 
+def _oriented(
+    corners: IntArray, owners: IntArray, coords: FloatArray, up: FloatArray
+) -> tuple[IntArray, IntArray]:
+    """Return the cells of an isosurface as triangles facing the way *up* grows.
+
+    Triangles from cells of an FE zone face that way already, those of an
+    ordered piece take it from the edges their points are on.
+    """
+    triangles, source = _cut.uphill_triangles(corners, coords, up)
+    return triangles, owners[source]
+
+
 def _distinct(
     cells: Sequence[tuple[IntArray, IntArray]],
+    member_of: IntArray,
+    oriented: bool = False,
 ) -> tuple[list[tuple[IntArray, IntArray]], tuple[IntArray, IntArray]]:
-    """Drop the cells that repeat another's points, the first kept.
+    """Drop the cells that repeat a cell of another member, the first kept.
 
     A plane on the face between two zones cuts both, and their slices are the
-    same cells once their points are merged.
+    same cells once their points are merged. Cells of one member never repeat
+    each other: an isosurface's two sheets along a ridge are both kept. With
+    *oriented*, cells repeat only running the same way round, so the sheets of
+    a ridge on the face between two zones, from a cell of each, are kept too.
 
     Returns:
         The cells, in their groups, and the gathered ids of the dropped cells
@@ -1138,14 +1166,16 @@ def _distinct(
     widths = {c.shape[1] for c, _ in cells if len(c)}
     for width in widths:
         groups = [n for n, (c, _) in enumerate(cells) if len(c) and c.shape[1] == width]
-        keys = np.concatenate([np.sort(cells[n][0], axis=1) for n in groups])
+        keys = np.concatenate([
+            _turned(cells[n][0]) if oriented else np.sort(cells[n][0], axis=1)
+            for n in groups
+        ])
         ids = np.concatenate([cells[n][1] for n in groups])
         _, first, inverse = np.unique(
             keys, axis=0, return_index=True, return_inverse=True
         )
         inverse = np.ravel(inverse)
-        mask = np.zeros(len(keys), dtype=bool)
-        mask[first] = True
+        mask = member_of[ids] == member_of[ids[first[inverse]]]  # first's own kept
         dropped.append(ids[~mask])
         kept.append(ids[first[inverse[~mask]]])
         start = 0
@@ -1157,6 +1187,13 @@ def _distinct(
     if not dropped:
         return out, (np.zeros(0, np.int64), np.zeros(0, np.int64))
     return out, (np.concatenate(dropped), np.concatenate(kept))
+
+
+def _turned(rows: IntArray) -> IntArray:
+    """Return each row turned round to start at its least entry, its order kept."""
+    start = np.argmin(rows, axis=1)
+    columns = (start[:, None] + np.arange(rows.shape[1])) % rows.shape[1]
+    return np.take_along_axis(rows, columns, axis=1)
 
 
 def _gather(
@@ -1233,18 +1270,15 @@ def _surface_shapes(
     cut: Cut,
     group: str,
     polygons: bool,
-    up: npt.NDArray[np.float64] | None = None,
+    triangles: bool = False,
 ) -> list[Shape]:
     """Return the surfaces of *cells*: by region, or one.
 
-    An isosurface, with *up*, is of triangles facing the way its field grows.
-    Slices run counterclockwise about the normal of their last plane.
+    An isosurface's cells are *triangles*, facing as they are. Slices run
+    counterclockwise about the normal of their last plane.
     """
-    if up is not None:
-        rings = []
-        for c, o in cells:
-            triangles, source = _cut.uphill_triangles(c, coords, up)
-            rings.append((triangles, o[source]))
+    if triangles:
+        rings = list(cells)
     else:
         normal = cut.planes[-1][0]
         rings = [(_cut.orient(c, coords, normal), o) for c, o in cells]
@@ -1260,17 +1294,19 @@ def _surface_shapes(
             len(coords) + sum(len(c) for c, _ in rings),
         )
         _, region = np.unique(labels[len(coords) :], return_inverse=True)
-        out = []
-        starts = _starts(rings)
-        for label in range(int(region.max()) + 1 if len(region) else 0):
-            picked = []
-            for (c, o), s in zip(rings, starts, strict=True):
-                mask = region[s : s + len(c)] == label
-                if mask.any():
-                    picked.append((c[mask], o[mask]))
-            out.append(_surface(picked, polygons, up is not None))
-        return out
-    return [_surface(rings, polygons, up is not None)]
+        region = np.ravel(region)
+        count = int(region.max()) + 1 if len(region) else 0
+        # Each group's cells by region, sorted once, in their order within it
+        by_region: list[list[tuple[IntArray, IntArray]]] = [[] for _ in range(count)]
+        for (c, o), s in zip(rings, _starts(rings), strict=True):
+            labels_here = region[s : s + len(c)]
+            order = np.argsort(labels_here, kind="stable")
+            bounds = np.searchsorted(labels_here[order], np.arange(count + 1))
+            for label in np.flatnonzero(np.diff(bounds)):
+                rows = order[bounds[label] : bounds[label + 1]]
+                by_region[label].append((c[rows], o[rows]))
+        return [_surface(picked, polygons, triangles) for picked in by_region]
+    return [_surface(rings, polygons, triangles)]
 
 
 def _starts(rings: Sequence[tuple[IntArray, IntArray]]) -> list[int]:
@@ -1353,8 +1389,12 @@ def _zone(
     aux: dict[str, Any],
     memo: dict[tuple[Any, ...], npt.NDArray[Any]],
     differ: set[str],
+    gathered: dict[tuple[Any, ...], Any] | None = None,
 ) -> Zone:
     """Build an output zone, its values interpolated from the members.
+
+    *gathered* keeps the values of all the members' points or cells, for the
+    other shapes of the same members: each takes its own from them.
 
     Returns:
         The new zone, in no dataset.
@@ -1388,7 +1428,13 @@ def _zone(
         )
         values = memo.get(key)
         if values is None:
-            values = _values(members, variables, shape, nodal, name, differ)
+            whole = key[0], nodal
+            found = None if gathered is None else gathered.get(whole)
+            if found is None:
+                found = _gather_values(members, variables, nodal, name)
+                if gathered is not None:
+                    gathered[whole] = found
+            values = _values(found, shape, nodal, name, differ)
         keys[name] = key
         data[name] = values
         locations[name] = "nodal" if nodal or shape.nodal_cells else "cell_centered"
@@ -1425,20 +1471,17 @@ def _state_of(name: str, variables: Sequence[Any]) -> NondimState | None:
     return found.pop() if found else None
 
 
-def _values(
-    members: Sequence[Member],
-    variables: Sequence[Any],
-    shape: Shape,
-    nodal: bool,
-    name: str,
-    differ: set[str],
-) -> npt.NDArray[Any]:
-    """Return the values of one variable on the points or cells of *shape*.
+def _gather_values(
+    members: Sequence[Member], variables: Sequence[Any], nodal: bool, name: str
+) -> tuple[npt.NDArray[np.float64], set[Any]]:
+    """Return the values of one variable at all the members' points or cells.
 
     Each member is read at its own location. Nodal values of a member whose
-    values are cell-centered are the averages of its cells around each node. A
-    point or cell joined from several takes the first finite value of them, and
-    *name* goes to *differ* if their finite values differ.
+    values are cell-centered are the averages of its cells around each node.
+
+    Returns:
+        The values, the points or cells of the members one after another, and
+        the types of the members' arrays.
     """
     parts = []
     dtypes = set()
@@ -1468,7 +1511,22 @@ def _values(
                 owners >= 0, cells[np.maximum(owners, 0)].astype(np.float64), np.nan
             )
             parts.append(picked)
-    values = np.concatenate(parts)
+    return np.concatenate(parts), dtypes
+
+
+def _values(
+    gathered: tuple[npt.NDArray[np.float64], set[Any]],
+    shape: Shape,
+    nodal: bool,
+    name: str,
+    differ: set[str],
+) -> npt.NDArray[Any]:
+    """Return the values of one variable on the points or cells of *shape*.
+
+    A point or cell joined from several takes the first finite value of them,
+    and *name* goes to *differ* if their finite values differ.
+    """
+    values, dtypes = gathered
     take = shape.take if nodal else shape.cell_take
     pairs = shape.point_pairs if nodal else shape.cell_pairs
     assert take is not None
@@ -1479,7 +1537,7 @@ def _values(
         if disagree:
             differ.add(name)
     if len(dtypes) == 1:
-        dtype = dtypes.pop()
+        (dtype,) = dtypes
         if np.issubdtype(dtype, np.floating):
             values = values.astype(dtype)
     return values

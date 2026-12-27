@@ -19,6 +19,7 @@ Run directly:
 from __future__ import annotations
 
 import sys
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 
@@ -98,8 +99,8 @@ def _random(n: int = 10, seed: int = 0, values=None) -> Dataset:
     return ds
 
 
-def _xyz(zone) -> npt.NDArray[np.float64]:
-    return np.column_stack([np.ravel(zone[n]).astype(np.float64) for n in "xyz"])
+def _xyz(zone, names: str = "xyz") -> npt.NDArray[np.float64]:
+    return np.column_stack([np.ravel(zone[n]).astype(np.float64) for n in names])
 
 
 def _triangle_area(zone) -> float:
@@ -155,6 +156,76 @@ def _assert_plane(zone, level: float) -> None:
     np.testing.assert_allclose(np.ravel(zone["f"]), level, atol=1e-12)
 
 
+def _facets(zone) -> list[tuple[tuple[float, ...], ...]]:
+    """Return the triangles by their points, each from its least, turn kept."""
+    xyz = _xyz(zone).round(12)
+    out = []
+    for triangle in np.asarray(zone.node_map):
+        rows = [tuple(xyz[k].tolist()) for k in triangle]
+        start = rows.index(min(rows))
+        out.append(tuple(rows[start:] + rows[:start]))
+    return sorted(out)
+
+
+def _normals(zone) -> npt.NDArray[np.float64]:
+    xyz = _xyz(zone)
+    t = np.asarray(zone.node_map)
+    a, b, c = (xyz[t[:, k]] for k in range(3))
+    return np.cross(b - a, c - a)
+
+
+def _prism(x, y, values=None) -> Dataset:
+    """Return a polygon of points ``x``, ``y`` raised to a unit-high polyhedron."""
+    m = len(x)
+    if 0.5 * (x * np.roll(y, -1) - np.roll(x, -1) * y).sum() < 0.0:
+        x, y = x[::-1], y[::-1]  # counterclockwise
+    z = np.r_[np.zeros(m), np.ones(m)]
+    faces = [list(range(m))[::-1], [m + k for k in range(m)]]
+    faces += [[k, (k + 1) % m, m + (k + 1) % m, m + k] for k in range(m)]
+    ds = Dataset()
+    ds.create_poly_zone(
+        zone_type="FEPOLYHEDRON",
+        data={"x": np.r_[x, x], "y": np.r_[y, y], "z": z, "f": z.copy()},
+        face_nodes=np.concatenate(faces),
+        face_node_counts=[len(f) for f in faces],
+        face_left_elements=np.zeros(len(faces), dtype=int),
+        face_right_elements=np.full(len(faces), -1),
+    )
+    ds.set_grid("x", "y", "z")
+    assert not ds.validate(raise_errors=False)
+    return ds
+
+
+def _as_polyhedra(ds: Dataset) -> Dataset:
+    """Return the bricks of the first zone of *ds* as a FEPOLYHEDRON zone."""
+    fe = ds.to_fe()
+    zone = fe.zones[0]
+    cells = np.asarray(zone.node_map)
+    outward = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [3, 7, 6, 2], [0, 4, 7, 3]]
+    outward.append([1, 2, 6, 5])
+    faces = cells[:, outward].reshape(-1, 4)
+    owner = np.repeat(np.arange(len(cells)), len(outward))
+    _, first, inverse = np.unique(
+        np.sort(faces, axis=1), axis=0, return_index=True, return_inverse=True
+    )
+    inverse = np.ravel(inverse)
+    right = np.full(len(first), -1)
+    second = np.ones(len(faces), dtype=bool)
+    second[first] = False
+    right[inverse[second]] = owner[second]
+    out = Dataset()
+    out.create_poly_zone(
+        zone_type="FEPOLYHEDRON",
+        data={name: np.ravel(zone[name]) for name in fe.variable_names},
+        face_nodes=faces[first].ravel(),
+        face_node_counts=np.full(len(first), 4),
+        face_left_elements=owner[first],
+        face_right_elements=right,
+    )
+    out.set_grid("x", "y", "z")
+    return out
+
+
 # ======================================================================================
 # Surfaces
 # ======================================================================================
@@ -190,6 +261,51 @@ class TestSurfaces:
         assert iso.zone_type is ZoneType.ORDERED
         assert iso.dimensions == cut.dimensions
         np.testing.assert_allclose(_xyz(iso), _xyz(cut), atol=1e-12)
+
+    @pytest.mark.parametrize("dimension", [2, 3])
+    def test_ordered_saddle(self, dimension: int) -> None:
+        """Lines crossing the value from either side give the FE zone's surface.
+
+        Demonstrates:
+        - A block is cut ordered only when its lines all cross the same way;
+          otherwise a face between them, its nodes above and below in turn,
+          is cut as the cells cut one by one cut it
+        """
+        g = np.array([0.0, 1.0])
+        grids = np.meshgrid(*[g] * dimension, indexing="ij")
+        ds = Dataset()
+        data = dict(zip("xyz", grids, strict=False))
+        data["f"] = (2.0 * grids[0] - 1.0) * (2.0 * grids[1] - 1.0)
+        ds.create_ordered_zone(data=data)
+        ds.set_grid(*"xyz"[:dimension])
+        (iso,) = ds.isosurface("f", -0.25).zones
+        (fe,) = ds.to_fe().isosurface("f", -0.25).zones
+        assert iso.zone_type is fe.zone_type
+        assert iso.num_elements == fe.num_elements == 2 ** (dimension - 1)
+        names = "xyz"[:dimension]
+        np.testing.assert_array_equal(_xyz(iso, names), _xyz(fe, names))
+        np.testing.assert_array_equal(np.asarray(iso.node_map), fe.node_map)
+
+    @pytest.mark.parametrize("level", [-0.4, -0.5])
+    @pytest.mark.parametrize("fe", [False, True])
+    def test_facing_at_nodes(self, level: float, fe: bool) -> None:
+        """Joined ordered blocks face the way the field grows, at nodes too.
+
+        Demonstrates:
+        - A point at a node keeps the way of the edge it was cut on: at -0.5,
+          a layer of nodes, the triangles face -x as at -0.4
+        """
+        ds = Dataset()
+        g = np.array([0.0, 1.0])
+        for y0 in (0.0, 1.0):
+            x, y, z = np.meshgrid([0.0, 0.5, 1.0], g + y0, g, indexing="ij")
+            ds.create_ordered_zone(data={"x": x, "y": y, "z": z, "f": -x})
+        ds.set_grid("x", "y", "z")
+        ds = ds.to_fe() if fe else ds
+        (iso,) = ds.isosurface("f", level, group="all").zones
+        normals = _normals(iso)
+        assert (normals[:, 0] < 0.0).all()
+        np.testing.assert_allclose(normals[:, 1:], 0.0, atol=1e-15)
 
     def test_sphere(self) -> None:
         """A sphere is closed, faces outward, and holds the value exactly.
@@ -290,6 +406,68 @@ class TestSurfaces:
         normal = np.sign(np.cross(b - a, c - a)[:, 0])
         np.testing.assert_array_equal(normal, -np.asarray(iso["side"]))
         assert sorted(normal.tolist()) == [-1.0, -1.0, 1.0, 1.0]
+
+    @pytest.mark.parametrize("group", ["zone", "all", "region"])
+    def test_ridge_grouped(self, group: str) -> None:
+        """A zone far away changes neither sheet of a ridge, nor its values.
+
+        Demonstrates:
+        - Joining zones drops only a cell repeating one of another zone and
+          facing the same way: the two sheets of one zone are not repeats
+        """
+        g = np.linspace(0.0, 1.0, 3)
+        ds = Dataset()
+        for shift in (0.0, 5.0):
+            x, y, z = np.meshgrid(g + shift, g[:2], g[:2], indexing="ij")
+            ds.create_ordered_zone(
+                data={
+                    "x": x,
+                    "y": y,
+                    "z": z,
+                    "v": -2.0 * abs(x - shift - 0.5),
+                    "side": np.array([-1.0, 1.0]).reshape(2, 1, 1),
+                },
+                locations={"side": "cell_centered"},
+            )
+        ds.set_grid("x", "y", "z")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            out = ds.isosurface("v", 0.0, group=group)
+        assert sum(z.num_elements for z in out.zones) == 8
+        for zone in out.zones:
+            normal = np.sign(_normals(zone)[:, 0])
+            np.testing.assert_array_equal(normal, -np.asarray(zone["side"]))
+        sides = np.concatenate([np.asarray(z["side"]) for z in out.zones])
+        assert sorted(sides.tolist()) == [-1.0] * 4 + [1.0] * 4
+
+    @pytest.mark.parametrize("level", [0.0, 1.0])
+    @pytest.mark.parametrize("fe", [False, True])
+    def test_nodes_at_value_joined(self, level: float, fe: bool) -> None:
+        """Blocks meeting at a face of nodes at the value give one block's surface.
+
+        Demonstrates:
+        - Every triangle, and the way it faces, is the whole block's: sheets
+          along the face between the blocks are neither lost nor repeated
+        """
+
+        def integers(rng, n):
+            return np.round(rng.uniform(-1.5, 1.5, (n, n, n)))
+
+        n = 12
+        whole = _random(n, seed=3, values=integers)
+        x, y, z, v = (np.asarray(whole.zones[0][k]) for k in "xyzv")
+        split = Dataset()
+        for lo, hi in ((0, 7), (6, n)):
+            split.create_ordered_zone(
+                data={"x": x[lo:hi], "y": y[lo:hi], "z": z[lo:hi], "v": v[lo:hi]}
+            )
+        split.set_grid("x", "y", "z")
+        if fe:
+            whole, split = whole.to_fe(), split.to_fe()
+        assert (v[6] == level).any()
+        (one,) = whole.isosurface("v", level).zones
+        (two,) = split.isosurface("v", level, group="all").zones
+        assert _facets(one) == _facets(two)
 
     def test_value_outside(self) -> None:
         """A value no node reaches, or only the lowest nodes, gives no zone."""
@@ -398,6 +576,39 @@ class TestZoneTypes:
         if cut.zone_type is ZoneType.FEQUADRILATERAL:
             assert _triangle_area(iso) == pytest.approx(_quad_area(cut))
 
+    @pytest.mark.parametrize(
+        ("x", "y", "area"),
+        [
+            ([0.0, 3.0, 3.0, 2.0, 2.0, 1.0, 1.0, 0.0], [0, 0, 2, 2, 1, 1, 2, 2], 5.0),
+            ([-1.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 3.5], 2.5),
+        ],
+        ids=["u", "arrowhead"],
+    )
+    def test_concave_polyhedra(self, x, y, area: float) -> None:
+        """A concave cell's surface covers its section, and only it.
+
+        Demonstrates:
+        - A ring not winding once about its middle is cut into triangles of
+          its own points, a quadrilateral across the diagonal inside it
+        """
+        ds = _prism(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
+        (iso,) = ds.isosurface("f", 0.5).zones
+        assert _triangle_area(iso) == pytest.approx(area)
+        assert (_normals(iso)[:, 2] > 0.0).all()
+
+    @pytest.mark.parametrize("seed", [0, 1])
+    def test_polyhedra_as_bricks(self, seed: int) -> None:
+        """Bricks given as polyhedra give the bricks' surface, saddles and all.
+
+        Demonstrates:
+        - A convex face crossed four times joins its nodes above the value, as
+          a brick's face does, whatever its nodes are numbered
+        """
+        ds = _random(6, seed=seed)
+        (bricks,) = ds.to_fe().isosurface("v", 0.1).zones
+        (poly,) = _as_polyhedra(ds).isosurface("v", 0.1).zones
+        assert _facets(poly) == _facets(bricks)
+
     def test_tetrahedra(self) -> None:
         """Tetrahedra give a triangle or a quadrilateral split in two per cell."""
         ds = _ball(9).to_fe()
@@ -485,6 +696,44 @@ class TestLines:
         pieces = sorted(sorted(xs[list(cell)].tolist()) for cell in zone.node_map)
         assert pieces == [[0.0, 1.0], [2.0, 3.0]]
 
+    def test_polygon_numbering(self) -> None:
+        """A polygon's saddle is cut by its nodes, not by how they are numbered.
+
+        Demonstrates:
+        - Every numbering, either way round, cuts as the quadrilateral does:
+          the nodes above the value joined across it
+        """
+        x = np.array([0.0, 2.0, 2.0, 0.0])
+        y = np.array([0.0, 0.0, 1.0, 1.0])
+        v = np.array([1.0, -2.0, 3.0, -1.0])
+
+        def lines(zone) -> list:
+            xy = _xyz(zone, "xy").round(12)
+            return sorted(sorted(tuple(xy[k]) for k in cell) for cell in zone.node_map)
+
+        quad = Dataset()
+        quad.create_fe_zone(
+            zone_type="FEQUADRILATERAL",
+            node_map=[[0, 1, 2, 3]],
+            data={"x": x, "y": y, "v": v},
+        )
+        quad.set_grid("x", "y")
+        expected = lines(quad.isosurface("v", 0.0).zones[0])
+        ring = np.arange(4)
+        for turn in range(4):
+            for way in (1, -1):
+                order = np.roll(np.arange(4), turn)[::way]
+                ds = Dataset()
+                ds.create_poly_zone(
+                    zone_type="FEPOLYGON",
+                    data={"x": x[order], "y": y[order], "v": v[order]},
+                    face_nodes=np.column_stack([ring, np.roll(ring, -1)]).ravel(),
+                    face_left_elements=np.full(4, 0 if way == 1 else -1),
+                    face_right_elements=np.full(4, -1 if way == 1 else 0),
+                )
+                ds.set_grid("x", "y")
+                assert lines(ds.isosurface("v", 0.0).zones[0]) == expected
+
     def test_points(self) -> None:
         """A line zone gives the points where its variable takes the value."""
         x = np.linspace(0.0, 1.0, 11)
@@ -525,6 +774,29 @@ class TestGroups:
         for zone in out.zones:
             _assert_closed(zone)
             assert zone.title.startswith("Isosurface: v = 0.2")
+
+    def test_many_regions(self) -> None:
+        """Each closed piece is a region of its own, with its own values.
+
+        Demonstrates:
+        - Regions take their points and values from the whole surface, cut once
+        """
+        n = 17
+        g = np.arange(n, dtype=float)
+        x, y, z = np.meshgrid(g, g, g[:5], indexing="ij")
+        v = np.zeros_like(x)
+        v[2::4, 2::4, 2] = np.arange(1.0, 17.0).reshape(4, 4)
+        ds = Dataset()
+        ds.create_ordered_zone(data={"x": x, "y": y, "z": z, "v": v, "w": v + x})
+        ds.set_grid("x", "y", "z")
+        out = ds.isosurface("v", 0.5, group="region")
+        assert len(out.zones) == 16
+        for zone in out.zones:
+            np.testing.assert_allclose(zone["v"], 0.5, atol=1e-14)
+            np.testing.assert_allclose(
+                np.asarray(zone["w"]) - np.asarray(zone["x"]), 0.5, atol=1e-13
+            )
+            _assert_closed(zone, -1.0, -1.0)
 
     def test_passive(self) -> None:
         """A zone where the variable is passive is not cut."""
