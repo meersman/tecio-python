@@ -1169,6 +1169,28 @@ class TestInterfaces:
         assert [z.num_elements for z in out.zones] == [900]
         assert max(found) <= 2 * 2 * 2 * 901  # each face point, each way, and one more
 
+    def test_graded_two_axes_search(self, monkeypatch) -> None:
+        """Bounds growing along x and along y keep the search near each point.
+
+        As :meth:`test_far_bound_search`, with 401 points along x and y from 0,
+        then 1e-7 to 1e8 in 40 steps, so groups of points by their largest
+        bound are shells about the origin, and all meet.
+        """
+        found = self._spy_pairs(monkeypatch)
+        xs = np.r_[np.linspace(0, 1, 401), np.geomspace(1, 1e8, 101)[1:]]
+        ys = np.r_[0.0, np.geomspace(1e-7, 1e8, 40)]
+        ds = Dataset()
+        for z0 in (-1.0, 0.0):
+            grid = np.meshgrid(xs, ys, [z0, z0 + 1], indexing="ij")
+            ds.create_ordered_zone(
+                data={c: g.astype(np.float32) for c, g in zip("xyz", grid, strict=True)}
+            )
+        ds.set_grid("x", "y", "z")
+        out = ds.slice(z=0.0, group="all")
+        assert [z.num_nodes for z in out.zones] == [501 * 41]
+        assert [z.num_elements for z in out.zones] == [500 * 40]
+        assert max(found) <= 2 * 2 * 4 * 501 * 41  # each face point, each way
+
     @pytest.mark.parametrize("group", ["all", "region"])
     def test_mixed_precision(self, group: str) -> None:
         """Blocks storing x and y in other precisions join along their face.

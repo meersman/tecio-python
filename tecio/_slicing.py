@@ -853,6 +853,7 @@ def _meeting(ones: list[_Group], others: list[_Group]) -> list[tuple[int, int]]:
 
 
 _CROWD = 8  # candidates per point in their cubes beyond which axes are searched apart
+_SPREAD = 8  # visits per point of groups meeting beyond which axes are searched apart
 
 
 def _within(
@@ -866,7 +867,9 @@ def _within(
     Only the bounds of the points searched widen a search. Where those cubes
     hold more than :data:`_CROWD` points each, as where a bound along one axis
     is far over the cells along another, they are searched by
-    :func:`_within_axes`.
+    :func:`_within_axes`, as are all points where groups meeting would visit
+    each more than :data:`_SPREAD` times, as where bounds grow along two axes
+    and the groups, shells about the origin, all meet.
     """
     from scipy.spatial import KDTree
 
@@ -874,6 +877,10 @@ def _within(
         _groups(coords, bound, one, _exponent(bound[one].max(axis=1))),
         _groups(coords, bound, other, _exponent(bound[other].max(axis=1))),
     )
+    meeting = _meeting(*sides)
+    visits = sum(len(sides[0][n].points) + len(sides[1][k].points) for n, k in meeting)
+    if visits > _SPREAD * (len(one) + len(other)):
+        return _within_axes(coords, bound, one, other)
     trees: dict[tuple[int, int], Any] = {}
 
     def tree(side: int, n: int) -> Any:
@@ -882,7 +889,7 @@ def _within(
         return trees[side, n]
 
     found_i, found_j = [], []
-    for n, k in _meeting(*sides):
+    for n, k in meeting:
         g, h = sides[0][n], sides[1][k]
         reach = float((g.reach + h.reach).max()) * (1.0 + 4.0 * _EPS)
         # counted first, not listed
