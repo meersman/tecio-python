@@ -1067,15 +1067,18 @@ class TestInterfaces:
         return found
 
     @staticmethod
-    def _float32_blocks(blocks, n: int) -> Dataset:
-        """Blocks of ``((x0, x1), (y0, y1))`` and z = 0 to 1, *n* points along x."""
+    def _float32_blocks(blocks, n: int, names: str = "xyz") -> Dataset:
+        """Blocks of ``((x0, x1), (y0, y1))`` and z = 0 to 1, *n* points along x.
+
+        The axes are named *names*: ``"xzy"`` puts the blocks along z.
+        """
         ds = Dataset()
         for (x0, x1), (y0, y1) in blocks:
             grid = np.meshgrid(
                 np.linspace(x0, x1, n), [y0, y1], [0.0, 1.0], indexing="ij"
             )
             ds.create_ordered_zone(
-                data={c: g.astype(np.float32) for c, g in zip("xyz", grid, strict=True)}
+                data={c: g.astype(np.float32) for c, g in zip(names, grid, strict=True)}
             )
         ds.set_grid("x", "y", "z")
         return ds
@@ -1089,26 +1092,30 @@ class TestInterfaces:
         ],
         ids=["near", "far along x", "far along y"],
     )
-    def test_apart_search(self, blocks, monkeypatch) -> None:
+    @pytest.mark.parametrize("names", ["xyz", "xzy"], ids=["along y", "along z"])
+    def test_apart_search(self, blocks, names: str, monkeypatch) -> None:
         """Zones whose boxes are apart make no candidate pairs, however fine."""
         found = self._spy_pairs(monkeypatch)
-        out = self._float32_blocks(blocks, 1601).slice(z=0.5, group="all")
+        ds = self._float32_blocks(blocks, 1601, names)
+        out = ds.slice(**{names[2]: 0.5}, group="all")
         assert [z.num_nodes for z in out.zones] == [2 * 2 * 1601]
         assert found == [0]
 
+    @pytest.mark.parametrize("names", ["xyz", "xzy"], ids=["along y", "along z"])
     @pytest.mark.parametrize("offset", [0.0, 1e6])
-    def test_meeting_search(self, offset: float, monkeypatch) -> None:
-        """Zones meeting far along y search little along x, however fine.
+    def test_meeting_search(self, offset: float, names: str, monkeypatch) -> None:
+        """Zones meeting far along y or z search little along x, however fine.
 
-        Blocks at y = *offset* to +1 and +1 to +2 share a face along x with
-        1601 points, where a rounding of y is far over a cell along x.
+        Blocks at y (or z) = *offset* to +1 and +1 to +2 share a face along x
+        with 1601 points, where a rounding of y is far over a cell along x.
         """
         found = self._spy_pairs(monkeypatch)
         blocks = [
             ((0.0, 1.0), (offset, offset + 1)),
             ((0.0, 1.0), (offset + 1, offset + 2)),
         ]
-        out = self._float32_blocks(blocks, 1601).slice(z=0.5, group="all")
+        ds = self._float32_blocks(blocks, 1601, names)
+        out = ds.slice(**{names[2]: 0.5}, group="all")
         assert [z.num_nodes for z in out.zones] == [3 * 1601]
         assert max(found) <= 3 * 2 * 1601  # each interface point, each way
 

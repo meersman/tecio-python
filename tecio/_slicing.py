@@ -724,8 +724,11 @@ def _join(members: Sequence[Member], coords: FloatArray, tolerance: float) -> In
     a, b, distance = a[ok], b[ok], np.sqrt((delta[ok] ** 2).sum(axis=1))
     a, b, distance = _mutual_nearest(a, b, distance, member, count)
     labels = _cut._components(a, b, count)
-    if _mixed(labels, member):
-        labels = _greedy(a, b, distance, member, count)
+    mixed = _mixed(labels, member)
+    if mixed.any():  # those joined again, nearest first; the rest stay
+        redo = mixed[labels[a]]
+        again = _greedy(a[redo], b[redo], distance[redo], member, count)
+        labels = np.where(mixed[labels], count + again, labels)
     _, first, inverse = np.unique(labels, return_index=True, return_inverse=True)
     return first[inverse.ravel()].astype(np.int64)
 
@@ -838,14 +841,16 @@ def _mutual_nearest(
     return a[mutual], b[mutual], distance[mutual]
 
 
-def _mixed(labels: IntArray, member: IntArray) -> bool:
-    """Return whether a joined point holds two points of one member.
+def _mixed(labels: IntArray, member: IntArray) -> npt.NDArray[np.bool_]:
+    """Return which labels are on two points of one member.
 
     Returns:
-        ``True`` if a label is on two points of a member.
+        A flag per label, ``True`` where it holds two points of a member.
     """
     pairs = np.unique(np.column_stack([labels, member]), axis=0)
-    return len(pairs) < len(labels)
+    held = np.bincount(pairs[:, 0], minlength=len(labels))
+    size = np.bincount(labels, minlength=len(labels))
+    return held < size
 
 
 def _greedy(
