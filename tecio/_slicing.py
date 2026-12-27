@@ -717,7 +717,8 @@ def _join(members: Sequence[Member], coords: FloatArray, tolerance: float) -> In
         for m in members
     ])
     bound = np.maximum(rounding, tolerance)
-    a, b = _near_pairs(coords, bound.max(axis=1))
+    scale = _axis_scale(bound)  # a power of two per axis: exact
+    a, b = _near_pairs(coords * scale, (bound * scale).max(axis=1))
     a, b = a[member[a] != member[b]], b[member[a] != member[b]]
     delta = np.abs(coords[a] - coords[b])
     ok = (delta <= np.maximum(bound[a], bound[b])).all(axis=1)
@@ -728,6 +729,20 @@ def _join(members: Sequence[Member], coords: FloatArray, tolerance: float) -> In
         labels = _greedy(a, b, distance, member, count)
     _, first = np.unique(labels, return_index=True)
     return first[labels].astype(np.int64)
+
+
+def _axis_scale(bound: FloatArray) -> FloatArray:
+    """Return a power of two per axis bringing its typical bound near 1.
+
+    So a mesh far from the origin along one axis, its bound there large,
+    searches no wider along another.
+    """
+    scale = np.ones(bound.shape[1])
+    for axis in range(bound.shape[1]):
+        values = bound[:, axis][bound[:, axis] > 0.0]
+        if len(values):
+            scale[axis] = np.ldexp(1.0, -int(np.frexp(np.median(values))[1]))
+    return scale
 
 
 def _near_pairs(coords: FloatArray, radius: FloatArray) -> tuple[IntArray, IntArray]:
@@ -792,7 +807,6 @@ def _greedy(
     Returns:
         The label of each point.
     """
-    parent = list(range(count))
     held: dict[int, set[int]] = {}
 
     def root(i: int) -> int:
@@ -801,6 +815,8 @@ def _greedy(
             i = parent[i]
         return i
 
+    points = np.unique(np.r_[a, b])  # the others are their own
+    parent = dict(zip(points.tolist(), points.tolist(), strict=True))
     for k in np.argsort(distance, kind="stable"):
         ra, rb = root(int(a[k])), root(int(b[k]))
         if ra == rb:
@@ -812,7 +828,9 @@ def _greedy(
             continue
         parent[rb] = ra
         held[ra] = ma | mb
-    return np.array([root(i) for i in range(count)], dtype=np.int64)
+    labels = np.arange(count, dtype=np.int64)
+    labels[points] = [root(i) for i in points.tolist()]
+    return labels
 
 
 def _cell_sources(pieces: Sequence[Piece]) -> tuple[IntArray, IntArray]:

@@ -1052,9 +1052,20 @@ class TestInterfaces:
             line = ds.slice_line((0.01, 0.5, 0.5), (0.9, 0.5, 0.5), tolerance=0.03)
         assert (len(plane.zones), len(line.zones)) == (1, 1)
 
-    @pytest.mark.parametrize("far", [10.0, 1e6])
-    def test_far_zone_search(self, far: float, monkeypatch) -> None:
-        """A distant float32 zone does not widen the search of a fine one."""
+    @pytest.mark.parametrize(
+        ("far", "offset", "dims"),
+        [(10.0, 0.0, 2), (1e6, 0.0, 2), (10.0, 1e6, 2), (10.0, 1e6, 3)],
+        ids=["near", "far zone", "far along y", "far along z"],
+    )
+    def test_far_zone_search(
+        self, far: float, offset: float, dims: int, monkeypatch
+    ) -> None:
+        """A float32 mesh far away, or far along another axis, does not widen the search.
+
+        A fine block x = 0 to 1 and a coarse one at x = *far*, both at y (in 2-D)
+        or z (in 3-D) = *offset*, where a rounding of y or z is far over a cell
+        along x.
+        """
         found = []
         near_pairs = _slicing._near_pairs
 
@@ -1066,14 +1077,19 @@ class TestInterfaces:
         monkeypatch.setattr(_slicing, "_near_pairs", spy)
         ds = Dataset()
         for x0, n in ((0.0, 2001), (far, 2)):
-            i, j = np.meshgrid(np.linspace(x0, x0 + 1.0, n), [0.0, 1.0], indexing="ij")
+            axes = [np.linspace(x0, x0 + 1.0, n), [0.0, 1.0], [0.0, 1.0]][:dims]
+            grid = list(np.meshgrid(*axes, indexing="ij"))
+            grid[-1] = grid[-1] + offset
             ds.create_ordered_zone(
-                data={"x": i.astype(np.float32), "y": j.astype(np.float32)}
+                data={
+                    n: g.astype(np.float32) for n, g in zip("xyz", grid, strict=False)
+                }
             )
-        ds.set_grid("x", "y")
-        out = ds.slice(y=0.5, group="all")
-        assert [z.num_nodes for z in out.zones] == [2003]
-        assert found and max(found) <= 2 * 2003  # each point with itself, each way
+        ds.set_grid(*"xyz"[:dims])
+        out = ds.slice(**{"xyz"[dims - 1]: offset + 0.5}, group="all")
+        nodes = 2003 if dims == 2 else 2 * 2003
+        assert [z.num_nodes for z in out.zones] == [nodes]
+        assert found and max(found) <= 3 * nodes  # each point with itself, each way
 
     def test_one_point_of_a_zone(self) -> None:
         """A joined point never holds two points of one zone, even in a chain.
