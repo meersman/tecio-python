@@ -1149,6 +1149,47 @@ class TestInterfaces:
         assert [z.num_nodes for z in out.zones] == [801 * 5]
         assert max(found) <= 2 * 2 * 801 * 5  # each face point, each way, and one more
 
+    def test_far_bound_search(self, monkeypatch) -> None:
+        """A large bound far along an axis widens no search where cells are fine.
+
+        Two float32 blocks share the face z = 0, with 801 points along x from 0
+        to 1, then 100 more out to 1e8, where a rounding of x is about 48.
+        """
+        found = self._spy_pairs(monkeypatch)
+        xs = np.r_[np.linspace(0, 1, 801), np.geomspace(1, 1e8, 101)[1:]]
+        ds = Dataset()
+        for z0 in (-1.0, 0.0):
+            grid = np.meshgrid(xs, [0.0, 1.0], [z0, z0 + 1], indexing="ij")
+            ds.create_ordered_zone(
+                data={c: g.astype(np.float32) for c, g in zip("xyz", grid, strict=True)}
+            )
+        ds.set_grid("x", "y", "z")
+        out = ds.slice(z=0.0, group="all")
+        assert [z.num_nodes for z in out.zones] == [2 * 901]
+        assert [z.num_elements for z in out.zones] == [900]
+        assert max(found) <= 2 * 2 * 2 * 901  # each face point, each way, and one more
+
+    @pytest.mark.parametrize("group", ["all", "region"])
+    def test_mixed_precision(self, group: str) -> None:
+        """Blocks storing x and y in other precisions join along their face.
+
+        A stores x in float32 and y in float64, B the other way: at their face,
+        y = 1.1, x differs by a rounding of A and y by one of B.
+        """
+        ds = Dataset()
+        for (y0, y1), (x_type, y_type) in (
+            ((0.1, 1.1), (np.float32, np.float64)),
+            ((1.1, 2.1), (np.float64, np.float32)),
+        ):
+            x, y, z = np.meshgrid([1.1, 2.1, 3.1], [y0, y1], [0.0, 1.0], indexing="ij")
+            ds.create_ordered_zone(
+                data={"x": x.astype(x_type), "y": y.astype(y_type), "z": z}
+            )
+        ds.set_grid("x", "y", "z")
+        out = ds.slice(z=0.5, group=group)
+        assert [z.num_nodes for z in out.zones] == [9]
+        assert [z.num_elements for z in out.zones] == [4]
+
     @pytest.mark.parametrize("dims", [2, 3])
     @pytest.mark.parametrize("group", ["all", "region"])
     @pytest.mark.parametrize("b_end", [0.25, 0.3125])

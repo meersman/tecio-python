@@ -701,14 +701,15 @@ def _make_shapes(
 def _join(members: Sequence[Member], coords: FloatArray, tolerance: float) -> IntArray:
     """Return for each point the first point of another member at its place.
 
-    Points of two members may join where every coordinate differs by at most
-    the rounding of the nodes one of them comes from (:func:`_node_rounding`),
-    or by *tolerance*. Of these, a point joins only the nearest point, by Euclidean
-    distance, of each other member, and only if it is the nearest of its own
-    member to that point too, so exact matches win and a joined point is never
-    two points of a member: points of one member are apart, as within a zone
-    only shared nodes join cells. The test is local, so extending a slice,
-    moving the mesh, or a zone far away changes nothing.
+    Points of two members may join where each coordinate differs by at most
+    the rounding along it of the nodes either point comes from
+    (:func:`_node_rounding`), or by *tolerance*: zones may store coordinates
+    in different precisions. Of these, a point joins only the nearest point,
+    by Euclidean distance, of each other member, and only if it is the nearest
+    of its own member to that point too, so exact matches win and a joined
+    point is never two points of a member: points of one member are apart, as
+    within a zone only shared nodes join cells. The test is local, so
+    extending a slice, moving the mesh, or a zone far away changes nothing.
     """
     count = len(coords)
     member = np.repeat(np.arange(len(members)), [m.piece.num_points for m in members])
@@ -719,7 +720,7 @@ def _join(members: Sequence[Member], coords: FloatArray, tolerance: float) -> In
     bound = np.maximum(rounding, tolerance)
     a, b = _near_pairs(coords, bound, member, len(members))
     delta = np.abs(coords[a] - coords[b])
-    ok = (delta <= bound[a]).all(axis=1) | (delta <= bound[b]).all(axis=1)
+    ok = (delta <= np.maximum(bound[a], bound[b])).all(axis=1)
     # rank by Euclidean distance: the largest coordinate difference ties often
     a, b, distance = a[ok], b[ok], np.sqrt((delta[ok] ** 2).sum(axis=1))
     a, b, distance = _mutual_nearest(a, b, distance, member, count)
@@ -733,19 +734,17 @@ def _join(members: Sequence[Member], coords: FloatArray, tolerance: float) -> In
     return first[inverse.ravel()].astype(np.int64)
 
 
-_FLOOR = 2.0**-10  # of the largest bound on an axis: the least a search reaches
-
-
 def _near_pairs(
     coords: FloatArray, bound: FloatArray, member: IntArray, count: int
 ) -> tuple[IntArray, IntArray]:
     """Return pairs of points of two members that may be at one place, each way.
 
-    A pair may be at one place if one point is within the bound of the other
-    on every axis. Each member's points in the overlaps of its box with
-    those of the others, grown by their largest bound, are searched against
-    the points of those others: points of one member are never paired. Boxes are
-    grown outward a little more, against rounding: the caller tests the pairs.
+    A pair may be at one place if along every axis the points are within the
+    sum of their bounds. Each member's points in the overlaps of its box with
+    those of the later members, grown by their largest bounds, are searched
+    against the points of those members: points of one member are never
+    paired. Boxes are grown outward a little more, against rounding: the
+    caller tests the pairs.
     """
     empty = np.zeros(0, np.int64)
     starts = np.searchsorted(member, np.arange(count + 1))
@@ -758,13 +757,13 @@ def _near_pairs(
     grow = np.array([bound[spans[m]].max(axis=0) for m in present])
     found_a, found_b = [], []
     for n, m in enumerate(present):
-        # each member against the points of the others in the overlaps
-        reach = np.maximum(grow[n], grow)
+        # each member against the points of the later ones in the overlaps
+        reach = grow[n] + grow
         box_lo, box_hi = _outward(
             np.maximum(lo[n], lo) - reach, np.minimum(hi[n], hi) + reach
         )
         meets = np.asarray((box_lo <= box_hi).all(axis=1))
-        meets[n] = False
+        meets[: n + 1] = False
         if not meets.any():
             continue
         near = np.flatnonzero(meets)
@@ -781,9 +780,6 @@ def _near_pairs(
     if not found_a:
         return empty, empty
     a, b = np.concatenate(found_a), np.concatenate(found_b)
-    span = np.int64(len(coords))
-    key = np.unique(np.minimum(a, b) * span + np.maximum(a, b))
-    a, b = key // span, key % span
     return np.r_[a, b], np.r_[b, a]
 
 
@@ -799,45 +795,105 @@ def _inside(
     return np.asarray(((points >= lo) & (points <= hi)).all(axis=1))
 
 
+def _exponent(radius: FloatArray) -> IntArray:
+    """Return the binary exponent of each radius, the least int32 for zero."""
+    exponent = np.frexp(radius)[1].astype(np.int64)
+    return np.where(radius > 0.0, exponent, np.iinfo(np.int32).min)
+
+
+@dataclass
+class _Group:
+    """Points whose bounds are within a factor 2, their box and largest bounds."""
+
+    points: IntArray
+    lo: FloatArray
+    hi: FloatArray
+    reach: FloatArray
+
+
+def _groups(
+    coords: FloatArray, bound: FloatArray, points: IntArray, key: IntArray
+) -> list[_Group]:
+    """Return *points* grouped by *key*, an integer or a row of them per point."""
+    if not len(points):
+        return []
+    _, inverse = np.unique(key, axis=0, return_inverse=True)
+    inverse = inverse.ravel()
+    order = np.argsort(inverse, kind="stable")
+    inverse = inverse[order]
+    cuts = np.flatnonzero(np.r_[True, inverse[1:] != inverse[:-1], True])
+    groups = []
+    for start, stop in zip(cuts[:-1], cuts[1:], strict=True):
+        picked = points[order[start:stop]]
+        place = coords[picked]
+        groups.append(
+            _Group(
+                picked, place.min(axis=0), place.max(axis=0), bound[picked].max(axis=0)
+            )
+        )
+    return groups
+
+
+def _meeting(ones: list[_Group], others: list[_Group]) -> list[tuple[int, int]]:
+    """Return the pairs of groups whose boxes are within the sum of their bounds."""
+    if not ones or not others:
+        return []
+    lo = np.array([g.lo for g in others])
+    hi = np.array([g.hi for g in others])
+    reach = np.array([g.reach for g in others])
+    pairs = []
+    for n, g in enumerate(ones):
+        grow = g.reach + reach
+        box_lo, box_hi = _outward(
+            np.maximum(g.lo, lo) - grow, np.minimum(g.hi, hi) + grow
+        )
+        meets = np.flatnonzero((box_lo <= box_hi).all(axis=1))
+        pairs.extend((n, int(k)) for k in meets)
+    return pairs
+
+
 _CROWD = 8  # candidates per point in their cubes beyond which axes are searched apart
 
 
 def _within(
     coords: FloatArray, bound: FloatArray, one: IntArray, other: IntArray
 ) -> tuple[IntArray, IntArray]:
-    """Return ``(point of one, point of other)`` for others within a point's bound.
+    """Return ``(point of one, point of other)`` within the sum of their bounds.
 
-    Each point of *one* is searched in the cube of its largest bound, padded
-    against rounding: the caller tests the pairs. Where those cubes hold more
-    than :data:`_CROWD` points each, as where a bound along one axis is far
-    over the cells along another, they are searched by :func:`_within_axes`.
+    The points of each side are grouped by their largest bound within a factor
+    2, and each pair of groups that meet is searched in the cube of the sum of
+    their largest bounds, padded against rounding: the caller tests the pairs.
+    Only the bounds of the points searched widen a search. Where those cubes
+    hold more than :data:`_CROWD` points each, as where a bound along one axis
+    is far over the cells along another, they are searched by
+    :func:`_within_axes`.
     """
     from scipy.spatial import KDTree
 
-    top = np.maximum(bound[one].max(axis=0), bound[other].max(axis=0))
-    radius = np.maximum(bound[one], top * _FLOOR)
-    cube = radius.max(axis=1) * (1.0 + 4.0 * _EPS)
-    tree = KDTree(coords[other])
+    sides = (
+        _groups(coords, bound, one, _exponent(bound[one].max(axis=1))),
+        _groups(coords, bound, other, _exponent(bound[other].max(axis=1))),
+    )
+    trees: dict[tuple[int, int], Any] = {}
+
+    def tree(side: int, n: int) -> Any:
+        if (side, n) not in trees:
+            trees[side, n] = KDTree(coords[sides[side][n].points])
+        return trees[side, n]
+
     found_i, found_j = [], []
-    crowded = []
-    # groups of cube within a factor 2, each searched with its largest, or by
-    # axes if that cube holds many points: they are counted, not listed
-    exponent = np.where(cube > 0.0, np.frexp(cube)[1], np.iinfo(np.int32).min)
-    for value in np.unique(exponent):
-        picked = np.flatnonzero(exponent == value)
-        reach = float(cube[picked].max())
-        source = KDTree(coords[one[picked]])
-        if source.count_neighbors(tree, reach, p=np.inf) > _CROWD * len(picked):
-            crowded.append(picked)
-            continue
-        found = source.sparse_distance_matrix(
-            tree, reach, p=np.inf, output_type="ndarray"
-        )
-        found_i.append(one[picked[found["i"]]])
-        found_j.append(other[found["j"]])
-    if crowded:
-        picked = np.concatenate(crowded)
-        i, j = _within_axes(coords, radius[picked], one[picked], other)
+    for n, k in _meeting(*sides):
+        g, h = sides[0][n], sides[1][k]
+        reach = float((g.reach + h.reach).max()) * (1.0 + 4.0 * _EPS)
+        # counted first, not listed
+        many = _CROWD * (len(g.points) + len(h.points))
+        if tree(0, n).count_neighbors(tree(1, k), reach, p=np.inf) > many:
+            i, j = _within_axes(coords, bound, g.points, h.points)
+        else:
+            found = tree(0, n).sparse_distance_matrix(
+                tree(1, k), reach, p=np.inf, output_type="ndarray"
+            )
+            i, j = g.points[found["i"]], h.points[found["j"]]
         found_i.append(i)
         found_j.append(j)
     if not found_i:
@@ -846,42 +902,31 @@ def _within(
 
 
 def _within_axes(
-    coords: FloatArray, radius: FloatArray, one: IntArray, other: IntArray
+    coords: FloatArray, bound: FloatArray, one: IntArray, other: IntArray
 ) -> tuple[IntArray, IntArray]:
-    """Return ``(point of one, point of other)`` for others within a point's radius.
+    """Return ``(point of one, point of other)`` within the sum of their bounds.
 
-    Points of *one* are searched in groups whose radius is within a factor 2
-    on every axis, each group with coordinates scaled per axis by a power of
-    two, which is exact, to make its box a cube: a large radius along one axis
-    widens the search along no other.
+    The points of each side are grouped by their bound within a factor 2 on
+    every axis, and each pair of groups that meet is searched with coordinates
+    scaled per axis by a power of two, which is exact, to make the sum of
+    their largest bounds a cube: a large bound along one axis widens the
+    search along no other.
     """
     from scipy.spatial import KDTree
 
-    exponent = np.where(radius > 0.0, np.frexp(radius)[1], 0).astype(np.int64)
-    # one key per point from its exponents, each within 64 of the least
-    exponent -= exponent.min(axis=0)
-    key = (np.minimum(exponent, 63) << (6 * np.arange(exponent.shape[1]))).sum(axis=1)
-    order = np.argsort(key, kind="stable")
-    cuts = np.flatnonzero(np.r_[True, key[order][1:] != key[order][:-1], True])
-    by_axis = [np.argsort(coords[other, axis]) for axis in range(coords.shape[1])]
-    sorted_axis = [coords[other[o], axis] for axis, o in enumerate(by_axis)]
+    ones = _groups(coords, bound, one, _exponent(bound[one]))
+    others = _groups(coords, bound, other, _exponent(bound[other]))
     found_i, found_j = [], []
-    for start, stop in zip(cuts[:-1], cuts[1:], strict=True):
-        picked = order[start:stop]
-        points = one[picked]
-        reach = radius[picked].max(axis=0)
-        box_lo, box_hi = _outward(
-            coords[points].min(axis=0) - reach, coords[points].max(axis=0) + reach
+    for n, k in _meeting(ones, others):
+        g, h = ones[n], others[k]
+        reach = g.reach + h.reach
+        # each side in the box where it meets the other
+        lo, hi = _outward(
+            np.maximum(g.lo, h.lo) - reach, np.minimum(g.hi, h.hi) + reach
         )
-        # the others in the box: the narrowest strip along an axis, then all axes
-        lo_at = [np.searchsorted(v, box_lo[k]) for k, v in enumerate(sorted_axis)]
-        hi_at = [
-            np.searchsorted(v, box_hi[k], "right") for k, v in enumerate(sorted_axis)
-        ]
-        axis = int(np.argmin(np.subtract(hi_at, lo_at)))
-        strip = other[by_axis[axis][lo_at[axis] : hi_at[axis]]]
-        targets = strip[_inside(coords[strip], box_lo, box_hi)]
-        if not len(targets):
+        points = g.points[_inside(coords[g.points], lo, hi)]
+        targets = h.points[_inside(coords[h.points], lo, hi)]
+        if not len(points) or not len(targets):
             continue
         scale = np.where(reach > 0.0, np.ldexp(1.0, -np.frexp(reach)[1]), 1.0)
         cube = float((reach * scale).max()) * (1.0 + 4.0 * _EPS)
