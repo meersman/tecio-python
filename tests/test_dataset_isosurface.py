@@ -750,7 +750,8 @@ class TestZoneTypes:
             warnings.simplefilter("error")
             (iso,) = ds.isosurface("g", 4.0 / 3.0).zones
         assert _triangle_area(iso) == pytest.approx(2.0, rel=1e-6)
-        assert not _cut._contained(np.zeros((0, 3, 3)), np.eye(3)[None], 1e-9).size
+        surface = _cut._surface(np.eye(3)[None], np.full((1, 3), 1e-9))
+        assert not _cut._contained(np.zeros((0, 3, 3)), surface).size
 
     @pytest.mark.parametrize("offset", [0.0, 1e6])
     def test_layers_far_in_another_coordinate(self, offset: float) -> None:
@@ -772,6 +773,165 @@ class TestZoneTypes:
         (iso,) = ds.to_fe().isosurface("z", 0.5).zones
         assert iso.num_elements == 200
         assert _triangle_area(iso) == pytest.approx(1e-6, rel=1e-6)
+
+    @pytest.mark.parametrize("y", [0.0, 2.0**20])
+    def test_tetrahedron_points_apart(self, y: float) -> None:
+        """Points close to each other but not to a node they share stay apart.
+
+        Demonstrates:
+        - Halfway along two edges with a node in common, 64 roundings apart,
+          is two points: a point merges into another only if both are within
+          a rounding of their common node
+        """
+        dy = 2.0**-25
+        ds = Dataset()
+        ds.create_fe_zone(
+            zone_type="FETETRAHEDRON",
+            node_map=np.array([[0, 1, 2, 3]]),
+            data={
+                "x": np.array([0.0, 1.0, 0.0, 0.0]),
+                "y": y + np.array([0.0, 0.0, dy, 0.0]),
+                "z": np.array([0.0, 0.0, 0.0, 1.0]),
+            },
+        )
+        ds.set_grid("x", "y", "z")
+        (iso,) = ds.isosurface("z", 0.5).zones
+        assert iso.num_elements == 1
+        assert _triangle_area(iso) == pytest.approx(dy / 8.0, rel=1e-9)
+
+    @pytest.mark.parametrize("roundings", [16, 64])
+    @pytest.mark.parametrize("base", [2.0**20, 3e8])
+    def test_layers_as_tetrahedra(self, base: float, roundings: int) -> None:
+        """Thin layers of tetrahedra are cut whole, as the bricks they split.
+
+        Demonstrates:
+        - Each brick in six tetrahedra about its diagonal: their points on
+          the cut, halfway along edges a few roundings apart, stay apart
+        """
+        step = roundings * float(np.spacing(base))
+        x, y, z = np.meshgrid(
+            [base, base + 1.0], base + step * np.arange(11), [0.0, 1.0], indexing="ij"
+        )
+        bricks = Dataset()
+        bricks.create_ordered_zone(data={"x": x, "y": y, "z": z})
+        bricks.set_grid("x", "y", "z")
+        zone = bricks.to_fe().zones[0]
+        cells = np.asarray(zone.node_map)
+        kuhn = [(0, 1, 2, 6), (0, 2, 3, 6), (0, 3, 7, 6), (0, 7, 4, 6), (0, 4, 5, 6)]
+        kuhn.append((0, 5, 1, 6))
+        ds = Dataset()
+        ds.create_fe_zone(
+            zone_type="FETETRAHEDRON",
+            node_map=np.concatenate([cells[:, list(k)] for k in kuhn]),
+            data={name: np.asarray(zone[name]) for name in "xyz"},
+        )
+        ds.set_grid("x", "y", "z")
+        for cut in (bricks.to_fe(), ds):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                (iso,) = cut.isosurface("z", 0.5).zones
+            xyz = _xyz(iso) - [base, base, 0.0]
+            corners = xyz[np.asarray(iso.node_map)]
+            twice = np.cross(
+                corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
+            )
+            area = 0.5 * np.linalg.norm(twice, axis=1).sum()
+            assert area == pytest.approx(10 * step, rel=1e-9)
+
+    @pytest.mark.parametrize("change", ["raised", "far"])
+    def test_concave_unsure_one_way(self, change: str) -> None:
+        """A coordinate unsure for a face's warp, or its rounding, loosens no other.
+
+        One node of the U raised, or the U far from the origin in its height,
+        is unsure in height alone: the walls of its notch are not, and no
+        triangle enters it.
+
+        Demonstrates:
+        - How far a triangle may be off a face, for the face's warp or for
+          rounding, is taken along the direction measured, from the tolerance
+          of each coordinate, and of that face alone
+        """
+        ds = _prism(U_X, U_Y, U_VALUES["corners"])
+        z = np.asarray(ds.zones[0]["z"], dtype=np.float64).copy()
+        if change == "raised":
+            z[12] += 0.05
+        else:
+            z = 2.0**20 + z * 2.0**-23
+        ds.zones[0]["z"] = z
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            (iso,) = ds.isosurface("v", 0.0).zones
+        corners = _xyz(iso)[np.asarray(iso.node_map)]
+        weights = np.array([(p, q, 4 - p - q) for p in range(5) for q in range(5 - p)])
+        spread = np.einsum("sk,tkd->tsd", weights / 4.0, corners)
+        assert not _in_notch(spread[..., :2]).any()
+
+    @pytest.mark.parametrize("scale", [1e-4, 2.0**-23])
+    @pytest.mark.parametrize("axis", [0, 1])
+    def test_concave_warped_scaled(self, axis: int, scale: float) -> None:
+        """A warped concave cell squeezed along one coordinate is cut as before.
+
+        Demonstrates:
+        - Its faces are cut, and how far they are warped found, in the zone's
+          and the cell's frames, each coordinate by its extent: a face thin
+          one way does not lean that way, nor fold over the notch
+        """
+        name = "xy"[axis]
+
+        def cut(squeeze: float) -> tuple[int, list]:
+            ds = _prism(U_X, U_Y, U_VALUES["bottom"])
+            z = np.asarray(ds.zones[0]["z"], dtype=np.float64).copy()
+            z[4] += 0.05
+            ds.zones[0]["z"] = z
+            ds.zones[0][name] = np.asarray(ds.zones[0][name]) * squeeze
+            faces = []
+            real = _cut._inside_triangles
+
+            def spy(corners, boundary, warp=None):
+                faces.append(boundary)
+                return real(corners, boundary, warp)
+
+            with pytest.MonkeyPatch.context() as patch, warnings.catch_warnings():
+                patch.setattr(_cut, "_inside_triangles", spy)
+                warnings.simplefilter("error")
+                (iso,) = ds.isosurface("v", 0.0).zones
+            return iso.num_elements, faces
+
+        count, faces = cut(scale)
+        assert count == cut(1.0)[0]
+        assert faces
+        for boundary in faces:
+            middles = boundary.mean(axis=1)
+            middles[:, axis] /= scale
+            assert not _in_notch(middles[:, :2]).any()
+
+    def test_concave_section_far_and_thin(self) -> None:
+        """A section through a warped U, far off and thin along its height, is whole.
+
+        Demonstrates:
+        - Where a face's side crosses a triangle's plane is as unsure as the
+          plane, along the side: a face's edge through a triangle's corner
+          touches it there, not crosses it
+        """
+        ds = _prism(U_X, U_Y)
+        x, y, z = (np.asarray(ds.zones[0][n], dtype=np.float64).copy() for n in "xyz")
+        x[4] += 0.05  # an inner corner of the notch, below
+        m = len(U_X)
+        across = (x[:m] + x[m:]) / 2.0, (y[:m] + y[m:]) / 2.0  # the cut, flat
+        whole = 0.5 * abs(
+            np.dot(across[0], np.roll(across[1], -1))
+            - np.dot(np.roll(across[0], -1), across[1])
+        )
+        ds.zones[0]["x"] = 2.0**20 + 1e-4 * z
+        ds.zones[0]["y"] = 1e-4 * x
+        ds.zones[0]["z"] = y
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            (iso,) = ds.isosurface("f", 0.5).zones
+        xyz = _xyz(iso)[:, 1:] * [1e4, 1.0]
+        a, b, c = (xyz[np.asarray(iso.node_map)[:, k]] for k in range(3))
+        twice = (b - a)[:, 0] * (c - a)[:, 1] - (b - a)[:, 1] * (c - a)[:, 0]
+        assert 0.5 * np.abs(twice).sum() == pytest.approx(whole, rel=1e-6)
 
     @pytest.mark.parametrize("shift", [0.0, 3e8])
     @pytest.mark.parametrize("thin", [1e-4, 1e-10])

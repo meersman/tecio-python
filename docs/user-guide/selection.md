@@ -415,24 +415,30 @@ to keep only some.
   of its points that stay inside the cell, every point of them, not just a
   few: its projection's ears if they do, else the least area in all, a long
   ring's ears clipped one at a time first. A ring with none, or too long to
-  search, is left out with a warning rather than leave the cell. A face whose
-  nodes are off its plane, as a warped face is, does not make its cell
-  concave, and a triangle may be off the cell's faces by as much, along each
-  coordinate as far as the faces are warped along it. Whether a
+  search, is left out with a warning rather than leave the cell. Whether a
   triangle is inside is found with each coordinate scaled to the cell's
-  extent in it, and a triangle is too flat to keep only when it is flat to
-  a rounding of its points: a thin cell, as in a boundary layer, is cut as
-  a round one. Points next to each other in a ring, on edges with a node in
-  common, apart only by a rounding in each coordinate, as where the value
-  is a rounding off a node's, are one point, so such a value cuts the cell
-  as the node's value does.
+  extent in it, where the cell's faces are also cut into triangles: a thin
+  cell, as in a boundary layer, is cut as a round one. A face whose nodes are
+  off its plane, as a warped face is, does not make its cell concave, and a
+  triangle may be off that face, and that face alone, by as far as its nodes
+  are off each of its triangles. That and the rounding of each coordinate are
+  each taken along the direction a distance is measured in, so a cell unsure
+  in one coordinate, for a warped face or for being far from the origin in
+  it, is as sure as ever in the others. A triangle is too flat to keep only
+  when it is flat to a rounding of its points. Points next to each other in a
+  ring, on edges with a node in common and both a rounding from that node in
+  each coordinate, as where the value is a rounding off the node's, are one
+  point, so such a value cuts the cell as the node's value does; points
+  close to each other but not to a node, as halfway along edges a few
+  roundings apart, stay apart.
 - A face whose nodes are above and below the value in turn, a saddle, is cut
   the same from both its cells, so the surface has no holes where the zone has
   none. Each run of nodes below the value is cut off, the nodes above joined
   across the face, on bricks and on convex faces of polyhedra and polygons
   alike, however the nodes are numbered. A concave face or polygon is cut into
   triangles of its nodes first, the same for both its cells, so the surface or
-  contour line bends round inside it. An ordered zone whose lines cross the
+  contour line bends round inside it; it is found concave, and cut, with each
+  coordinate scaled to the zone's extent in it. An ordered zone whose lines cross the
   value from either side is cut cell by cell for this, unstructured.
 - A node at the value counts as above it: the surface is that just below the
   value, its points at such nodes merged. A layer of nodes at the value is cut
