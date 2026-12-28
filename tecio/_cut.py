@@ -24,7 +24,8 @@ are dropped. Polyhedra and polygons are cut through their faces.
 An isosurface is the same cut of a field: ``f`` is the value of a variable less
 the level, and a node at the level counts as above it. No face lies in a
 field's level: points are keyed by their edge, so the cells close into rings as
-the surface just below the level would, and points at a node merge after. A
+the surface just below the level would, and points at a node merge after, as
+do points next to each other in a ring a rounding of their own size apart. A
 face of a classic cell, cut once for each of its two cells, crossed four times
 pairs its crossings by sign, each run of nodes below the level cut off, the same
 from both cells. A face or polygon of a poly zone is cut once: convex, it pairs
@@ -910,6 +911,13 @@ def _field_piece(
     if not rings:
         return None
     coords = _apply(weights, src, None)
+    near = _coincident(rings, coords)
+    if near is not None:  # apart by a rounding, as cut a rounding off a node
+        merged, kept = near
+        weights, coords = sparse.csr_array(weights[kept]), coords[kept]
+        rings = _squeeze(rings, merged)
+        if not rings:
+            return None
     up = _uphill(weights, f, src.grid)
     concave = _ConcaveCells(src, ring_owner) if src.is_poly else None
     weights, coords, up, rings = _fan(weights, coords, up, rings, concave)
@@ -982,6 +990,43 @@ def _at_nodes(weights: Any) -> tuple[IntArray, sparse.csr_array]:
     return rank[np.ravel(inverse)].astype(np.int64), sparse.csr_array(
         weights[first[order]]
     )
+
+
+def _coincident(
+    rings: list[tuple[IntArray, IntArray]], coords: FloatArray
+) -> tuple[IntArray, IntArray] | None:
+    """Merge points next to each other in a ring that are one but for rounding.
+
+    Within a rounding of their coordinates and of their ring's extent, so of
+    its own cells, not the zone's: a value a rounding off a node's cuts its
+    edges a rounding from the node, as many points. Each merges into the
+    least of those it is one with, keeping that one's weights, so the cells
+    on either side of a face merge alike.
+
+    Returns:
+        The new index of each point and the points kept, ``None`` if none
+        merge.
+    """
+    starts, ends = [], []
+    eps = float(np.finfo(np.float64).eps)
+    for corners, _ in rings:
+        nearby = np.roll(corners, -1, axis=1)
+        a, b = coords[corners], coords[nearby]
+        extent = np.ptp(a, axis=1).max(axis=1, keepdims=True)
+        scale = np.maximum(np.abs(a).max(axis=2), np.abs(b).max(axis=2)) + extent
+        close = np.abs(a - b).max(axis=2) <= 64.0 * eps * scale
+        starts.append(corners[close])
+        ends.append(nearby[close])
+    start, end = np.concatenate(starts), np.concatenate(ends)
+    if not len(start):
+        return None
+    count = len(coords)
+    graph = sparse.csr_array((np.ones(len(start)), (start, end)), shape=(count, count))
+    _, label = csgraph.connected_components(graph, directed=False)
+    least = np.full(label.max() + 1, count, dtype=np.int64)
+    np.minimum.at(least, label, np.arange(count, dtype=np.int64))
+    kept, merged = np.unique(least[label], return_inverse=True)
+    return np.ravel(merged).astype(np.int64), kept
 
 
 def _squeeze(
@@ -1606,6 +1651,8 @@ def _crossed(
             axis=2,
         )
         crossed[row[_meets(flat[row], e, tolerance)]] = True
+    if not flat_t:  # no triangles
+        return crossed, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
     return crossed, np.concatenate(flat_t), np.concatenate(flat_b)
 
 
@@ -1713,6 +1760,8 @@ def _contained(
     tells. *known* marks those with a point on a side known to be inside, off
     the surface: no other is looked at.
     """
+    if not len(triangles):
+        return np.zeros(0, dtype=bool)
     crossed, level_t, level_b = _crossed(triangles, boundary, tolerance)
     out = ~crossed
     level = np.zeros(len(triangles), dtype=bool)

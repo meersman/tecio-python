@@ -712,6 +712,46 @@ class TestZoneTypes:
         x, y = spread[..., 0], spread[..., 1]  # in the notch by more than moved
         assert not ((np.abs(x - 1.5) < 0.5 - 2e-4) & (y > 1.0 + 2e-4)).any()
 
+    @pytest.mark.parametrize("shift", [0.0, 3e8])
+    @pytest.mark.parametrize("off", [-1, 0, 1], ids=["below", "at", "above"])
+    def test_concave_level_near_nodes(self, off: int, shift: float) -> None:
+        """A value a rounding off nodes cuts the cell as the value at them does.
+
+        At the notch's floor or a rounding below it the U is cut whole, a
+        rounding above it across its two arms.
+
+        Demonstrates:
+        - Points next to each other in a ring, apart by a rounding of their
+          own coordinates, are one: no sliver left to triangulate, so the
+          ring is not left out
+        """
+        level = {-1: np.nextafter(1.0, 0.0), 0: 1.0, 1: np.nextafter(1.0, 2.0)}[off]
+        ds = _prism(U_X + shift, U_Y + shift)
+        ds.zones[0]["g"] = np.asarray(ds.zones[0]["g"]) - shift
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            (iso,) = ds.isosurface("g", level).zones
+        area = 2.0 if off > 0 else 3.0
+        assert _triangle_area(iso) == pytest.approx(area, rel=1e-6)
+
+    def test_concave_subdivided(self) -> None:
+        """A U whose sides are cut in three is cut across its arms as the U is.
+
+        Demonstrates:
+        - Points a rounding apart merge, and a ring whose ears are all too
+          small to be triangles is searched, not an error
+        """
+
+        def subdivide(x):
+            return np.linspace(x, np.roll(x, -1), 3, endpoint=False).T.ravel()
+
+        ds = _prism(subdivide(U_X), subdivide(U_Y))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            (iso,) = ds.isosurface("g", 4.0 / 3.0).zones
+        assert _triangle_area(iso) == pytest.approx(2.0, rel=1e-6)
+        assert not _cut._contained(np.zeros((0, 3, 3)), np.eye(3)[None], 1e-9).size
+
     def test_concave_cells_many(self) -> None:
         """Many concave cells of one zone are each cut inside them, alike.
 
