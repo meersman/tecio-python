@@ -32,7 +32,8 @@ for each of its two cells, crossed four times pairs its crossings by sign, each
 run of nodes below the level cut off, the same from both cells. A face or
 polygon of a poly zone is cut once: convex, it pairs them so too; concave, it
 is cut into triangles of its nodes first and they are cut, so its contour stays
-inside it, each coordinate by the extent of the face's cells. A cell with a node that
+inside it, each coordinate by the extent of the face's cells, or of the
+polygon, none of a polygon's less than the lesser of its other two. A cell with a node that
 is not finite is not cut. The rings of an isosurface are not flat: those of
 five points or more are fanned into triangles about a point added at their
 middle, unless they do not wind once about it seen along their normal, as a
@@ -2568,8 +2569,19 @@ def _box_frame(lo: FloatArray, hi: FloatArray) -> tuple[FloatArray, FloatArray]:
 
 
 def _box_frames(corners: FloatArray) -> tuple[FloatArray, FloatArray]:
-    """Return the frame of each ring of points ``(r, w, 3)``, by its own box."""
-    return _box_frame(corners.min(axis=1), corners.max(axis=1))
+    """Return the frame of each polygon, a ring of points ``(r, w, 3)``.
+
+    By its own box, but no coordinate's extent less than the lesser of the
+    other two: a polygon has two ways in its plane, and is thin across it.
+    Scaled so, a polygon flat but for a bump off its plane, as by rounding,
+    keeps that bump as small beside it, not blown up to its own size; a
+    plane polygon stays plane, however scaled, and a polygon thin one way in
+    its plane is still as a round one.
+    """
+    lo, hi = corners.min(axis=1), corners.max(axis=1)
+    extent = hi - lo
+    others = np.minimum(np.roll(extent, 1, axis=-1), np.roll(extent, -1, axis=-1))
+    return _box_frame(lo, lo + np.maximum(extent, others))
 
 
 def _face_frames(

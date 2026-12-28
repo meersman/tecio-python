@@ -440,7 +440,9 @@ to keep only some.
   triangles of its nodes first, the same for both its cells, so the surface or
   contour line bends round inside it; it is found concave, and cut, with each
   coordinate scaled to the extent of the face's cells in it, so the same
-  however far off other cells are. An ordered zone whose lines cross the
+  however far off other cells are; a polygon by its own extent, but no
+  coordinate's taken as less than the lesser of the other two, so a polygon a
+  little off its plane is cut as the plane one. An ordered zone whose lines cross the
   value from either side is cut cell by cell for this, unstructured.
 - A node at the value counts as above it: the surface is that just below the
   value, its points at such nodes merged. A layer of nodes at the value is cut

@@ -1235,6 +1235,48 @@ class TestLines:
         np.testing.assert_allclose(_xyz(line), _xyz(cut), atol=1e-12)
         _assert_plane(line, 1.7)
 
+    @pytest.mark.parametrize("other", [False, True])
+    @pytest.mark.parametrize("bump", [4e-14, 1e-12, 1e-8, 1e-2])
+    def test_concave_polygon_bumped(self, bump: float, other: bool) -> None:
+        """A U-shaped polygon a little off its plane is cut as a plane one.
+
+        Two nodes raised by *bump*, alone or with another polygon far off
+        in z: the contour across both arms stays in them, of length 2.
+
+        Demonstrates:
+        - A polygon's frame keeps no coordinate thinner than the lesser of
+          the other two, so a bump off its plane stays as small beside it,
+          not blown up to the polygon's size, whatever its other cells
+        """
+        ring = np.arange(8)
+        z = np.zeros(8)
+        z[[1, 3]] = bump
+        x, y, nodes, left = U_X, U_Y, np.column_stack([ring, np.roll(ring, -1)]), 8
+        if other:
+            x, y = np.concatenate([x, U_X + 10.0]), np.concatenate([y, U_Y])
+            z = np.concatenate([z, 5.0 + np.arange(8.0)])
+            nodes, left = np.concatenate([nodes, nodes + 8]), 16
+        ds = Dataset()
+        ds.create_poly_zone(
+            zone_type="FEPOLYGON",
+            data={"x": x, "y": y, "z": z},
+            face_nodes=nodes.ravel(),
+            face_left_elements=np.repeat([0, 1], 8)[:left],
+            face_right_elements=np.full(left, -1),
+        )
+        ds.set_grid("x", "y", "z")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            (zone,) = ds.isosurface("y", 1.5).zones
+        xy = _xyz(zone, "xy")
+        segments = xy[np.asarray(zone.node_map)]
+        segments = segments[segments[:, :, 0].max(axis=1) < 5.0]  # the U's
+        along = np.linspace(0.0, 1.0, 21)[:, None, None]
+        samples = segments[:, 0] + along * (segments[:, 1] - segments[:, 0])
+        assert not _in_notch(samples).any()
+        length = np.abs(segments[:, 1, 0] - segments[:, 0, 0]).sum()
+        assert length == pytest.approx(2.0, rel=1e-9)
+
     @pytest.mark.parametrize(
         ("values", "level"),
         [(U_Y, 1.5), (-U_Y, -1.5), *((v, 0.0) for v in U_VALUES.values())],
