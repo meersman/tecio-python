@@ -790,6 +790,28 @@ class TestZoneTypes:
             (iso,) = ds.isosurface("g", 1.0 - 1e-8).zones
         assert _triangle_area(iso) == pytest.approx(3.0 * thin, rel=1e-6)
 
+    def test_concave_thin_warped(self) -> None:
+        """A thin concave cell with warped walls is still cut inside it.
+
+        Demonstrates:
+        - How far its faces are off their planes counts along each coordinate,
+          against the cell's extent in it: walls warped across x do not loosen
+          the test across the thin y, nor so let a triangle into the notch
+        """
+        ds = _prism(U_X, U_Y, U_VALUES["across"])
+        ds.zones[0]["y"] = np.asarray(ds.zones[0]["y"]) * 1e-3
+        x = np.asarray(ds.zones[0]["x"])
+        ds.zones[0]["x"] = x + np.random.default_rng(0).uniform(-3e-4, 3e-4, x.shape)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            (iso,) = ds.isosurface("v", 0.0).zones
+        corners = _xyz(iso)[np.asarray(iso.node_map)]
+        weights = np.array([(p, q, 4 - p - q) for p in range(5) for q in range(5 - p)])
+        spread = np.einsum("sk,tkd->tsd", weights / 4.0, corners)
+        x, y = spread[..., 0], spread[..., 1] / 1e-3
+        depth = np.minimum(np.minimum(x - 1.0, 2.0 - x), y - 1.0)  # into the notch
+        assert depth.max() <= 1e-3
+
     def test_concave_cells_many(self) -> None:
         """Many concave cells of one zone are each cut inside them, alike.
 
@@ -819,7 +841,7 @@ class TestZoneTypes:
         seen = []
         real = _cut._inside_triangles
 
-        def spy(corners, boundary, warp=0.0):
+        def spy(corners, boundary, warp=None):
             seen.append((corners, boundary))
             return real(corners, boundary, warp)
 
@@ -888,7 +910,7 @@ class TestZoneTypes:
         seen = []
         real = _cut._inside_triangles
 
-        def spy(corners, boundary, warp=0.0):
+        def spy(corners, boundary, warp=None):
             seen.append(boundary)
             return real(corners, boundary, warp)
 

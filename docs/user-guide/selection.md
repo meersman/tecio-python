@@ -417,7 +417,8 @@ to keep only some.
   ring's ears clipped one at a time first. A ring with none, or too long to
   search, is left out with a warning rather than leave the cell. A face whose
   nodes are off its plane, as a warped face is, does not make its cell
-  concave, and a triangle may be off the cell's faces by as much. Whether a
+  concave, and a triangle may be off the cell's faces by as much, along each
+  coordinate as far as the faces are warped along it. Whether a
   triangle is inside is found with each coordinate scaled to the cell's
   extent in it, and a triangle is too flat to keep only when it is flat to
   a rounding of its points: a thin cell, as in a boundary layer, is cut as

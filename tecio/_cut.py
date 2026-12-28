@@ -1345,7 +1345,7 @@ class _ConcaveCells:
         self._owner = owner[order]
         self._face = np.r_[np.flatnonzero(own_left), np.flatnonzero(own_right)][order]
         self.dropped = 0
-        self._boundary: dict[int, tuple[FloatArray, float]] = {}
+        self._boundary: dict[int, tuple[FloatArray, FloatArray]] = {}
 
     def of(self, tags: IntArray) -> npt.NDArray[np.bool_]:
         """Return which rings, by tag, are of concave cells."""
@@ -1363,16 +1363,17 @@ class _ConcaveCells:
             self.dropped += 1
         return found
 
-    def _faces_of(self, cell: int) -> tuple[FloatArray, float]:
+    def _faces_of(self, cell: int) -> tuple[FloatArray, FloatArray]:
         """Return the faces of *cell* as triangles ``(t, 3, 3)``, facing out.
 
         Returns:
             The triangles, and how far the nodes of its faces are off their
-            planes at most: how well the triangles stand for the cell.
+            planes at most, along each coordinate: how well the triangles
+            stand for the cell.
         """
         lo, hi = np.searchsorted(self._owner, [cell, cell + 1])
         out = []
-        warp = 0.0
+        warp = np.zeros(3)
         for face in self._face[lo:hi].tolist():
             ring = self.nodes[self.offsets[face] : self.offsets[face + 1]]
             if self.right[face] == cell:  # its nodes run about the other cell
@@ -1382,7 +1383,7 @@ class _ConcaveCells:
             length = float(np.linalg.norm(normal))
             if length > 0.0:
                 off = np.abs((corners - corners.mean(axis=0)) @ normal) / length
-                warp = max(warp, float(off.max()))
+                warp = np.maximum(warp, float(off.max()) * np.abs(normal) / length)
             local = None if len(ring) == 3 else _ear_clip(corners, normal)
             if local is None:
                 width = len(ring)
@@ -1596,8 +1597,7 @@ def _crossed(
 
     A triangle of *boundary* with corners on both sides of one's plane meets
     that plane in a segment: through the triangle's inside, off its sides,
-    the surface crosses it there, and it is partly outside. One touching it
-    from one side does not.
+    the surface crosses it there, and it is partly outside.
 
     Returns:
         Whether each triangle is crossed, and the pairs of a triangle and a
@@ -1627,13 +1627,11 @@ def _crossed(
         n, t = np.nonzero(level)
         flat_t.append(rows[n])
         flat_b.append(t)
-        # A corner in the plane counts as above it, then as below: of two
-        # faces about an edge in it, one on either side, one crosses either
-        # way; of two touching it from one side, both cross one way, none the
-        # other. Crossed both ways, it is crossed, whichever way it turns
-        hit = np.ones(len(rows), dtype=bool)
-        for below in (d < -tolerance, d <= tolerance):
-            hit &= _crossings(below, d, offset, flat[rows], u[rows], v[rows], tolerance)
+        # A corner in the plane counts as above it: of two faces about an edge
+        # in it, one on either side, just one crosses; a touch from below, as
+        # a crossing, leaves out more triangles, never one outside
+        below = d < -tolerance
+        hit = _crossings(below, d, offset, flat[rows], u[rows], v[rows], tolerance)
         crossed[rows[hit]] = True
     if not flat_t:  # no triangles
         return crossed, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
@@ -1905,7 +1903,7 @@ def _clip_inside(
 
 
 def _inside_triangles(
-    corners: FloatArray, boundary: FloatArray, warp: float = 0.0
+    corners: FloatArray, boundary: FloatArray, warp: FloatArray | None = None
 ) -> IntArray | None:
     """Cut a ring of points into triangles of them inside a closed surface.
 
@@ -1918,8 +1916,8 @@ def _inside_triangles(
     be searched at a bounded cost. A triangle with a side
     through the surface is left out before it is looked at. A point within a
     rounding of the surface, as one interpolated on a face, is on it, and so
-    is one within *warp* of it, twice: how far the nodes of the faces the
-    surface stands for are off their planes.
+    is one within *warp* of it, twice, along each coordinate: how far the
+    nodes of the faces the surface stands for are off their planes.
 
     Returns:
         The triangles ``(w - 2, 3)``, as positions in the ring, ``None`` if no
@@ -1936,7 +1934,8 @@ def _inside_triangles(
     extent = np.ptp(flat, axis=0)
     extent = np.maximum(extent, max(float(extent.max()), 1e-300) * 1e-300)
     noise = 64.0 * eps * (np.abs(origin) + extent) / extent
-    tolerance = 1e-9 + float(noise.max()) + 2.0 * warp / float(extent.min())
+    off = 0.0 if warp is None else float((np.asarray(warp) / extent).max())
+    tolerance = 1e-9 + float(noise.max()) + 2.0 * off
     points = (corners - origin) / extent
     boundary = (boundary - origin) / extent
 
