@@ -1075,3 +1075,61 @@ class TestEdgeCasesThird:
         with pytest.raises(ValueError, match="400 strands in all") as info:
             ds.integrate(zones=range(400))
         assert len(str(info.value)) < 1000
+
+
+class TestEdgeCasesFourth:
+    @staticmethod
+    def _bent(dtype: type, offset: float, bend: float, first: float) -> Dataset:
+        x, y = np.meshgrid(
+            np.array([0, first, 1], dtype=dtype),
+            np.array([0, 0.5, 1], dtype=dtype),
+            indexing="ij",
+        )
+        z = np.full_like(x, offset)
+        z[0, :] += bend
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={
+                "x": x,
+                "y": y,
+                "z": z,
+                "u": np.zeros_like(x),
+                "v": np.zeros_like(x),
+                "w": np.ones_like(x),
+            }
+        )
+        ds.set_grid("x", "y", "z")
+        return ds
+
+    @pytest.mark.parametrize(
+        ("dtype", "offset", "bend", "first"),
+        [
+            (np.float32, 1000.0, 2.0**-12, 2.0**-14),
+            (np.float32, 0.0, 2.0**-12, 2.0**-14),
+            (np.float64, 0.0, 2.0**-12, 2.0**-14),
+            (np.float64, 0.0, 1e-9, 1e-12),
+        ],
+    )
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_simpson_bent_surface(
+        self, dtype: type, offset: float, bend: float, first: float, reverse: bool
+    ) -> None:
+        """A sharp bend in a short first step is refused, in either index order."""
+        ds = self._bent(dtype, offset, bend, first)
+        if reverse:
+            ds = ds.isel(i=slice(None, None, -1))
+        trapezoid = ds.flux(["u", "v", "w"], zones=0)
+        assert abs(trapezoid) == pytest.approx(1.0, rel=1e-6)
+        with pytest.raises(ValueError, match="rectilinear"):
+            ds.flux(["u", "v", "w"], zones=0, method="simpson")
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_simpson_flat_short_first_step(self, dtype: type) -> None:
+        """Without the bend, both index orders give the same flux, opposite signs."""
+        ds = self._bent(dtype, 0.0, 0.0, 2.0**-6)
+        forward = ds.flux(["u", "v", "w"], zones=0, method="simpson")
+        backward = ds.isel(i=slice(None, None, -1)).flux(
+            ["u", "v", "w"], zones=0, method="simpson"
+        )
+        assert abs(forward) == pytest.approx(1.0, rel=1e-6)
+        assert backward == pytest.approx(-forward, rel=1e-12)

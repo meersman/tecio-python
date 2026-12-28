@@ -68,8 +68,9 @@ instead for nodal values of ordered zones: along each line over its arc length,
 fourth order on straight lines such as wall-normal profiles, and over planes and
 volumes when the grid is rectilinear (straight, orthogonal lines of the same
 spacing, each index direction held to its own length whichever way it points,
-so a thin direction is not judged by a long one, and refused when its steps are
-too few roundings of the coordinates as stored to tell). A curved grid is refused, since its area element is only
+so a thin direction is not judged by a long one; each step must point along its
+direction to a part in 10⁹ of its own length, and a grid is refused when its
+steps are too few roundings of the coordinates as stored to tell). A curved grid is refused, since its area element is only
 known to second order, and so is a line with two consecutive nodes at one place.
 
 ## Directions of fluxes and forces

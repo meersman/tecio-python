@@ -1048,18 +1048,21 @@ _NOT_RECTILINEAR = (
 )
 
 
-def _rectilinear(shaped: FloatArray, over: Sequence[int], eps: FloatArray) -> None:
-    """Raise unless the grid is rectilinear along the index axes *over*.
+def _rectilinear(
+    shaped: FloatArray, over: Sequence[int], eps: FloatArray
+) -> list[FloatArray]:
+    """Return the unit direction of each index axis of *over*, of a rectilinear grid.
 
     The lines of each axis must be straight and parallel, the axes orthogonal, and
-    the spacing along each axis the same on all its lines. Each axis is held to
-    ``1e-9`` of its own length, whatever its direction in space, plus 4 roundings
-    of the coordinates as stored, *eps* ``(3,)`` each. An axis whose steps are not
-    100 times its roundings is too thin for its stored precision to tell, and is
-    refused too.
+    the spacing along each axis the same on all its lines. Every step must point
+    along its axis to ``1e-9`` of its own length, and the spacing agree to ``1e-9``
+    of the axis's length, plus 4 roundings of the coordinates as stored, *eps*
+    ``(3,)`` each. A step shorter than 100 times the roundings, along it or across
+    it, cannot give a direction, and the grid is refused.
 
     Raises:
-        ValueError: If the grid is not rectilinear along *over*, or too thin to tell.
+        ValueError: If the grid is not rectilinear along *over*, or too fine for its
+            stored precision to tell.
     """
     flat = shaped.reshape(-1, 3)
     rounding = 4.0 * eps * np.abs(flat).max(axis=0)  # (3,)
@@ -1075,25 +1078,29 @@ def _rectilinear(shaped: FloatArray, over: Sequence[int], eps: FloatArray) -> No
         )
         geometric = 1e-9 * length
         projected = float(np.abs(unit) @ rounding)
-        if projected > 1e-2 * lengths.min():
+        # the uncertainty of a step in any direction, across it included
+        uncertain = float(np.sqrt(rounding @ rounding))
+        if uncertain > 1e-2 * lengths.min():
             raise ValueError(
                 f"method='simpson' cannot tell the grid rectilinear: its steps along "
                 f"{_axes_label([axis])} are within 100 roundings of the coordinates "
                 "as stored. Use method='trapezoid'."
             )
         across = rows - np.outer(rows @ unit, unit)
+        sideways = np.sqrt(_dot(across, across))
         along = np.moveaxis(steps @ unit, axis, 0)
         along = along.reshape(along.shape[0], -1)
-        if (np.abs(across) > geometric + rounding).any() or (
+        if (sideways > 1e-9 * lengths + 2.0 * uncertain).any() or (
             np.abs(along - along[:, :1]) > geometric + projected
         ).any():
             raise ValueError(_NOT_RECTILINEAR)
         units.append(unit)
-        angles.append(projected / lengths.min())
+        angles.append(uncertain / lengths.min())
     for i, a in enumerate(units):
         for j in range(i + 1, len(units)):
             if abs(float(a @ units[j])) > 1e-9 + angles[i] + angles[j]:
                 raise ValueError(_NOT_RECTILINEAR)
+    return units
 
 
 def _check_apart(zone: Zone, over: Sequence[int], lengths: list[FloatArray]) -> None:
@@ -1185,11 +1192,8 @@ def evaluate_simpson(
     else:
         lengths = [_arc_lengths(shaped, a) for a in over]
         _check_apart(zone, over, lengths)
-        _rectilinear(shaped, over, _roundings(zone))
-        units = [
-            np.take(np.diff(shaped, axis=a), 0, axis=a).reshape(-1, 3)[0] for a in over
-        ]
-        units = [u / np.linalg.norm(u) for u in units]
+        # the directions checked, of the longest steps, not of the first ones
+        units = _rectilinear(shaped, over, _roundings(zone))
         normal = None
         if codim1:
             normal = np.broadcast_to(np.cross(units[0], units[1]), points.shape)

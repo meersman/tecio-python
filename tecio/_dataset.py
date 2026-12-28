@@ -5515,8 +5515,8 @@ class Dataset:
                 arc length, fourth order on straight lines, and over planes and
                 volumes of rectilinear grids only (straight, orthogonal lines of
                 the same spacing, each index direction held to its own length,
-                and its steps at least 100 roundings of the coordinates as
-                stored). Lines with consecutive nodes at one place are refused;
+                each step pointing along it, and its steps at least 100
+                roundings of the coordinates as stored). Lines with consecutive nodes at one place are refused;
                 NaN values give NaN.
 
         Returns:
