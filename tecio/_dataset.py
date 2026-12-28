@@ -5513,11 +5513,11 @@ class Dataset:
             method: ``"trapezoid"``, or ``"simpson"`` for ordered zones and nodal
                 values: :func:`scipy.integrate.simpson` along each line over its
                 arc length, fourth order on straight lines, and over planes and
-                volumes of rectilinear grids only (straight, orthogonal lines of
-                the same spacing, each index direction held to its own length,
-                each step pointing along it, and its steps at least 100
-                roundings of the coordinates as stored). Lines with consecutive
-                nodes at one place are refused; NaN values give NaN.
+                volumes only of rectilinear grids on the coordinate axes (each
+                index direction along one coordinate of its own, strictly
+                monotonic, the others exactly constant along it; the spacing may
+                vary). Lines with consecutive nodes at one place are refused;
+                NaN values give NaN.
 
         Returns:
             The integral, or a dataset as described.

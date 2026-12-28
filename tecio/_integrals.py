@@ -1024,116 +1024,36 @@ def _arc_lengths(shaped: FloatArray, axis: int) -> FloatArray:
     return np.cumsum(np.concatenate([zero, steps], axis=axis), axis=axis)
 
 
-def _roundings(zone: Zone) -> FloatArray:
-    """Return the machine epsilon of each coordinate ``(3,)`` as stored.
+def _aligned(zone: Zone, shaped: FloatArray, over: Sequence[int]) -> list[FloatArray]:
+    """Return the unit direction of each index axis of *over*, on coordinate axes.
 
-    At least that of float64, the precision of the arithmetic.
-    """
-    from ._geometry import grid_names
-
-    dataset = zone.dataset
-    assert dataset is not None
-    eps64 = float(np.finfo(np.float64).eps)
-    out = np.full(3, eps64)
-    for name, axis in zip(grid_names(zone), dataset._grid_axes(), strict=True):
-        values = zone.variables[name]._values
-        if values is not None and np.issubdtype(values.dtype, np.floating):
-            out[axis] = max(eps64, float(np.finfo(values.dtype).eps))
-    return out
-
-
-_NOT_RECTILINEAR = (
-    "method='simpson' integrates over a rectilinear grid: straight, orthogonal "
-    "lines of the same spacing. Use method='trapezoid'."
-)
-
-
-def _bent(steps: FloatArray, reference: FloatArray, rounding: FloatArray) -> bool:
-    """Return whether any of *steps* ``(n, 3)`` is not parallel to *reference*.
-
-    In each plane of two coordinates, the 2x2 minor of a step and the reference
-    must be within what the roundings of those two coordinates, *rounding*
-    ``(3,)``, can make of it, so the rounding of a third coordinate excuses
-    nothing, however the grid is turned.
-    """
-    norms = np.sqrt(_dot(steps, steps)) * float(np.sqrt(reference @ reference))
-    for a, b in ((0, 1), (0, 2), (1, 2)):
-        sa, sb, ra, rb = steps[:, a], steps[:, b], reference[a], reference[b]
-        minor = np.abs(sa * rb - sb * ra)
-        bound = (
-            (np.abs(sa) + abs(ra)) * rounding[b]
-            + (np.abs(sb) + abs(rb)) * rounding[a]
-            + 2.0 * rounding[a] * rounding[b]
-            + 1e-9 * norms
-        )
-        if (minor > bound).any():
-            return True
-    return False
-
-
-def _rectilinear(
-    shaped: FloatArray, over: Sequence[int], eps: FloatArray
-) -> list[FloatArray]:
-    """Return the unit direction of each index axis of *over*, of a rectilinear grid.
-
-    The lines of each axis must be straight and parallel, the axes orthogonal, and
-    the spacing along each axis the same on all its lines. Every step must point
-    along its axis to ``1e-9`` of its own length, and the spacing agree to ``1e-9``
-    of the axis's length, plus 4 roundings of the coordinates as stored, *eps*
-    ``(3,)`` each, each coordinate allowed only the roundings that project onto
-    it, and each step parallel to the longest in every plane of two coordinates
-    to what their own roundings allow. A step shorter than 100 times the
-    roundings, along it or across it, cannot give a direction, and the grid is
-    refused.
+    Each index direction must run along one coordinate of its own, strictly
+    increasing or decreasing, with the other coordinates exactly constant along
+    it; the spacing may vary. Exact, with no tolerance to be fooled by rounding.
 
     Raises:
-        ValueError: If the grid is not rectilinear along *over*, or too fine for its
-            stored precision to tell.
+        ValueError: If the grid is not so aligned along *over*.
     """
-    flat = shaped.reshape(-1, 3)
-    rounding = 4.0 * eps * np.abs(flat).max(axis=0)  # (3,)
-    units, angles = [], []
+    units, used = [], set()
     for axis in over:
         steps = np.diff(shaped, axis=axis)
-        rows = steps.reshape(-1, 3)
-        lengths = np.sqrt(_dot(rows, rows))
-        unit = rows[np.argmax(lengths)] / lengths.max()
-        # the longest line along the axis: its scale, wherever it points
-        length = float(
-            np.moveaxis(lengths.reshape(steps.shape[:-1]), axis, 0).sum(0).max()
+        moving = [c for c in range(3) if (steps[..., c] != 0).any()]
+        if len(moving) == 1 and moving[0] not in used:
+            step = steps[..., moving[0]]
+            sign = 1.0 if (step > 0).all() else -1.0 if (step < 0).all() else 0.0
+            if sign:
+                used.add(moving[0])
+                unit = np.zeros(3)
+                unit[moving[0]] = sign
+                units.append(unit)
+                continue
+        raise ValueError(
+            f"method='simpson' integrates planes and volumes only of rectilinear "
+            f"grids on the coordinate axes: each index direction along one "
+            f"coordinate of its own, strictly increasing or decreasing, the others "
+            f"constant along it. Zone {zone.title!r} is not, along "
+            f"{_axes_label([axis])}; use method='trapezoid'."
         )
-        geometric = 1e-9 * length
-        projected = float(np.abs(unit) @ rounding)
-        # the uncertainty of a step in any direction, across it included
-        uncertain = float(np.sqrt(rounding @ rounding))
-        if uncertain > 1e-2 * lengths.min():
-            raise ValueError(
-                f"method='simpson' cannot tell the grid rectilinear: its steps along "
-                f"{_axes_label([axis])} are within 100 roundings of the coordinates "
-                "as stored. Use method='trapezoid'."
-            )
-        across = rows - np.outer(rows @ unit, unit)
-        # Each coordinate across the axis is allowed only the roundings that reach
-        # it: a large Y cannot excuse a bend in Z. A step rounds by them, and the
-        # direction, from the longest step, by them over its length.
-        reach = np.abs(np.eye(3) - np.outer(unit, unit)) @ rounding  # (3,)
-        allowed = 1e-9 * lengths[:, None] + reach[None, :] * (
-            1.0 + lengths[:, None] / lengths.max()
-        )
-        along = np.moveaxis(steps @ unit, axis, 0)
-        along = along.reshape(along.shape[0], -1)
-        if (
-            (np.abs(across) > allowed).any()
-            or _bent(rows, rows[np.argmax(lengths)], rounding)
-            or (np.abs(along - along[:, :1]) > geometric + projected).any()
-        ):
-            raise ValueError(_NOT_RECTILINEAR)
-        units.append(unit)
-        angles.append(uncertain / lengths.min())
-    for i, a in enumerate(units):
-        for j in range(i + 1, len(units)):
-            if abs(float(a @ units[j])) > 1e-9 + angles[i] + angles[j]:
-                raise ValueError(_NOT_RECTILINEAR)
     return units
 
 
@@ -1162,8 +1082,9 @@ def evaluate_simpson(
 
     Along one index direction, the values are integrated over the arc length of each
     line, the sum of its segments; fourth order on straight lines. Over two or three
-    directions the grid must be rectilinear, and the values are integrated along
-    each direction in turn. NaN values give NaN.
+    directions the grid must be rectilinear on the coordinate axes, see
+    :func:`_aligned`, and the values are integrated along each direction in turn.
+    NaN values give NaN.
 
     Raises:
         ValueError: If the zone is not ordered, a value is cell-centered, *toward*
@@ -1226,8 +1147,7 @@ def evaluate_simpson(
     else:
         lengths = [_arc_lengths(shaped, a) for a in over]
         _check_apart(zone, over, lengths)
-        # the directions checked, of the longest steps, not of the first ones
-        units = _rectilinear(shaped, over, _roundings(zone))
+        units = _aligned(zone, shaped, over)
         normal = None
         if codim1:
             normal = np.broadcast_to(np.cross(units[0], units[1]), points.shape)

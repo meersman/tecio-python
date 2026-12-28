@@ -1058,13 +1058,15 @@ class TestEdgeCasesThird:
             ds.integrate(zones=0, method="simpson")
 
     def test_simpson_rotated_uniform(self) -> None:
-        """The same rotated grid of constant width is still integrated."""
+        """A rotated grid, even of constant width, is off the coordinate axes."""
         h = 2.0**-30
         t, s = np.meshgrid([0, h / 2, h], [0, 0.75, 1], indexing="ij")
         ds = Dataset()
         ds.create_ordered_zone(data={"x": s - t, "y": s + t})
         ds.set_grid("x", "y")
-        assert ds.integrate(zones=0, method="simpson") == pytest.approx(2 * h, rel=1e-9)
+        assert ds.integrate(zones=0) == pytest.approx(2 * h, rel=1e-6)
+        with pytest.raises(ValueError, match="coordinate axes"):
+            ds.integrate(zones=0, method="simpson")
 
     def test_strand_message_bounded(self) -> None:
         ds = Dataset()
@@ -1205,7 +1207,7 @@ class TestEdgeCasesSixth:
 
     @pytest.mark.parametrize("wide", [False, True])
     def test_simpson_oblique_flat(self, wide: bool) -> None:
-        """The same oblique plane without the ridge is still integrated."""
+        """The same oblique plane without the ridge is off the coordinate axes."""
         i, j = np.indices((3, 3), dtype=np.float32)
         x, y, z = i + j, 8192 + i - 2 * j, i + j
         if wide:
@@ -1214,4 +1216,83 @@ class TestEdgeCasesSixth:
         ds.create_ordered_zone(data={"x": x, "y": y, "z": z, "f": np.ones((3, 3))})
         ds.set_grid("x", "y", "z")
         area = np.linalg.norm(np.cross([1, 1, 1], [1, -2, 1])) * 4
-        assert ds.integrate("f", zones=0, method="simpson") == pytest.approx(area)
+        assert ds.integrate("f", zones=0) == pytest.approx(area)
+        with pytest.raises(ValueError, match="coordinate axes"):
+            ds.integrate("f", zones=0, method="simpson")
+
+
+class TestSimpsonAligned:
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_accumulated_ridge(self, reverse: bool) -> None:
+        """Steps each within rounding still add up to a ridge: refused."""
+        i, j = np.indices((65, 3), dtype=np.float32)
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={
+                "x": i,
+                "y": j,
+                "z": 8192 + np.minimum(i, 64 - i) / 256,
+                "u": np.ones_like(i),
+                "v": np.zeros_like(i),
+                "w": np.zeros_like(i),
+            }
+        )
+        ds.set_grid("x", "y", "z")
+        if reverse:
+            ds = ds.isel(i=slice(None, None, -1))
+        assert ds.flux(["u", "v", "w"], zones=0) == pytest.approx(0.0, abs=1e-9)
+        with pytest.raises(ValueError, match="coordinate axes"):
+            ds.flux(["u", "v", "w"], zones=0, method="simpson")
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_tapered_plane(self, reverse: bool) -> None:
+        """Lines of different spacing are refused, not integrated by the first."""
+        i, j = np.indices((65, 65), dtype=np.float32)
+        ds = Dataset()
+        ds.create_ordered_zone(data={"x": j, "y": 8192 + i * (1 + j / 16384)})
+        ds.set_grid("x", "y")
+        if reverse:
+            ds = ds.isel(j=slice(None, None, -1))
+        assert ds.integrate(zones=0) == pytest.approx(4104.0, rel=1e-9)
+        with pytest.raises(ValueError, match="coordinate axes"):
+            ds.integrate(zones=0, method="simpson")
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    @pytest.mark.parametrize("permutation", list(itertools.permutations(range(3))))
+    @pytest.mark.parametrize("flip", [(), (0,), (1, 2)])
+    def test_volume_controls(
+        self, dtype: type, permutation: tuple[int, ...], flip: tuple[int, ...]
+    ) -> None:
+        """Nonuniform spacing, any order of axes, either direction: integrated."""
+        axes = [
+            np.array([0.0, 0.5, 1.5, 3.0, 5.0]),
+            np.array([1.0, 1.25, 2.0]),
+            np.array([-2.0, -1.0, 0.0, 0.25, 0.5]),
+        ]
+        grid = np.meshgrid(*axes, indexing="ij")
+        names = ["x", "y", "z"]
+        data = {names[permutation[a]]: grid[a].astype(dtype) for a in range(3)}
+        data["f"] = grid[0] * grid[1] * grid[2]
+        ds = Dataset()
+        ds.create_ordered_zone(data=data)
+        ds.set_grid("x", "y", "z")
+        for axis in flip:
+            ds = ds.isel(**{"ijk"[axis]: slice(None, None, -1)})
+        # f is linear along each axis: Simpson is exact
+        expected = (5.0**2 / 2) * ((2.0**2 - 1.0) / 2) * ((0.5**2 - 4.0) / 2)
+        assert ds.integrate("f", zones=0, method="simpson") == pytest.approx(
+            expected, rel=1e-12
+        )
+        assert ds.integrate(zones=0, method="simpson") == pytest.approx(5.0 * 2.5)
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_station_flux_control(self, reverse: bool) -> None:
+        """A flux over J and K of a box faces increasing I, either way the I runs."""
+        ds = _box((5, 4, 3))
+        zone = ds.zones[0]
+        zone["u"] = np.ones(zone.shape)
+        zone["zero"] = np.zeros(zone.shape)
+        if reverse:
+            ds = ds.isel(i=slice(None, None, -1))
+        result = ds.flux(["u", "zero", "zero"], zones=0, over="jk", method="simpson")
+        assert np.allclose(result.zones[0]["flux"], -6.0 if reverse else 6.0)

@@ -10,5 +10,6 @@
   solution times a dataset over time. `over=`
   integrates ordered zones along index lines or planes, as the mass flow
   through every plane of a duct, and `method="simpson"` uses
-  `scipy.integrate.simpson` on straight lines and rectilinear grids.
+  `scipy.integrate.simpson` along lines and over rectilinear grids on the
+  coordinate axes.
 - **`Zone.cell_measures`** gives the length, area or volume of each cell.

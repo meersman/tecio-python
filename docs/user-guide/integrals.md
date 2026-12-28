@@ -66,12 +66,13 @@ NumPy and SciPy have no quadrature over cells of arbitrary shape, so this one
 is NumPy throughout. `method="simpson"` uses {func}`scipy.integrate.simpson`
 instead for nodal values of ordered zones: along each line over its arc length,
 fourth order on straight lines such as wall-normal profiles, and over planes and
-volumes when the grid is rectilinear (straight, orthogonal lines of the same
-spacing, each index direction held to its own length whichever way it points,
-so a thin direction is not judged by a long one; each step must point along its
-direction to a part in 10⁹ of its own length, and a grid is refused when its
-steps are too few roundings of the coordinates as stored to tell). A curved grid is refused, since its area element is only
-known to second order, and so is a line with two consecutive nodes at one place.
+volumes only of rectilinear grids on the coordinate axes: each index direction
+runs along one coordinate of its own, strictly increasing or decreasing, with
+the other coordinates exactly constant along it. The spacing may vary, and the
+index axes may map to the coordinates in any order. The check is exact, so no
+tolerance decides whether a nearly flat or nearly parallel grid passes; any
+other grid, curved, rotated or tapered, is refused, with `method="trapezoid"`
+to use instead. So is a line with two consecutive nodes at one place.
 
 ## Directions of fluxes and forces
 
