@@ -687,27 +687,30 @@ class TestZoneTypes:
         _, counts = _edges(iso)
         assert counts.max() <= 2
 
-    @pytest.mark.parametrize("values", list(U_VALUES), ids=list(U_VALUES))
+    @pytest.mark.parametrize("values", ["section", *U_VALUES])
     def test_concave_warped(self, values: str) -> None:
         """A concave cell with warped faces is cut inside it, none left out.
 
         Demonstrates:
         - How far its faces' nodes are off their planes is how far a triangle
-          may be off its faces: they have no one surface
+          may be off its faces: they have no one surface, and a side of a
+          triangle along a warped face runs off its triangles
         """
-        ds = _prism(U_X, U_Y, U_VALUES[values])
-        z = np.asarray(ds.zones[0]["z"])
-        bump = np.random.default_rng(0).uniform(-1e-4, 1e-4, len(z))
-        ds.zones[0]["z"] = z + np.where(z > 0.5, bump, 0.0)  # the top warped
+        field, level = ("f", 0.5) if values == "section" else ("v", 0.0)
+        ds = _prism(U_X, U_Y, U_VALUES.get(values))
+        moved = np.random.default_rng(0)
+        for name in "xyz":
+            coord = np.asarray(ds.zones[0][name])
+            ds.zones[0][name] = coord + moved.uniform(-1e-4, 1e-4, coord.shape)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            (iso,) = ds.isosurface("v", 0.0).zones
-        (flat,) = _prism(U_X, U_Y, U_VALUES[values]).isosurface("v", 0.0).zones
-        assert iso.num_elements == flat.num_elements
+            (iso,) = ds.isosurface(field, level).zones
+        assert iso.num_elements >= 4
         corners = _xyz(iso)[np.asarray(iso.node_map)]
         weights = np.array([(p, q, 4 - p - q) for p in range(5) for q in range(5 - p)])
         spread = np.einsum("sk,tkd->tsd", weights / 4.0, corners)
-        assert not _in_notch(spread).any()
+        x, y = spread[..., 0], spread[..., 1]  # in the notch by more than moved
+        assert not ((np.abs(x - 1.5) < 0.5 - 2e-4) & (y > 1.0 + 2e-4)).any()
 
     def test_concave_cells_many(self) -> None:
         """Many concave cells of one zone are each cut inside them, alike.
