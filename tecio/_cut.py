@@ -2451,8 +2451,17 @@ def _cut_faces(
             for r, c in found
         ])
     segments, owners = [], []
-    if field:
-        origin, extent = _face_frames(offsets, nodes, left, right, grid)
+    if field:  # the frames of the crossed faces alone, see _face_frames
+        if len(nodes):
+            first = np.minimum(offsets[:-1], len(nodes) - 1)  # empty faces: none
+            above = np.add.reduceat(positive[nodes].astype(np.int64), first)
+            above = np.where(counts > 0, above, 0)
+        else:
+            above = np.zeros(len(counts), dtype=np.int64)
+        cut = np.flatnonzero((above > 0) & (above < counts))
+        origin = np.zeros((len(counts), 3))
+        extent = np.ones((len(counts), 3))
+        origin[cut], extent[cut] = _face_frames(offsets, nodes, left, right, grid, cut)
     for count in np.unique(counts):
         faces = np.flatnonzero(counts == count)
         rings = nodes[offsets[faces][:, None] + np.arange(count)]
@@ -2590,35 +2599,57 @@ def _face_frames(
     left: IntArray,
     right: IntArray,
     grid: Sequence[npt.NDArray[Any]],
+    faces: IntArray,
 ) -> tuple[FloatArray, FloatArray]:
-    """Return the frame of each face of a poly zone, by the box of its cells.
+    """Return the frame of each of *faces* of a poly zone, by the box of its cells.
 
     The box about both cells of a face, or its one: the same for either cell,
-    and of them alone, not of other cells of the zone, however far.
+    and of them alone, not of other cells of the zone, however far. Only the
+    faces of those cells are read, so a cut through few cells of a large zone
+    costs little.
 
     Returns:
-        The origin and extent of each face ``(faces, 3)``.
+        The origin and extent of each of *faces* ``(len(faces), 3)``.
     """
-    faces = len(offsets) - 1
-    lo, hi = np.zeros((faces, 3)), np.zeros((faces, 3))
+    if not len(faces):
+        return np.zeros((0, 3)), np.ones((0, 3))
+    total = int(max(left.max(initial=-1), right.max(initial=-1))) + 2
+    sides = np.concatenate([left[faces], right[faces]])
+    cells = np.unique(sides[sides >= 0])
+    place = np.full(total, -1, dtype=np.int64)  # each cell's row, -1 for none
+    place[cells] = np.arange(len(cells))
+    mine = np.zeros(len(left), dtype=bool)  # the faces of those cells
+    mine[faces] = True  # a face with no cell has its own box
+    mine |= (place[left] >= 0) | (place[right] >= 0)
     counts = np.diff(offsets)
-    has = counts > 0
+    of_cells = np.flatnonzero(mine & (counts > 0))
+    counts = counts[of_cells]
+    starts = np.concatenate([[0], np.cumsum(counts)[:-1]]).astype(np.int64)
+    at = np.repeat(offsets[of_cells] - starts, counts) + np.arange(counts.sum())
+    lo, hi = np.zeros((len(of_cells), 3)), np.zeros((len(of_cells), 3))
     for axis, g in enumerate(list(grid)[:3]):
-        values = np.asarray(g, dtype=np.float64)[nodes]
-        if has.any():
-            lo[has, axis] = np.minimum.reduceat(values, offsets[:-1][has])
-            hi[has, axis] = np.maximum.reduceat(values, offsets[:-1][has])
-    cells = int(max(left.max(initial=-1), right.max(initial=-1))) + 1
-    cell_lo, cell_hi = np.full((cells, 3), np.inf), np.full((cells, 3), -np.inf)
-    for side in (left, right):
-        at = side >= 0
-        np.minimum.at(cell_lo, side[at], lo[at])
-        np.maximum.at(cell_hi, side[at], hi[at])
-    face_lo, face_hi = lo.copy(), hi.copy()
-    for side in (left, right):
-        at = side >= 0
-        face_lo[at] = np.minimum(face_lo[at], cell_lo[side[at]])
-        face_hi[at] = np.maximum(face_hi[at], cell_hi[side[at]])
+        values = np.asarray(g, dtype=np.float64)[nodes[at]]
+        if len(of_cells):
+            lo[:, axis] = np.minimum.reduceat(values, starts)
+            hi[:, axis] = np.maximum.reduceat(values, starts)
+    cell_lo = np.full((len(cells), 3), np.inf)
+    cell_hi = np.full((len(cells), 3), -np.inf)
+    for side in (left[of_cells], right[of_cells]):
+        where = place[side]
+        known = where >= 0
+        np.minimum.at(cell_lo, where[known], lo[known])
+        np.maximum.at(cell_hi, where[known], hi[known])
+    row = np.full(len(left), -1, dtype=np.int64)
+    row[of_cells] = np.arange(len(of_cells))
+    row = row[faces]
+    found = (row >= 0)[:, None]
+    face_lo = np.where(found, lo[np.maximum(row, 0)], np.inf)  # faces are in lo
+    face_hi = np.where(found, hi[np.maximum(row, 0)], -np.inf)
+    for side in (left[faces], right[faces]):
+        where = place[side]
+        known = where >= 0
+        face_lo[known] = np.minimum(face_lo[known], cell_lo[where[known]])
+        face_hi[known] = np.maximum(face_hi[known], cell_hi[where[known]])
     return _box_frame(face_lo, face_hi)
 
 

@@ -1033,6 +1033,37 @@ class TestZoneTypes:
         depth = np.minimum(np.minimum(x - 1.0, 2.0 - x), y - 1.0)  # into the notch
         assert depth.max() <= 1e-3
 
+    def test_face_frames_of_some_faces(self) -> None:
+        """The frame of a face is the box of its cells, from those cells alone.
+
+        Demonstrates:
+        - Frames are found for the faces asked for only, each from the faces
+          of its own cells, the same as from the whole zone; none asked, none
+          found
+        """
+        zone = _as_polyhedra(_random(6, jitter=0.4)).zones[0]
+        nodes = np.asarray(zone.face_nodes, dtype=np.int64)
+        offsets = np.concatenate([[0], np.cumsum(zone.face_node_counts)])
+        left = np.asarray(zone.face_left_elements, dtype=np.int64)
+        right = np.asarray(zone.face_right_elements, dtype=np.int64)
+        grid = [np.asarray(zone[name]) for name in "xyz"]
+        points = np.column_stack(grid)
+        rng = np.random.default_rng(0)
+        for faces in (np.zeros(0, dtype=np.int64), rng.choice(len(left), 40)):
+            origin, extent = _cut._face_frames(offsets, nodes, left, right, grid, faces)
+            assert origin.shape == extent.shape == (len(faces), 3)
+            for face, low, wide in zip(faces, origin, extent, strict=True):
+                cells = {c for c in (left[face], right[face]) if c >= 0}
+                mine = np.flatnonzero(
+                    np.isin(left, list(cells)) | np.isin(right, list(cells))
+                )
+                corners = points[
+                    np.concatenate([nodes[offsets[f] : offsets[f + 1]] for f in mine])
+                ]
+                expected = _cut._box_frame(corners.min(axis=0), corners.max(axis=0))
+                np.testing.assert_array_equal(low, expected[0])
+                np.testing.assert_array_equal(wide, expected[1])
+
     def test_concave_cells_many(self) -> None:
         """Many concave cells of one zone are each cut inside them, alike.
 
