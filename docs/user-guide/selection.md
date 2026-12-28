@@ -442,8 +442,12 @@ to keep only some.
   coordinate scaled to the extent of the face's cells in it, so the same
   however far off other cells are; a polygon by its own extent, but no
   coordinate's taken as less than the lesser of the other two, so a polygon a
-  little off its plane is cut as the plane one. An ordered zone whose lines cross the
-  value from either side is cut cell by cell for this, unstructured.
+  little off its plane is cut as the plane one. An ordered zone whose lines
+  cross the value from either side is cut cell by cell for this, unstructured.
+- Polygons and polyhedron faces are assumed planar or nearly so. A strongly
+  nonplanar polygon does not define one surface between its nodes, so its
+  contour or surface may follow any of several; where that geometry matters,
+  split such polygons into triangles before extracting.
 - A node at the value counts as above it: the surface is that just below the
   value, its points at such nodes merged. A layer of nodes at the value is cut
   from the cells below it: once where the cells on its other side are above,
