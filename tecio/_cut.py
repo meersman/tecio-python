@@ -26,12 +26,13 @@ the level, and a node at the level counts as above it. No face lies in a
 field's level: points are keyed by their edge, so the cells close into rings as
 the surface just below the level would, and points at a node merge after, as do
 points next to each other in a ring, on edges with a node in common, both a
-rounding from that node in each coordinate. A face of a classic cell, cut once
+rounding from that node in each coordinate and nearly at it along their edges.
+A face of a classic cell, cut once
 for each of its two cells, crossed four times pairs its crossings by sign, each
 run of nodes below the level cut off, the same from both cells. A face or
 polygon of a poly zone is cut once: convex, it pairs them so too; concave, it
 is cut into triangles of its nodes first and they are cut, so its contour stays
-inside it, each coordinate of the zone by its extent. A cell with a node that
+inside it, each coordinate by the extent of the face's cells. A cell with a node that
 is not finite is not cut. The rings of an isosurface are not flat: those of
 five points or more are fanned into triangles about a point added at their
 middle, unless they do not wind once about it seen along their normal, as a
@@ -994,6 +995,11 @@ def _at_nodes(weights: Any) -> tuple[IntArray, sparse.csr_array]:
     )
 
 
+# How near 1 a point's weight on a node is, for it to be at the node: well
+# above the rounding of a value a rounding off the node's, well below a half
+NEAR_NODE = 2.0**-20
+
+
 def _coincident(
     rings: list[tuple[IntArray, IntArray]],
     coords: FloatArray,
@@ -1006,8 +1012,9 @@ def _coincident(
     as many points: points on edges with a node in common, both within a
     rounding of that node, in each coordinate of that coordinate and of their
     ring's extent in it, so of its own cells, not the zone's, nor of a
-    far-off other coordinate. Points close to each other but not to a node
-    they share, as halfway along edges nearly side by side, are apart. Each
+    far-off other coordinate, and both with a weight on that node within
+    ``NEAR_NODE`` of 1. Points close to each other but not at a node they
+    share, as halfway along short edges nearly side by side, are apart. Each
     merges into the least of those it is one with, keeping that one's
     weights, so the cells on either side of a face merge alike.
 
@@ -1037,6 +1044,13 @@ def _coincident(
         at = np.column_stack([np.asarray(g, dtype=np.float64)[node] for g in grid])
         extent = np.concatenate(extents)[pair]
         ok = one(coords[start[pair]], at, extent) & one(coords[end[pair]], at, extent)
+        at_node = sparse.csr_array(
+            (np.ones(len(pair)), (np.arange(len(pair)), node)),
+            shape=(len(pair), weights.shape[1]),
+        )
+        for side in (start, end):  # and near it along each edge, not halfway
+            on = sparse.csr_array(weights[side[pair]]).multiply(at_node)
+            ok &= np.ravel(np.asarray(on.sum(axis=1))) >= 1.0 - NEAR_NODE
         common = np.zeros(len(start), dtype=bool)
         common[pair[ok]] = True
         start, end = start[common], end[common]
@@ -2415,8 +2429,13 @@ def _cut_faces(
             np.concatenate([end[own_left], end[own_right]]),
             n,
         )
-        return _stack([_pair_rings(r, c, positive, f, grid) for r, c in found])
+        return _stack([
+            _pair_rings(r, c, positive, f, grid, _box_frames(_ring_points(r, grid)))
+            for r, c in found
+        ])
     segments, owners = [], []
+    if field:
+        origin, extent = _face_frames(offsets, nodes, left, right, grid)
     for count in np.unique(counts):
         faces = np.flatnonzero(counts == count)
         rings = nodes[offsets[faces][:, None] + np.arange(count)]
@@ -2424,7 +2443,10 @@ def _cut_faces(
         crossings = (side != np.roll(side, -1, axis=1)).sum(axis=1)
         if field:  # by the rings of nodes, see _pair_rings
             crossed = crossings > 0
-            seg, own = _pair_rings(rings[crossed], faces[crossed], positive, f, grid)
+            frames = (origin[faces[crossed]], extent[faces[crossed]])
+            seg, own = _pair_rings(
+                rings[crossed], faces[crossed], positive, f, grid, frames
+            )
             segments.append(seg)
             owners.append(own)
             continue
@@ -2465,6 +2487,7 @@ def _pair_rings(
     positive: npt.NDArray[np.bool_],
     f: FloatArray,
     grid: Sequence[npt.NDArray[Any]],
+    frames: tuple[FloatArray, FloatArray],
 ) -> tuple[IntArray, IntArray]:
     """Cut a field's polygons or poly faces, rings of nodes of one width.
 
@@ -2476,21 +2499,16 @@ def _pair_rings(
     triangles are cut: the contour stays inside it, through points on the
     diagonals. A face is cut once for both its cells, so they agree. One
     crossing itself, seen along its normal, is cut as a convex one. Whether
-    convex, and how cut, is found in the zone's frame, see :func:`_frame`:
-    the same for a zone scaled along a coordinate.
+    convex, and how cut, is found in each ring's frame of *frames*, origins
+    and extents ``(r, 3)``, see :func:`_face_frames`: the same for a zone
+    scaled along a coordinate, and whatever its other cells.
 
     Returns:
         The segments as point keys, and the owner of each.
     """
     n = len(f)
-    corners = _ring_points(rings, grid)
-    if len(corners):  # in the zone's frame: a zone thin one way, as a round one
-        bounds = np.zeros((2, 3))
-        for axis, g in enumerate(list(grid)[:3]):
-            values = np.asarray(g, dtype=np.float64)
-            bounds[:, axis] = values.min(), values.max()
-        origin, extent = _frame(bounds)
-        corners = (corners - origin) / extent
+    origin, extent = frames  # a cell thin one way as a round one
+    corners = (_ring_points(rings, grid) - origin[:, None]) / extent[:, None]
     convex = _convex(corners) if rings.shape[1] > 3 else np.ones(len(rings), bool)
     normals = _newell(corners)
     triangles, of = [], []
@@ -2517,6 +2535,63 @@ def _pair_rings(
             )
         )
     return _stack(found)
+
+
+def _box_frame(lo: FloatArray, hi: FloatArray) -> tuple[FloatArray, FloatArray]:
+    """Return frames of boxes ``(..., 3)`` from their least and greatest points.
+
+    As :func:`_frame`, but an extent no wider than a rounding of the box, as of
+    a face flat along a coordinate, is taken as that rounding: it is not blown
+    up to a unit.
+    """
+    eps = float(np.finfo(np.float64).eps)
+    extent = hi - lo
+    widest = extent.max(axis=-1, keepdims=True)
+    rounding = 64.0 * eps * (np.maximum(np.abs(lo), np.abs(hi)) + widest)
+    return lo, np.maximum(np.maximum(extent, rounding), 1e-300)
+
+
+def _box_frames(corners: FloatArray) -> tuple[FloatArray, FloatArray]:
+    """Return the frame of each ring of points ``(r, w, 3)``, by its own box."""
+    return _box_frame(corners.min(axis=1), corners.max(axis=1))
+
+
+def _face_frames(
+    offsets: IntArray,
+    nodes: IntArray,
+    left: IntArray,
+    right: IntArray,
+    grid: Sequence[npt.NDArray[Any]],
+) -> tuple[FloatArray, FloatArray]:
+    """Return the frame of each face of a poly zone, by the box of its cells.
+
+    The box about both cells of a face, or its one: the same for either cell,
+    and of them alone, not of other cells of the zone, however far.
+
+    Returns:
+        The origin and extent of each face ``(faces, 3)``.
+    """
+    faces = len(offsets) - 1
+    lo, hi = np.zeros((faces, 3)), np.zeros((faces, 3))
+    counts = np.diff(offsets)
+    has = counts > 0
+    for axis, g in enumerate(list(grid)[:3]):
+        values = np.asarray(g, dtype=np.float64)[nodes]
+        if has.any():
+            lo[has, axis] = np.minimum.reduceat(values, offsets[:-1][has])
+            hi[has, axis] = np.maximum.reduceat(values, offsets[:-1][has])
+    cells = int(max(left.max(initial=-1), right.max(initial=-1))) + 1
+    cell_lo, cell_hi = np.full((cells, 3), np.inf), np.full((cells, 3), -np.inf)
+    for side in (left, right):
+        at = side >= 0
+        np.minimum.at(cell_lo, side[at], lo[at])
+        np.maximum.at(cell_hi, side[at], hi[at])
+    face_lo, face_hi = lo.copy(), hi.copy()
+    for side in (left, right):
+        at = side >= 0
+        face_lo[at] = np.minimum(face_lo[at], cell_lo[side[at]])
+        face_hi[at] = np.maximum(face_hi[at], cell_hi[side[at]])
+    return _box_frame(face_lo, face_hi)
 
 
 def _ring_points(rings: IntArray, grid: Sequence[npt.NDArray[Any]]) -> FloatArray:

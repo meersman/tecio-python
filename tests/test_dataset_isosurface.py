@@ -774,46 +774,57 @@ class TestZoneTypes:
         assert iso.num_elements == 200
         assert _triangle_area(iso) == pytest.approx(1e-6, rel=1e-6)
 
-    @pytest.mark.parametrize("y", [0.0, 2.0**20])
-    def test_tetrahedron_points_apart(self, y: float) -> None:
+    @pytest.mark.parametrize("thin", ["y", "yz"])
+    @pytest.mark.parametrize("base", [0.0, 2.0**20])
+    def test_tetrahedron_points_apart(self, base: float, thin: str) -> None:
         """Points close to each other but not to a node they share stay apart.
 
         Demonstrates:
         - Halfway along two edges with a node in common, 64 roundings apart,
           is two points: a point merges into another only if both are within
-          a rounding of their common node
+          a rounding of their common node, and near it along both edges
+        - So also with the node a rounding from both points in every
+          coordinate, the tetrahedron thin in two of them
         """
-        dy = 2.0**-25
+        d = 2.0**-25
+        z = base + np.array([0.0, 0.0, 0.0, d]) if thin == "yz" else np.eye(4)[3]
         ds = Dataset()
         ds.create_fe_zone(
             zone_type="FETETRAHEDRON",
             node_map=np.array([[0, 1, 2, 3]]),
             data={
                 "x": np.array([0.0, 1.0, 0.0, 0.0]),
-                "y": y + np.array([0.0, 0.0, dy, 0.0]),
-                "z": np.array([0.0, 0.0, 0.0, 1.0]),
+                "y": base + np.array([0.0, 0.0, d, 0.0]),
+                "z": z,
+                "f": np.array([0.0, 0.0, 0.0, 1.0]),
             },
         )
         ds.set_grid("x", "y", "z")
-        (iso,) = ds.isosurface("z", 0.5).zones
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            (iso,) = ds.isosurface("f", 0.5).zones
         assert iso.num_elements == 1
-        assert _triangle_area(iso) == pytest.approx(dy / 8.0, rel=1e-9)
+        assert _triangle_area(iso) == pytest.approx(d / 8.0, rel=1e-9)
 
+    @pytest.mark.parametrize("thin", ["y", "yz"])
     @pytest.mark.parametrize("roundings", [16, 64])
     @pytest.mark.parametrize("base", [2.0**20, 3e8])
-    def test_layers_as_tetrahedra(self, base: float, roundings: int) -> None:
+    def test_layers_as_tetrahedra(self, base: float, roundings: int, thin: str) -> None:
         """Thin layers of tetrahedra are cut whole, as the bricks they split.
 
         Demonstrates:
         - Each brick in six tetrahedra about its diagonal: their points on
-          the cut, halfway along edges a few roundings apart, stay apart
+          the cut, halfway along edges a few roundings apart, stay apart,
+          also with the layers thin across the cut too
         """
         step = roundings * float(np.spacing(base))
+        heights = base + np.array([0.0, step]) if thin == "yz" else [0.0, 1.0]
         x, y, z = np.meshgrid(
-            [base, base + 1.0], base + step * np.arange(11), [0.0, 1.0], indexing="ij"
+            [base, base + 1.0], base + step * np.arange(11), heights, indexing="ij"
         )
+        f = np.broadcast_to([0.0, 1.0], x.shape).copy()
         bricks = Dataset()
-        bricks.create_ordered_zone(data={"x": x, "y": y, "z": z})
+        bricks.create_ordered_zone(data={"x": x, "y": y, "z": z, "f": f})
         bricks.set_grid("x", "y", "z")
         zone = bricks.to_fe().zones[0]
         cells = np.asarray(zone.node_map)
@@ -823,20 +834,47 @@ class TestZoneTypes:
         ds.create_fe_zone(
             zone_type="FETETRAHEDRON",
             node_map=np.concatenate([cells[:, list(k)] for k in kuhn]),
-            data={name: np.asarray(zone[name]) for name in "xyz"},
+            data={name: np.asarray(zone[name]) for name in ("x", "y", "z", "f")},
         )
         ds.set_grid("x", "y", "z")
         for cut in (bricks.to_fe(), ds):
             with warnings.catch_warnings():
                 warnings.simplefilter("error")
-                (iso,) = cut.isosurface("z", 0.5).zones
-            xyz = _xyz(iso) - [base, base, 0.0]
+                (iso,) = cut.isosurface("f", 0.5).zones
+            xyz = _xyz(iso) - [base, base, base if thin == "yz" else 0.0]
             corners = xyz[np.asarray(iso.node_map)]
             twice = np.cross(
                 corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
             )
             area = 0.5 * np.linalg.norm(twice, axis=1).sum()
             assert area == pytest.approx(10 * step, rel=1e-9)
+
+    @pytest.mark.parametrize("node", [9, 12])
+    def test_concave_other_cell_moved(self, node: int) -> None:
+        """Moving a cell away changes nothing of another cell's surface.
+
+        Two U prisms, the field cutting the first alone, its node raised so
+        its faces are warped: the second moved far off along x leaves the
+        first's triangles as they were.
+
+        Demonstrates:
+        - A concave face is cut in the frame of its own cells, not of the
+          zone: the cut of a face is of it and its cells alone
+        """
+        ds = _prism(U_X, U_Y, U_VALUES["corners"], copies=2)
+        zone = ds.zones[0]
+        zone["v"][16:] = 1.0
+        zone["z"][node] += 0.05
+
+        def surface() -> tuple[int, float]:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                (iso,) = ds.isosurface("v", 0.0).zones
+            return iso.num_elements, _triangle_area(iso)
+
+        count, area = surface()
+        zone["x"][16:] += 100.0
+        assert surface() == (count, pytest.approx(area, rel=1e-12))
 
     @pytest.mark.parametrize("change", ["raised", "far"])
     def test_concave_unsure_one_way(self, change: str) -> None:

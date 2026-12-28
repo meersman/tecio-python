@@ -426,11 +426,11 @@ to keep only some.
   in one coordinate, for a warped face or for being far from the origin in
   it, is as sure as ever in the others. A triangle is too flat to keep only
   when it is flat to a rounding of its points. Points next to each other in a
-  ring, on edges with a node in common and both a rounding from that node in
-  each coordinate, as where the value is a rounding off the node's, are one
-  point, so such a value cuts the cell as the node's value does; points
-  close to each other but not to a node, as halfway along edges a few
-  roundings apart, stay apart.
+  ring, on edges with a node in common, both a rounding from that node in
+  each coordinate and nearly at it along their edges, as where the value is a
+  rounding off the node's, are one point, so such a value cuts the cell as
+  the node's value does; points close to each other but not at a node, as
+  halfway along edges a few roundings long, stay apart.
 - A face whose nodes are above and below the value in turn, a saddle, is cut
   the same from both its cells, so the surface has no holes where the zone has
   none. Each run of nodes below the value is cut off, the nodes above joined
@@ -438,7 +438,8 @@ to keep only some.
   alike, however the nodes are numbered. A concave face or polygon is cut into
   triangles of its nodes first, the same for both its cells, so the surface or
   contour line bends round inside it; it is found concave, and cut, with each
-  coordinate scaled to the zone's extent in it. An ordered zone whose lines cross the
+  coordinate scaled to the extent of the face's cells in it, so the same
+  however far off other cells are. An ordered zone whose lines cross the
   value from either side is cut cell by cell for this, unstructured.
 - A node at the value counts as above it: the surface is that just below the
   value, its points at such nodes merged. A layer of nodes at the value is cut
