@@ -34,7 +34,7 @@ from create_test_data import (
 )
 
 import tecio
-from tecio import Dataset, ZoneType
+from tecio import Dataset, ZoneType, _cut
 
 FORMATS: list[str] = ["szplt", "plt", "dat"]
 
@@ -88,11 +88,19 @@ def _ball(n: int = 21) -> Dataset:
     return ds
 
 
-def _random(n: int = 10, seed: int = 0, values=None) -> Dataset:
-    """Return a unit block of a random field ``v``: saddles in many cells."""
+def _random(n: int = 10, seed: int = 0, values=None, jitter: float = 0.0) -> Dataset:
+    """Return a unit block of a random field ``v``: saddles in many cells.
+
+    Its nodes moved at random by up to *jitter* of the spacing: its faces warped.
+    """
     x, y, z = _grid(n, warp=False)
     rng = np.random.default_rng(seed)
     v = rng.standard_normal((n, n, n)) if values is None else values(rng, n)
+    if jitter:
+        moved = np.random.default_rng(seed + 1)
+        x, y, z = (
+            a + jitter / (n - 1) * moved.uniform(-1, 1, a.shape) for a in (x, y, z)
+        )
     ds = Dataset()
     ds.create_ordered_zone(title="random", data={"x": x, "y": y, "z": z, "v": v})
     ds.set_grid("x", "y", "z")
@@ -182,6 +190,7 @@ U_Y = np.array([0.0, 0.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0])
 U_VALUES = {
     "bottom": [-3.0, -3.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
     "corners": [-1.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0],
+    "across": [-3.0, -1.0, -3.0, -3.0, 1.0, 3.0, 3.0, 3.0],
 }
 
 
@@ -191,35 +200,38 @@ def _in_notch(points: npt.NDArray[np.float64]) -> npt.NDArray[np.bool_]:
     return (x > 1.0 + 1e-9) & (x < 2.0 - 1e-9) & (y > 1.0 + 1e-9)
 
 
-def _prism(x, y, v=None) -> Dataset:
+def _prism(x, y, v=None, copies: int = 1) -> Dataset:
     """Return a polygon of points ``x``, ``y`` raised to a unit-high polyhedron.
 
     Its ``f`` is ``z``, ``g`` is ``y``, ``v`` is *v* at each node of the
-    polygon, on both its faces.
+    polygon, on both its faces. *copies* side by side along ``x`` are as many
+    cells of one zone.
     """
     m = len(x)
     v = np.zeros(m) if v is None else np.asarray(v, dtype=float)
     lx, ly = x - x[0], y - y[0]  # from its first point: far ones would cancel
     if 0.5 * (lx * np.roll(ly, -1) - np.roll(lx, -1) * ly).sum() < 0.0:
-        x, y = x[::-1], y[::-1]  # counterclockwise
+        x, y, v = x[::-1], y[::-1], v[::-1]  # counterclockwise
     z = np.r_[np.zeros(m), np.ones(m)]
     faces = [list(range(m))[::-1], [m + k for k in range(m)]]
     faces += [[k, (k + 1) % m, m + (k + 1) % m, m + k] for k in range(m)]
+    step = float(np.ptp(x)) + 1.0
+    nodes = [[2 * m * c + n for n in face] for c in range(copies) for face in faces]
     ds = Dataset()
     ds.create_poly_zone(
         zone_type="FEPOLYHEDRON",
         data={
-            "x": np.r_[x, x],
-            "y": np.r_[y, y],
-            "z": z,
-            "f": z,
-            "g": np.r_[y, y],
-            "v": np.r_[v, v],
+            "x": np.concatenate([np.r_[x, x] + c * step for c in range(copies)]),
+            "y": np.tile(np.r_[y, y], copies),
+            "z": np.tile(z, copies),
+            "f": np.tile(z, copies),
+            "g": np.tile(np.r_[y, y], copies),
+            "v": np.tile(np.r_[v, v], copies),
         },
-        face_nodes=np.concatenate(faces),
-        face_node_counts=[len(f) for f in faces],
-        face_left_elements=np.zeros(len(faces), dtype=int),
-        face_right_elements=np.full(len(faces), -1),
+        face_nodes=np.concatenate(nodes),
+        face_node_counts=[len(f) for f in nodes],
+        face_left_elements=np.repeat(np.arange(copies), len(faces)),
+        face_right_elements=np.full(len(nodes), -1),
     )
     ds.set_grid("x", "y", "z")
     assert not ds.validate(raise_errors=False)
@@ -675,17 +687,160 @@ class TestZoneTypes:
         _, counts = _edges(iso)
         assert counts.max() <= 2
 
+    @pytest.mark.parametrize("values", list(U_VALUES), ids=list(U_VALUES))
+    def test_concave_warped(self, values: str) -> None:
+        """A concave cell with warped faces is cut inside it, none left out.
+
+        Demonstrates:
+        - How far its faces' nodes are off their planes is how far a triangle
+          may be off its faces: they have no one surface
+        """
+        ds = _prism(U_X, U_Y, U_VALUES[values])
+        z = np.asarray(ds.zones[0]["z"])
+        bump = np.random.default_rng(0).uniform(-1e-4, 1e-4, len(z))
+        ds.zones[0]["z"] = z + np.where(z > 0.5, bump, 0.0)  # the top warped
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            (iso,) = ds.isosurface("v", 0.0).zones
+        (flat,) = _prism(U_X, U_Y, U_VALUES[values]).isosurface("v", 0.0).zones
+        assert iso.num_elements == flat.num_elements
+        corners = _xyz(iso)[np.asarray(iso.node_map)]
+        weights = np.array([(p, q, 4 - p - q) for p in range(5) for q in range(5 - p)])
+        spread = np.einsum("sk,tkd->tsd", weights / 4.0, corners)
+        assert not _in_notch(spread).any()
+
+    def test_concave_cells_many(self) -> None:
+        """Many concave cells of one zone are each cut inside them, alike.
+
+        Demonstrates:
+        - Each cell's faces are found once, from a lookup of the zone's faces
+        """
+        values = U_VALUES["across"]
+        (one,) = _prism(U_X, U_Y, values).isosurface("v", 0.0).zones
+        (iso,) = _prism(U_X, U_Y, values, copies=40).isosurface("v", 0.0).zones
+        assert iso.num_elements == 40 * one.num_elements
+        corners = _xyz(iso)[np.asarray(iso.node_map)]
+        weights = np.array([(p, q, 4 - p - q) for p in range(5) for q in range(5 - p)])
+        spread = np.einsum("sk,tkd->tsd", weights / 4.0, corners)
+        spread[..., 0] %= 4.0  # each copy back onto the first
+        assert not _in_notch(spread).any()
+
+    @staticmethod
+    def _ring_and_boundary(count: int, monkeypatch) -> tuple:
+        """Return the ring of a concave cell of *count* sides and the cell's faces.
+
+        A regular polygon with one point pushed in, raised to a prism, cut
+        half way up: one flat ring of *count* points.
+        """
+        angle = np.linspace(0.0, 2.0 * np.pi, count, endpoint=False)
+        x, y = np.cos(angle), np.sin(angle)
+        x[0] = 0.3
+        seen = []
+        real = _cut._inside_triangles
+
+        def spy(corners, boundary, warp=0.0):
+            seen.append((corners, boundary))
+            return real(corners, boundary, warp)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_cut, "_inside_triangles", spy)
+            _prism(x, y).isosurface("f", 0.5)
+        ((corners, boundary),) = seen
+        assert len(corners) == count
+        return corners, boundary, x, y
+
+    @staticmethod
+    def _inside_polygon(points, x, y) -> npt.NDArray[np.bool_]:
+        """Return which points ``(n, 2)`` wind once about the polygon."""
+        dx = x[None] - points[:, :1]
+        dy = y[None] - points[:, 1:2]
+        turn = np.arctan2(
+            dx * np.roll(dy, -1, axis=1) - dy * np.roll(dx, -1, axis=1),
+            dx * np.roll(dx, -1, axis=1) + dy * np.roll(dy, -1, axis=1),
+        ).sum(axis=1)
+        return np.abs(turn) > np.pi
+
+    @pytest.mark.parametrize(
+        ("count", "off"),
+        [(100, ["projected"]), (12, ["projected", "clipped"])],
+        ids=["clipped", "searched"],
+    )
+    def test_concave_ring_long(self, count: int, off: list[str], monkeypatch) -> None:
+        """A long ring of a concave cell is cut inside it, with work bounded.
+
+        Demonstrates:
+        - Ears clipped inside the cell, one at a time, each looked at once,
+          when the ring's projection cannot be clipped
+        - Else the least area in all, for a small enough ring
+        """
+        corners, boundary, x, y = self._ring_and_boundary(count, monkeypatch)
+        if "projected" in off:
+            monkeypatch.setattr(_cut, "_ear_clip", lambda *_: None)
+        if "clipped" in off:
+            monkeypatch.setattr(_cut, "_clip_inside", lambda *_: None)
+        triangles = _cut._inside_triangles(corners, boundary)
+        assert triangles is not None and len(triangles) == count - 2
+        weights = np.array([(p, q, 4 - p - q) for p in range(5) for q in range(5 - p)])
+        spread = np.einsum("sk,tkd->tsd", weights / 4.0, corners[triangles])
+        middle = corners[triangles].mean(axis=1, keepdims=True)
+        spread += 1e-6 * (middle - spread)  # off the polygon's sides
+        assert self._inside_polygon(spread.reshape(-1, 3), x, y).all()
+
+    def test_concave_ring_too_long(self, monkeypatch) -> None:
+        """A ring too long to search, with no ears clipped, is left out."""
+        corners, boundary, _, _ = self._ring_and_boundary(100, monkeypatch)
+        monkeypatch.setattr(_cut, "_ear_clip", lambda *_: None)
+        monkeypatch.setattr(_cut, "_clip_inside", lambda *_: None)
+        assert _cut._inside_triangles(corners, boundary) is None
+
+    def test_concave_ring_left_out(self, monkeypatch) -> None:
+        """A ring with no triangles inside its cell is left out, with a warning.
+
+        Demonstrates:
+        - Four points on the ends of the U's arms: every triangle of them has
+          a side across the notch
+        - The isosurface is left with a hole, said so, not with triangles
+          outside the cell
+        """
+        _, boundary, _, _ = self._ring_and_boundary(8, monkeypatch)
+        ds = _prism(U_X, U_Y)
+        seen = []
+        real = _cut._inside_triangles
+
+        def spy(corners, boundary, warp=0.0):
+            seen.append(boundary)
+            return real(corners, boundary, warp)
+
+        monkeypatch.setattr(_cut, "_inside_triangles", spy)
+        ds.zones[0]["v"] = np.asarray(ds.zones[0]["x"]) - 1.5  # across the notch
+        ds.isosurface("v", 0.0)
+        across = np.array([
+            [0.5, 2.0, 0.2],
+            [2.5, 2.0, 0.2],
+            [2.5, 2.0, 0.8],
+            [0.5, 2.0, 0.8],
+        ])
+        assert real(across, seen[0]) is None
+        monkeypatch.setattr(_cut, "_inside_triangles", lambda *_: None)
+        with pytest.warns(UserWarning, match="could not be cut into triangles inside"):
+            ds.isosurface("v", 0.0)
+
+    @pytest.mark.parametrize("jitter", [0.0, 1e-6, 0.1])
     @pytest.mark.parametrize("seed", [0, 1])
-    def test_polyhedra_as_bricks(self, seed: int) -> None:
+    def test_polyhedra_as_bricks(self, seed: int, jitter: float) -> None:
         """Bricks given as polyhedra give the bricks' surface, saddles and all.
 
         Demonstrates:
         - A convex face crossed four times joins its nodes above the value, as
           a brick's face does, whatever its nodes are numbered
+        - Warped faces do not make a cell concave: its own nodes off a face's
+          plane are not beyond it, and none of the surface is left out
         """
-        ds = _random(6, seed=seed)
+        ds = _random(6, seed=seed, jitter=jitter)
         (bricks,) = ds.to_fe().isosurface("v", 0.1).zones
-        (poly,) = _as_polyhedra(ds).isosurface("v", 0.1).zones
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            (poly,) = _as_polyhedra(ds).isosurface("v", 0.1).zones
         assert _facets(poly) == _facets(bricks)
 
     def test_tetrahedra(self) -> None:

@@ -411,9 +411,13 @@ to keep only some.
   about a point added at its middle, whose values are the mean of the ring's.
   A concave ring that does not wind once about its middle is cut into
   triangles of its own points instead. In a concave polyhedron, where the
-  middle or a diagonal can be outside the cell, a ring is cut into the
-  triangles of its points of least area that stay inside the cell; a ring
-  with none is left out, with a warning, rather than leave the cell.
+  middle or a diagonal can be outside the cell, a ring is cut into triangles
+  of its points that stay inside the cell, every point of them, not just a
+  few: its projection's ears if they do, else the least area in all, a long
+  ring's ears clipped one at a time first. A ring with none, or too long to
+  search, is left out with a warning rather than leave the cell. A face whose
+  nodes are off its plane, as a warped face is, does not make its cell
+  concave, and a triangle may be off the cell's faces by as much.
 - A face whose nodes are above and below the value in turn, a saddle, is cut
   the same from both its cells, so the surface has no holes where the zone has
   none. Each run of nodes below the value is cut off, the nodes above joined

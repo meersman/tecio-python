@@ -35,15 +35,16 @@ are fanned into triangles about a point added at their middle, unless they do
 not wind once about it seen along their normal, as a concave ring may not,
 when they are cut into triangles of their own points; quadrilaterals split
 across their shorter diagonal unless it lies outside them. A ring of a concave
-poly cell, whose middle or diagonals may be outside the cell, is cut into the
-triangles of its points of least area inside the cell, or left out with a
-warning. Normals are taken from a ring's own first point, so a mesh far from
-the origin is cut as one near it. The triangles of a ring turn together to
-face the way the field grows at their points, along the edges they are on, or
-where they are all at nodes along the edges the ring is cut on. A layer of nodes at the level
-between cells below it on both sides is a ring of each: two sheets, facing
-apart. An ordered piece, cut only where all its lines cross from the same side,
-keeps at each point the edge it was cut on, though the point is at a node.
+poly cell, whose middle or diagonals may be outside the cell, is cut into
+triangles of its points wholly inside the cell, to within the warp of its
+faces, or left out with a warning. Normals are taken from a ring's own first
+point, so a mesh far from the origin is cut as one near it. The triangles of a
+ring turn together to face the way the field grows at their points, along the
+edges they are on, or where they are all at nodes along the edges the ring is
+cut on. A layer of nodes at the level between cells below it on both sides is a
+ring of each: two sheets, facing apart. An ordered piece, cut only where all
+its lines cross from the same side, keeps at each point the edge it was cut on,
+though the point is at a node.
 """
 
 from __future__ import annotations
@@ -1265,9 +1266,8 @@ class _ConcaveCells:
 
     A ring's points are on its cell's faces, so in a convex cell the fan about
     their mean, and any triangle of them, is inside the cell. In a concave one
-    it may not be: its rings are cut into triangles of their own points, the
-    least area of those whose middles and the middles of whose sides are inside
-    the cell, see :func:`_inside_triangles`.
+    it may not be: its rings are cut into triangles of their own points that
+    are inside the cell, see :func:`_inside_triangles`.
     """
 
     def __init__(self, src: Source, ring_owner: IntArray) -> None:
@@ -1284,8 +1284,15 @@ class _ConcaveCells:
             self.right,
             self.points,
         )
+        # The faces of each concave cell, once: by cell, as runs of a sorted list
+        own_left = np.isin(self.left, self.cells)
+        own_right = np.isin(self.right, self.cells)
+        owner = np.r_[self.left[own_left], self.right[own_right]]
+        order = np.argsort(owner, kind="stable")
+        self._owner = owner[order]
+        self._face = np.r_[np.flatnonzero(own_left), np.flatnonzero(own_right)][order]
         self.dropped = 0
-        self._boundary: dict[int, FloatArray] = {}
+        self._boundary: dict[int, tuple[FloatArray, float]] = {}
 
     def of(self, tags: IntArray) -> npt.NDArray[np.bool_]:
         """Return which rings, by tag, are of concave cells."""
@@ -1298,20 +1305,31 @@ class _ConcaveCells:
         cell = int(self.ring_owner[tag])
         if cell not in self._boundary:
             self._boundary[cell] = self._faces_of(cell)
-        found = _inside_triangles(corners, self._boundary[cell])
+        found = _inside_triangles(corners, *self._boundary[cell])
         if found is None:
             self.dropped += 1
         return found
 
-    def _faces_of(self, cell: int) -> FloatArray:
-        """Return the faces of *cell* as triangles ``(t, 3, 3)``, facing out."""
+    def _faces_of(self, cell: int) -> tuple[FloatArray, float]:
+        """Return the faces of *cell* as triangles ``(t, 3, 3)``, facing out.
+
+        Returns:
+            The triangles, and how far the nodes of its faces are off their
+            planes at most: how well the triangles stand for the cell.
+        """
+        lo, hi = np.searchsorted(self._owner, [cell, cell + 1])
         out = []
-        for face in np.flatnonzero((self.left == cell) | (self.right == cell)):
+        warp = 0.0
+        for face in self._face[lo:hi].tolist():
             ring = self.nodes[self.offsets[face] : self.offsets[face + 1]]
             if self.right[face] == cell:  # its nodes run about the other cell
                 ring = ring[::-1]
             corners = self.points[ring]
             normal = _newell(corners[None])[0]
+            length = float(np.linalg.norm(normal))
+            if length > 0.0:
+                off = np.abs((corners - corners.mean(axis=0)) @ normal) / length
+                warp = max(warp, float(off.max()))
             local = None if len(ring) == 3 else _ear_clip(corners, normal)
             if local is None:
                 width = len(ring)
@@ -1334,7 +1352,7 @@ class _ConcaveCells:
             )
             triangles[turned] = triangles[turned][:, ::-1]
             out.append(triangles)
-        return np.concatenate(out) if out else np.zeros((0, 3, 3))
+        return (np.concatenate(out) if out else np.zeros((0, 3, 3))), warp
 
 
 def _concave(
@@ -1348,7 +1366,9 @@ def _concave(
     """Return those of *cells* of a poly zone that are concave.
 
     A cell is convex when each of its nodes is on the inner side of the plane
-    of each of its faces, to a rounding of its size.
+    of each of its faces, to a rounding of its size, or as far out as the
+    face's own nodes are off it: a warped face has no plane, and its own nodes
+    are not beyond it.
 
     Returns:
         The concave cells, sorted.
@@ -1368,6 +1388,11 @@ def _concave(
         normal[:, axis] = np.bincount(
             face, weights=turn[:, axis], minlength=len(counts)
         )
+    length = np.maximum(np.linalg.norm(normal, axis=1), 1e-300)[:, None]
+    off = np.abs(np.einsum("ij,ij->i", points[nodes[entries]] - anchor, normal[face]))
+    starts = np.flatnonzero(np.r_[True, face[1:] != face[:-1]])
+    warp = np.zeros(len(counts))
+    warp[face[starts]] = np.maximum.reduceat(off, starts) / length[face[starts], 0]
     # Each cell with its faces, facing out of it, and with its nodes
     row_face = np.r_[np.flatnonzero(own_left), np.flatnonzero(own_right)]
     row_cell = np.r_[left[own_left], right[own_right]]
@@ -1387,11 +1412,40 @@ def _concave(
     node = pairs[np.repeat(lo, count) + within, 1]
     f = row_face[row]
     offset = points[node] - points[nodes[offsets[f]]]
-    unit = normal[f] / np.maximum(np.linalg.norm(normal[f], axis=1), 1e-300)[:, None]
+    unit = normal[f] / length[f]
     out = np.einsum("ij,ij->i", offset, unit) * row_sign[row]
     scale = np.linalg.norm(offset, axis=1)
-    beyond = out > 1e-9 * scale + 1e-300
+    beyond = out > 1e-9 * (scale + warp[f]) + warp[f] + 1e-300
     return np.unique(row_cell[row[beyond]])
+
+
+_PAIRS = 1 << 16  # pairs of a tested point or triangle and a face triangle at once
+
+
+def _batches(count: int, per: int) -> Iterator[slice]:
+    """Yield slices of *count* items, so few that each pairs with *per* at once."""
+    step = max(1, _PAIRS // max(per, 1))
+    for start in range(0, count, step):
+        yield slice(start, start + step)
+
+
+def _locate(
+    points: FloatArray, boundary: FloatArray, tolerance: float
+) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.bool_]]:
+    """Return which points are on the closed surface *boundary*, and inside it.
+
+    Returns:
+        Whether each point is within *tolerance* of the surface, and whether
+        it is on it or inside.
+    """
+    on = np.zeros(len(points), dtype=bool)
+    inside = np.zeros(len(points), dtype=bool)
+    for part in _batches(len(points), len(boundary)):
+        near = _on_surface(points[part], boundary, tolerance)
+        within = near.copy()
+        within[~near] = np.abs(_winding(points[part][~near], boundary)) > 0.5
+        on[part], inside[part] = near, within
+    return on, inside
 
 
 def _winding(points: FloatArray, triangles: FloatArray) -> FloatArray:
@@ -1439,65 +1493,398 @@ def _on_surface(
     return (near & within).any(axis=1)
 
 
-def _inside_triangles(corners: FloatArray, boundary: FloatArray) -> IntArray | None:
+def _unit_normals(triangles: FloatArray) -> FloatArray:
+    """Return the unit normals of triangles ``(t, 3, 3)``, 0 for a degenerate one."""
+    normal = np.cross(
+        triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]
+    )
+    length = np.linalg.norm(normal, axis=1, keepdims=True)
+    return np.divide(normal, length, out=np.zeros_like(normal), where=length > 0.0)
+
+
+def _pierced(
+    start: FloatArray, end: FloatArray, boundary: FloatArray, tolerance: float
+) -> npt.NDArray[np.bool_]:
+    """Return which segments pass through the closed surface *boundary*.
+
+    Through the inside of one of its triangles, from strictly one side of its
+    plane to strictly the other: the segment is then partly outside. One
+    through an edge of the surface is not found here.
+    """
+    out = np.zeros(len(start), dtype=bool)
+    a = boundary[:, 0]
+    unit = _unit_normals(boundary)
+    sides = np.roll(boundary, -1, axis=1) - boundary  # each from its corner
+    for part in _batches(len(start), len(boundary)):
+        p, q = start[part], end[part]
+        dp = np.einsum("stk,tk->st", p[:, None] - a[None], unit)
+        dq = np.einsum("stk,tk->st", q[:, None] - a[None], unit)
+        s, t = np.nonzero(
+            ((dp > tolerance) & (dq < -tolerance))
+            | ((dp < -tolerance) & (dq > tolerance))
+        )
+        if not len(s):
+            continue
+        frac = dp[s, t] / (dp[s, t] - dq[s, t])
+        x = p[s] + (q[s] - p[s]) * frac[:, None]
+        edge = sides[t]
+        turn = np.einsum(
+            "mvk,mk->mv", np.cross(edge, x[:, None] - boundary[t]), unit[t]
+        )
+        through = (turn > tolerance * np.linalg.norm(edge, axis=2)).all(axis=1)
+        out[np.arange(len(start))[part][s[through]]] = True
+    return out
+
+
+def _crossed(
+    triangles: FloatArray, boundary: FloatArray, tolerance: float
+) -> tuple[npt.NDArray[np.bool_], IntArray, IntArray]:
+    """Return which triangles the closed surface *boundary* crosses inside them.
+
+    A triangle of *boundary* with corners on both sides of one's plane meets
+    that plane in a segment: through the triangle's inside, off its sides,
+    the surface crosses it there, and it is partly outside.
+
+    Returns:
+        Whether each triangle is crossed, and the pairs of a triangle and a
+        triangle of *boundary* in its plane, to be looked at further.
+    """
+    crossed = np.zeros(len(triangles), dtype=bool)
+    flat_t, flat_b = [], []
+    a = triangles[:, 0]
+    unit = _unit_normals(triangles)
+    u = triangles[:, 1] - a
+    u /= np.maximum(np.linalg.norm(u, axis=1, keepdims=True), 1e-300)
+    v = np.cross(unit, u)
+    # The triangles in their own planes, counterclockwise: (0, 0), (bx, 0), (cx, cy)
+    flat = np.stack(
+        [
+            np.einsum("nvk,nk->nv", triangles - a[:, None], u),
+            np.einsum("nvk,nk->nv", triangles - a[:, None], v),
+        ],
+        axis=2,
+    )
+    for part in _batches(len(triangles), len(boundary)):
+        rows = np.arange(len(triangles))[part]
+        offset = boundary[None] - a[part][:, None, None]  # (n, t, 3, 3)
+        d = np.einsum("ntvk,nk->ntv", offset, unit[part])
+        sign = np.where(d > tolerance, 1, np.where(d < -tolerance, -1, 0))
+        level = (sign == 0).all(axis=2)
+        n, t = np.nonzero(level)
+        flat_t.append(rows[n])
+        flat_b.append(t)
+        # A corner in the plane counts as above it: of two faces about an edge
+        # in it, one on either side, just one crosses; a touch from below, as
+        # a crossing, leaves out more triangles, never one outside
+        below = d < -tolerance
+        n, t = np.nonzero(below.any(axis=2) & ~below.all(axis=2))
+        if not len(n):
+            continue
+        dv, under, corners = d[n, t], below[n, t], offset[n, t]
+        ends, ok = [], []
+        for k in range(3):
+            j = (k + 1) % 3
+            across = under[:, k] != under[:, j]
+            frac = dv[:, k] / np.where(across, dv[:, k] - dv[:, j], 1.0)
+            frac = np.clip(frac, 0.0, 1.0)
+            ends.append(corners[:, k] + (corners[:, j] - corners[:, k]) * frac[:, None])
+            ok.append(across)
+        ends_all, ok_all = np.stack(ends, axis=1), np.stack(ok, axis=1)
+        pick = np.arange(len(n))
+        first = np.argmax(ok_all, axis=1)
+        ok_all[pick, first] = False
+        second = np.argmax(ok_all, axis=1)
+        row = rows[n]
+        segment = np.stack(
+            [ends_all[pick, first], ends_all[pick, second]], axis=1
+        )  # (m, 2, 3), from the triangle's first corner
+        e = np.stack(
+            [
+                np.einsum("mek,mk->me", segment, u[row]),
+                np.einsum("mek,mk->me", segment, v[row]),
+            ],
+            axis=2,
+        )
+        crossed[row[_meets(flat[row], e, tolerance)]] = True
+    return crossed, np.concatenate(flat_t), np.concatenate(flat_b)
+
+
+def _meets(
+    triangles: FloatArray, segments: FloatArray, tolerance: float
+) -> npt.NDArray[np.bool_]:
+    """Return whether flat segments ``(m, 2, 2)`` meet flat triangles inside them.
+
+    Off their sides by more than *tolerance*: no side of the triangle, nor
+    the segment's line, has both on one side of it. The triangles run
+    counterclockwise.
+    """
+    apart = np.zeros(len(triangles), dtype=bool)
+    for k in range(3):
+        p, q = triangles[:, k], triangles[:, (k + 1) % 3]
+        side = q - p
+        length = np.maximum(np.linalg.norm(side, axis=1), 1e-300)
+        inward = [
+            (
+                side[:, 0] * (segments[:, e, 1] - p[:, 1])
+                - side[:, 1] * (segments[:, e, 0] - p[:, 0])
+            )
+            / length
+            for e in range(2)
+        ]
+        apart |= (inward[0] <= tolerance) & (inward[1] <= tolerance)
+    line = segments[:, 1] - segments[:, 0]
+    length = np.linalg.norm(line, axis=1)
+    off = (
+        line[:, None, 0] * (triangles[..., 1] - segments[:, None, 0, 1])
+        - line[:, None, 1] * (triangles[..., 0] - segments[:, None, 0, 0])
+    ) / np.maximum(length, 1e-300)[:, None]
+    one_side = (off >= -tolerance).all(axis=1) | (off <= tolerance).all(axis=1)
+    apart |= (length > tolerance) & one_side
+    return ~apart
+
+
+def _clip(polygon: list[tuple[float, float]], p, q, keep_left: bool):
+    """Return the part of a convex flat polygon on one side of the line *p* *q*."""
+
+    def side(x):
+        return (q[0] - p[0]) * (x[1] - p[1]) - (q[1] - p[1]) * (x[0] - p[0])
+
+    out = []
+    for k, x in enumerate(polygon):
+        y = polygon[(k + 1) % len(polygon)]
+        sx, sy = side(x), side(y)
+        if not keep_left:
+            sx, sy = -sx, -sy
+        if sx >= 0.0:
+            out.append(x)
+        if (sx >= 0.0) != (sy >= 0.0):
+            w = sx / (sx - sy)
+            out.append((x[0] + w * (y[0] - x[0]), x[1] + w * (y[1] - x[1])))
+    return out
+
+
+def _area(polygon: list[tuple[float, float]]) -> float:
+    """Return the area of a flat polygon, counterclockwise positive."""
+    return 0.5 * sum(
+        x[0] * y[1] - y[0] * x[1]
+        for x, y in zip(polygon, polygon[1:] + polygon[:1], strict=True)
+    )
+
+
+def _uncovered(
+    triangle: FloatArray, covers: list[FloatArray], least: float
+) -> list[list[tuple[float, float]]]:
+    """Return the parts of a flat triangle that flat triangles do not cover.
+
+    As convex polygons, each of more than *least* area.
+    """
+    pieces = [[tuple(x) for x in triangle.tolist()]]
+    for cover in covers:
+        c = cover.tolist()
+        if _area([tuple(x) for x in c]) < 0.0:
+            c = c[::-1]
+        left = []
+        for piece in pieces:
+            rest = piece
+            for k in range(3):
+                p, q = c[k], c[(k + 1) % 3]
+                outside = _clip(rest, p, q, keep_left=False)
+                if len(outside) >= 3 and _area(outside) > least:
+                    left.append(outside)
+                rest = _clip(rest, p, q, keep_left=True)
+                if len(rest) < 3:
+                    break
+        pieces = left
+    return pieces
+
+
+def _contained(
+    triangles: FloatArray,
+    boundary: FloatArray,
+    tolerance: float,
+    known: npt.NDArray[np.bool_] | None = None,
+) -> npt.NDArray[np.bool_]:
+    """Return which triangles ``(n, 3, 3)`` are inside a closed surface or on it.
+
+    One not crossed by the surface inside it, see :func:`_crossed`, is inside
+    or outside all over, but where it touches the surface or lies on it: a
+    point of it off the surface tells which. One on faces of the surface is
+    inside where they cover it, and elsewhere a point of each part they leave
+    tells. *known* marks those with a point on a side known to be inside, off
+    the surface: no other is looked at.
+    """
+    crossed, level_t, level_b = _crossed(triangles, boundary, tolerance)
+    out = ~crossed
+    level = np.zeros(len(triangles), dtype=bool)
+    level[level_t] = True
+    # Plain ones: a point off the surface, of a few inside each
+    plain = out & ~level
+    if known is not None:
+        plain &= ~known
+    plain = np.flatnonzero(plain)
+    weights = np.array([
+        [1.0, 1.0, 1.0],
+        [2.0, 1.0, 1.0],
+        [1.0, 2.0, 1.0],
+        [1.0, 1.0, 2.0],
+    ])
+    weights /= weights.sum(axis=1, keepdims=True)
+    tests = np.einsum("sv,nvk->nsk", weights, triangles[plain]).reshape(-1, 3)
+    on, inside = _locate(tests, boundary, tolerance)
+    on, inside = on.reshape(-1, len(weights)), inside.reshape(-1, len(weights))
+    first = np.argmin(on, axis=1)  # the first off the surface, if any
+    out[plain] = inside[np.arange(len(plain)), first] | on.all(axis=1)
+    # Those in the plane of some of the surface's triangles
+    for row in np.flatnonzero(out & level).tolist():
+        corners = triangles[row]
+        a = corners[0]
+        unit = _unit_normals(corners[None])[0]
+        u = corners[1] - a
+        u /= np.linalg.norm(u)
+        v = np.cross(unit, u)
+        frame = np.stack([u, v], axis=1)
+        flat = (corners - a) @ frame
+        covers = [(boundary[b] - a) @ frame for b in level_b[level_t == row].tolist()]
+        size = float(np.abs(flat).max())
+        pieces = _uncovered(flat, covers, tolerance * size)
+        if not pieces:
+            continue
+        middles = np.array([np.mean(piece, axis=0) for piece in pieces])
+        _, inside = _locate(a + middles @ frame.T, boundary, tolerance)
+        out[row] = inside.all()
+    return out
+
+
+_SEARCHED = 1 << 24  # pairs of a triangle and a face triangle searched at most
+_CLIPPED = 12  # points of a ring above which its ears are clipped before a search
+
+
+def _clip_inside(
+    corners: FloatArray, boundary: FloatArray, tolerance: float, least: float
+) -> IntArray | None:
+    """Clip a ring's ears inside a closed surface, the least first.
+
+    An ear is three points in turn round the ring. Each clipped leaves two new
+    ears, so each ear is looked at once.
+
+    Returns:
+        The triangles, as positions in the ring, ``None`` if some ring left
+        has no ear inside the surface.
+    """
+    left = list(range(len(corners)))
+    found: dict[tuple[int, int, int], float] = {}
+    out: list[tuple[int, int, int]] = []
+    while True:
+        size = len(left)
+        ears = [(left[k - 1], left[k], left[(k + 1) % size]) for k in range(size)]
+        if size == 3:
+            ears = ears[1:2]  # the last triangle, once
+        new = [e for e in ears if e not in found]
+        if new:
+            tri = corners[np.asarray(new, dtype=np.int64)]
+            area = 0.5 * np.linalg.norm(
+                np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1
+            )
+            ok = area > least
+            ok[ok] = _contained(tri[ok], boundary, tolerance)
+            found.update(zip(new, np.where(ok, area, np.inf).tolist(), strict=True))
+        k = min(range(len(ears)), key=lambda e: found[ears[e]])
+        if not np.isfinite(found[ears[k]]):
+            return None
+        out.append(ears[k])
+        if size == 3:
+            return np.asarray(out, dtype=np.int64)
+        del left[k]
+
+
+def _inside_triangles(
+    corners: FloatArray, boundary: FloatArray, warp: float = 0.0
+) -> IntArray | None:
     """Cut a ring of points into triangles of them inside a closed surface.
 
-    Of the triangles whose middles and the middles of whose sides are inside
-    *boundary* or on it, those of least area in all: by dynamic programming
-    over the ring, no projection, so a ring bent round a cell's notch is cut
-    along the cell and not across the notch. A point within a rounding of the
-    surface, as one interpolated on a face, is on it.
+    The ring's ear clipping seen along its normal, if its triangles are all
+    inside *boundary*, see :func:`_contained`; else of the triangles of its
+    points inside it, those of least area in all, by dynamic programming over
+    the ring with no projection, so a ring bent round a cell's notch is cut
+    along the cell and not across the notch. A long ring has its ears inside
+    clipped first, the least first, and is searched only if small enough to
+    be searched at a bounded cost. A triangle with a side
+    through the surface is left out before it is looked at. A point within a
+    rounding of the surface, as one interpolated on a face, is on it, and so
+    is one within *warp* of it, twice: how far the nodes of the faces the
+    surface stands for are off their planes.
 
     Returns:
         The triangles ``(w - 2, 3)``, as positions in the ring, ``None`` if no
         such triangles cover the ring.
     """
     width = len(corners)
-    i, k, j = (
-        np.asarray(v, dtype=np.int64)
-        for v in zip(*itertools.combinations(range(width), 3), strict=True)
-    )
-    a, b, c = corners[i], corners[k], corners[j]
-    tests = np.concatenate([
-        (a + b + c) / 3.0,
-        (a + b) / 2.0,
-        (b + c) / 2.0,
-        (a + c) / 2.0,
-    ])
     size = max(float(np.ptp(boundary.reshape(-1, 3), axis=0).max()), 1e-300)
     far = float(np.abs(boundary).max())
-    tolerance = 1e-9 * size + 64.0 * float(np.spacing(far))
-    inside = _on_surface(tests, boundary, tolerance)
-    inside[~inside] = np.abs(_winding(tests[~inside], boundary)) > 0.5
-    inside = inside.reshape(4, -1)
-    area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
-    good = inside.all(axis=0) & (area > 1e-12 * size * size)
-    cost = dict(
-        zip(
-            zip(i.tolist(), k.tolist(), j.tolist(), strict=True),
-            np.where(good, area, np.inf).tolist(),
-            strict=True,
+    tolerance = 1e-9 * size + 64.0 * float(np.spacing(far)) + 2.0 * warp
+    least = 1e-12 * size * size
+
+    def area(tri: FloatArray) -> FloatArray:
+        return 0.5 * np.linalg.norm(
+            np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1
         )
-    )
-    best: dict[tuple[int, int], float] = {(p, p + 1): 0.0 for p in range(width - 1)}
-    choice: dict[tuple[int, int], int] = {}
+
+    clipped = _ear_clip(corners, _newell(corners[None])[0])
+    if clipped is not None:
+        tri = corners[clipped]
+        if (area(tri) > least).all() and _contained(tri, boundary, tolerance).all():
+            return clipped
+    if width > _CLIPPED:
+        clipped = _clip_inside(corners, boundary, tolerance, least)
+        if clipped is not None:
+            return clipped
+        if width * (width - 1) * (width - 2) // 6 * len(boundary) > _SEARCHED:
+            return None
+    # Sides through the surface, or with their middle outside it, first
+    i, j = np.triu_indices(width, 1)
+    good = np.zeros((width, width), dtype=bool)
+    through = _pierced(corners[i], corners[j], boundary, tolerance)
+    on, inside = _locate((corners[i] + corners[j]) / 2.0, boundary, tolerance)
+    good[i, j] = ~through & inside
+    deep = np.zeros((width, width), dtype=bool)  # a middle off the surface
+    deep[i, j] = inside & ~on
+    triples = np.array(list(itertools.combinations(range(width), 3)), dtype=np.int64)
+    p, m, q = triples.T
+    triples = triples[good[p, m] & good[m, q] & good[p, q]]
+    tri = corners[triples]
+    size_ok = area(tri) > least
+    triples, tri = triples[size_ok], tri[size_ok]
+    cost = np.full((width, width, width), np.inf)
+    if len(triples):
+        p, m, q = triples.T
+        known = deep[p, m] | deep[m, q] | deep[p, q]
+        ok = _contained(tri, boundary, tolerance, known)
+        p, m, q = triples[ok].T
+        cost[p, m, q] = area(tri[ok])
+    best = np.full((width, width), np.inf)
+    best[np.arange(width - 1), np.arange(1, width)] = 0.0
+    choice = np.zeros((width, width), dtype=np.int64)
     for span in range(2, width):
-        for p in range(width - span):
-            q = p + span
-            values = [best[p, m] + best[m, q] + cost[p, m, q] for m in range(p + 1, q)]
+        for p0 in range(width - span):
+            q0 = p0 + span
+            values = (
+                best[p0, p0 + 1 : q0]
+                + best[p0 + 1 : q0, q0]
+                + cost[p0, p0 + 1 : q0, q0]
+            )
             pick = int(np.argmin(values))
-            best[p, q] = values[pick]
-            choice[p, q] = p + 1 + pick
+            best[p0, q0] = values[pick]
+            choice[p0, q0] = p0 + 1 + pick
     if not np.isfinite(best[0, width - 1]):
         return None
     out, stack = [], [(0, width - 1)]
     while stack:
-        p, q = stack.pop()
-        if q - p < 2:
+        p0, q0 = stack.pop()
+        if q0 - p0 < 2:
             continue
-        m = choice[p, q]
-        out.append((p, m, q))
-        stack += [(p, m), (m, q)]
+        m0 = int(choice[p0, q0])
+        out.append((p0, m0, q0))
+        stack += [(p0, m0), (m0, q0)]
     return np.asarray(out, dtype=np.int64)
 
 

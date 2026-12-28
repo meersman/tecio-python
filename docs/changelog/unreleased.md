@@ -6,8 +6,9 @@
   FETRIANGLE zones facing the way it grows, contour lines on surfaces, and
   ordered zones where every grid line of one index crosses the value once,
   from the same side. Closed through saddles, cut the same however the nodes
-  are numbered, staying inside concave polygons and polyhedra, as far from
-  the origin as near it, NaN-blanked cells left out, cell-centered variables
+  are numbered, staying inside concave polygons and polyhedra, warped faces
+  or not, with memory bounded however long a ring, as far from the origin as
+  near it, NaN-blanked cells left out, cell-centered variables
   averaged to the nodes, and the zones, groups and strands of `slice`.
 - **`tolerance=` for `Dataset.slice` and `Dataset.slice_line`:** a distance in
   each coordinate within which points of different zones also join, for zones

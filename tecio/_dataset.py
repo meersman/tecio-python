@@ -5109,8 +5109,9 @@ class Dataset:
           middle of the ring, its values the mean of the ring's, unless the
           ring is concave about it: then it is cut into triangles of its own
           points. In a concave polyhedron, the triangles are those of the
-          ring's points that stay inside the cell; a ring with none is left
-          out, with a warning.
+          ring's points that stay inside the cell, to within the warp of its
+          faces; a ring with none, or too long to search, is left out, with a
+          warning.
         - An ordered zone whose lines of one index each cross the value once,
           all from the same side, gives an ordered zone of the other indices,
           as a shock crossing each grid line from a body once. It keeps the
