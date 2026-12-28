@@ -68,6 +68,7 @@
       ~Zone.add_variable
       ~Zone.branch_connectivity
       ~Zone.branch_sharing
+      ~Zone.cell_measures
       ~Zone.copy
       ~Zone.get_array
       ~Zone.get_face_connections
