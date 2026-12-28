@@ -2613,6 +2613,8 @@ def _face_frames(
     """
     if not len(faces):
         return np.zeros((0, 3)), np.ones((0, 3))
+    # No cell is -1, and -2 and below are boundary connections: none here
+    left, right = np.maximum(left, -1), np.maximum(right, -1)
     total = int(max(left.max(initial=-1), right.max(initial=-1))) + 2
     sides = np.concatenate([left[faces], right[faces]])
     cells = np.unique(sides[sides >= 0])

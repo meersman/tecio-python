@@ -1033,6 +1033,116 @@ class TestZoneTypes:
         depth = np.minimum(np.minimum(x - 1.0, 2.0 - x), y - 1.0)  # into the notch
         assert depth.max() <= 1e-3
 
+    @pytest.mark.parametrize("node", [9, 12])
+    @pytest.mark.parametrize("side", ["right", "left"])
+    @pytest.mark.parametrize("refs", [(-2, -3), (-5, -9)], ids=["alias", "beyond"])
+    def test_boundary_connections_ignored(
+        self, side: str, refs: tuple, node: int
+    ) -> None:
+        """Faces joined to other zones are cut as if on the boundary.
+
+        Two U prisms in one zone, the second cut, its *node* raised, the
+        first far off: two faces of the first are joined to cells of another
+        zone through boundary connections, the cell on either side of them.
+        The second's surface is as it was.
+
+        Demonstrates:
+        - A face's cell of -2 or below, a boundary connection, is no cell of
+          the zone: not -2 read as the last cell, nor an index past the end
+        """
+
+        def cut(joined: bool) -> tuple[int, float]:
+            ds = _prism(U_X, U_Y, U_VALUES["corners"], copies=2)
+            zone = ds.zones[0]
+            zone["v"][:16] = 1.0  # the first prism above the level, far off
+            zone["x"][:16] -= 100.0
+            zone["z"][16 + node] += 0.05  # the second's faces warped
+            if joined:
+                counts = np.asarray(zone.face_node_counts)
+                offsets = np.concatenate([[0], np.cumsum(counts)])
+                nodes = np.asarray(zone.face_nodes).copy()
+                left = np.asarray(zone.face_left_elements).copy()
+                right = np.asarray(zone.face_right_elements).copy()
+                for face, ref in zip((0, 1), refs, strict=True):
+                    if side == "right":
+                        right[face] = ref
+                    else:  # the cell on the right: the face runs the other way
+                        span = slice(offsets[face], offsets[face + 1])
+                        nodes[span] = nodes[span][::-1]
+                        left[face], right[face] = ref, left[face]
+                links = -min(refs) - 1
+                ds.zones[0].set_faces(
+                    face_nodes=nodes,
+                    face_node_counts=counts,
+                    face_left_elements=left,
+                    face_right_elements=right,
+                    boundary_connection_counts=np.ones(links, dtype=np.int64),
+                    boundary_connection_elements=np.zeros(links, dtype=np.int64),
+                    boundary_connection_zones=np.zeros(links, dtype=np.int64),
+                )
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                (iso,) = ds.isosurface("v", 0.0).zones
+            return iso.num_elements, _triangle_area(iso)
+
+        count, area = cut(False)
+        assert count == 10
+        assert cut(True) == (count, pytest.approx(area, rel=1e-12))
+
+    @pytest.mark.parametrize("saved", [None, ".plt", ".dat"])
+    def test_boundary_connections_between_zones(
+        self, saved: str | None, tmp_path: Path
+    ) -> None:
+        """A cube joined to the cubes on either side by boundary connections.
+
+        Three unit cubes in a row, each its own zone, the middle one last
+        (a connection names a zone written before it), its faces toward the
+        others joined to them: cut across, as written and read back, the
+        middle cube gives its two triangles.
+
+        Demonstrates:
+        - Boundary connections, -2 and -3 on the right of faces of a zone of
+          one cell, are no cells of it
+        """
+        one = _as_polyhedra(_random(2)).zones[0]
+        counts = np.asarray(one.face_node_counts)
+        nodes = np.asarray(one.face_nodes)
+        right = np.asarray(one.face_right_elements).copy()
+        x = np.asarray(one["x"])
+        middle = x[nodes].reshape(len(counts), 4).mean(axis=1)
+        right[np.argmin(middle)], right[np.argmax(middle)] = -2, -3
+        ds = Dataset()
+        for shift in (-1.0, 1.0, 0.0):
+            joined = shift == 0.0
+            ds.create_poly_zone(
+                zone_type="FEPOLYHEDRON",
+                data={
+                    "x": x + shift,
+                    "y": np.asarray(one["y"]),
+                    "z": np.asarray(one["z"]),
+                },
+                face_nodes=nodes,
+                face_node_counts=counts,
+                face_left_elements=np.asarray(one.face_left_elements),
+                face_right_elements=right if joined else one.face_right_elements,
+                boundary_connection_counts=[1, 1] if joined else None,
+                boundary_connection_elements=[0, 0] if joined else None,
+                boundary_connection_zones=[0, 1] if joined else None,
+            )
+        ds.set_grid("x", "y", "z")
+        if saved is not None:
+            path = tmp_path / f"cubes{saved}"
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                ds.write(path)
+            ds = Dataset(path)
+            assert ds.zones[2].num_boundary_faces == 2
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            (iso,) = ds.isosurface("z", 0.5, zones=[2]).zones
+        assert iso.num_elements == 2
+        assert _triangle_area(iso) == pytest.approx(1.0, rel=1e-12)
+
     def test_face_frames_of_some_faces(self) -> None:
         """The frame of a face is the box of its cells, from those cells alone.
 
