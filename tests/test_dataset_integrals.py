@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Callable
 
 import numpy as np
@@ -1133,3 +1134,43 @@ class TestEdgeCasesFourth:
         )
         assert abs(forward) == pytest.approx(1.0, rel=1e-6)
         assert backward == pytest.approx(-forward, rel=1e-12)
+
+
+class TestEdgeCasesFifth:
+    @pytest.mark.parametrize("permutation", list(itertools.permutations(range(3))))
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize("wide", [False, True])
+    def test_simpson_offset_hides_no_bend(
+        self, permutation: tuple[int, ...], reverse: bool, wide: bool
+    ) -> None:
+        """A large, coarsely rounded Y excuses no resolved ridge in Z."""
+        x, y = np.indices((3, 3), dtype=np.float32)
+        y += 8192
+        z = np.zeros_like(x)
+        z[1, :] = 2**-8
+        coords = [x, y, z]
+        if wide:  # X and Z in float64, Y still float32
+            coords = [x.astype(np.float64), y, z.astype(np.float64)]
+        names = ["x", "y", "z"]
+        data = {names[permutation[a]]: coords[a] for a in range(3)}
+        velocity = np.zeros((3, 3, 3))
+        velocity[permutation[0]] = 1.0
+        data |= {"u": velocity[0], "v": velocity[1], "w": velocity[2]}
+        ds = Dataset()
+        ds.create_ordered_zone(data=data)
+        ds.set_grid("x", "y", "z")
+        if reverse:
+            ds = ds.isel(i=slice(None, None, -1))
+        assert ds.flux(["u", "v", "w"], zones=0) == pytest.approx(0.0, abs=1e-9)
+        with pytest.raises(ValueError, match="rectilinear"):
+            ds.flux(["u", "v", "w"], zones=0, method="simpson")
+
+    def test_simpson_offset_flat(self) -> None:
+        """Without the ridge, the offset grid is still integrated."""
+        x, y = np.indices((3, 3), dtype=np.float32)
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={"x": x, "y": y + 8192, "z": np.zeros_like(x), "f": np.ones_like(x)}
+        )
+        ds.set_grid("x", "y", "z")
+        assert ds.integrate("f", zones=0, method="simpson") == pytest.approx(4.0)

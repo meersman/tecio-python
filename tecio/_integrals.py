@@ -1057,7 +1057,8 @@ def _rectilinear(
     the spacing along each axis the same on all its lines. Every step must point
     along its axis to ``1e-9`` of its own length, and the spacing agree to ``1e-9``
     of the axis's length, plus 4 roundings of the coordinates as stored, *eps*
-    ``(3,)`` each. A step shorter than 100 times the roundings, along it or across
+    ``(3,)`` each, each coordinate allowed only the roundings that project onto
+    it. A step shorter than 100 times the roundings, along it or across
     it, cannot give a direction, and the grid is refused.
 
     Raises:
@@ -1087,10 +1088,16 @@ def _rectilinear(
                 "as stored. Use method='trapezoid'."
             )
         across = rows - np.outer(rows @ unit, unit)
-        sideways = np.sqrt(_dot(across, across))
+        # Each coordinate across the axis is allowed only the roundings that reach
+        # it: a large Y cannot excuse a bend in Z. A step rounds by them, and the
+        # direction, from the longest step, by them over its length.
+        reach = np.abs(np.eye(3) - np.outer(unit, unit)) @ rounding  # (3,)
+        allowed = 1e-9 * lengths[:, None] + reach[None, :] * (
+            1.0 + lengths[:, None] / lengths.max()
+        )
         along = np.moveaxis(steps @ unit, axis, 0)
         along = along.reshape(along.shape[0], -1)
-        if (sideways > 1e-9 * lengths + 2.0 * uncertain).any() or (
+        if (np.abs(across) > allowed).any() or (
             np.abs(along - along[:, :1]) > geometric + projected
         ).any():
             raise ValueError(_NOT_RECTILINEAR)
