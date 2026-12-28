@@ -5514,8 +5514,10 @@ class Dataset:
                 values: :func:`scipy.integrate.simpson` along each line over its
                 arc length, fourth order on straight lines, and over planes and
                 volumes of rectilinear grids only (straight, orthogonal lines of
-                the same spacing, each coordinate to its own scale). Lines with
-                consecutive nodes at one place are refused; NaN values give NaN.
+                the same spacing, each index direction held to its own length,
+                and its steps at least 100 roundings of the coordinates as
+                stored). Lines with consecutive nodes at one place are refused;
+                NaN values give NaN.
 
         Returns:
             The integral, or a dataset as described.

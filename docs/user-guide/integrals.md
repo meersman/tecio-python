@@ -67,8 +67,9 @@ is NumPy throughout. `method="simpson"` uses {func}`scipy.integrate.simpson`
 instead for nodal values of ordered zones: along each line over its arc length,
 fourth order on straight lines such as wall-normal profiles, and over planes and
 volumes when the grid is rectilinear (straight, orthogonal lines of the same
-spacing, each coordinate held to its own extent, so a thin direction is not
-judged by a long one). A curved grid is refused, since its area element is only
+spacing, each index direction held to its own length whichever way it points,
+so a thin direction is not judged by a long one, and refused when its steps are
+too few roundings of the coordinates as stored to tell). A curved grid is refused, since its area element is only
 known to second order, and so is a line with two consecutive nodes at one place.
 
 ## Directions of fluxes and forces
@@ -108,6 +109,8 @@ along = ds.flux("velocity", zones="duct", weight="rho", over="jk")
 ```
 
 A flux over lines or planes is positive toward increasing index of the other
-direction, the I of `over="jk"`, whichever way the J and K of the zone run. A
+direction, the I of `over="jk"`, whichever way the J and K of the zone run.
+For cell-centered values, each layer of cells faces from its own lower plane to
+its upper one, however skewed its neighbors. A
 result named as a grid variable is named with the method appended, `x_integral`,
 since the grid variables hold the centroids.

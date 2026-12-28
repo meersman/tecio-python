@@ -967,3 +967,111 @@ class TestEdgeCasesFurther:
             ds.force("u", zones=0)
         assert ds.integrate("u", zones=0, method=method) == 0.0
         assert np.isnan(ds.average("u", zones=0, method=method))
+
+
+def _skewed() -> Dataset:
+    """Return two quadrilaterals along I, the first steeply skewed, and a uniform
+    cell-centered velocity (1, 0)."""
+    x = np.array([[-1.0, -1.0], [0.0, 0.0], [1.0, 5.0]])
+    y = np.array([[-6.0, -5.0], [0.0, 1.0], [0.0, 1.0]])
+    ds = Dataset()
+    ds.create_ordered_zone(
+        data={"x": x, "y": y, "u": np.ones((2, 1)), "v": np.zeros((2, 1))},
+        locations={"u": "cell_centered", "v": "cell_centered"},
+    )
+    ds.set_grid("x", "y")
+    return ds
+
+
+class TestEdgeCasesThird:
+    def test_cell_station_flux_skewed(self) -> None:
+        """Each cell layer faces from its own lower plane to its upper one."""
+        line = _skewed().flux(["u", "v"], zones=0, over="j")
+        assert np.allclose(line.zones[0]["flux"], [1.0, 1.0])
+        alone = _skewed().isel(i=slice(1, None))
+        assert np.allclose(
+            alone.flux(["u", "v"], zones=0, over="j").zones[0]["flux"], 1.0
+        )
+
+    def test_cell_station_flux_skewed_reversed(self) -> None:
+        line = (
+            _skewed().isel(i=slice(None, None, -1)).flux(["u", "v"], zones=0, over="j")
+        )
+        assert np.allclose(line.zones[0]["flux"], [-1.0, -1.0])
+
+    def test_cell_station_flux_skewed_nodal_weight(self) -> None:
+        zone = _skewed().zones[0]
+        ds2 = Dataset()
+        ds2.create_ordered_zone(
+            data={
+                "x": np.asarray(zone["x"]),
+                "y": np.asarray(zone["y"]),
+                "u": np.ones(zone.shape),
+                "v": np.zeros(zone.shape),
+                "unit": np.ones((2, 1)),
+            },
+            locations={"unit": "cell_centered"},
+        )
+        ds2.set_grid("x", "y")
+        line = ds2.flux(["u", "v"], zones=0, over="j", weight="unit")
+        assert np.allclose(line.zones[0]["flux"], [1.0, 1.0])
+
+    def test_cell_station_flux_skewed_3d(self) -> None:
+        x = np.array([[-1.0, -1.0], [0.0, 0.0], [1.0, 5.0]])
+        y = np.array([[-6.0, -5.0], [0.0, 1.0], [0.0, 1.0]])
+        z = np.array([0.0, 1.0])
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={
+                "x": np.repeat(x[..., None], 2, axis=2),
+                "y": np.repeat(y[..., None], 2, axis=2),
+                "z": np.broadcast_to(z, (3, 2, 2)).copy(),
+                "u": np.ones((2, 1, 1)),
+                "v": np.zeros((2, 1, 1)),
+                "w": np.zeros((2, 1, 1)),
+            },
+            locations=dict.fromkeys("uvw", "cell_centered"),
+        )
+        ds.set_grid("x", "y", "z")
+        line = ds.flux(["u", "v", "w"], zones=0, over="jk")
+        assert np.allclose(line.zones[0]["flux"], [1.0, 1.0])
+
+    @pytest.mark.parametrize(
+        ("dtype", "h"),
+        [
+            (np.float64, 2.0**-30),
+            (np.float64, 2.0**-34),
+            (np.float32, 2.0**-19),
+            (np.float32, 2.0**-21),
+        ],
+    )
+    def test_simpson_rotated_thin(self, dtype: type, h: float) -> None:
+        t, s = np.meshgrid([0, h / 2, h], [0, 0.75, 1], indexing="ij")
+        t[:, -1] *= 2
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={"x": (s - t).astype(dtype), "y": (s + t).astype(dtype)}
+        )
+        ds.set_grid("x", "y")
+        with pytest.raises(ValueError, match="rectilinear"):
+            ds.integrate(zones=0, method="simpson")
+
+    def test_simpson_rotated_uniform(self) -> None:
+        """The same rotated grid of constant width is still integrated."""
+        h = 2.0**-30
+        t, s = np.meshgrid([0, h / 2, h], [0, 0.75, 1], indexing="ij")
+        ds = Dataset()
+        ds.create_ordered_zone(data={"x": s - t, "y": s + t})
+        ds.set_grid("x", "y")
+        assert ds.integrate(zones=0, method="simpson") == pytest.approx(2 * h, rel=1e-9)
+
+    def test_strand_message_bounded(self) -> None:
+        ds = Dataset()
+        for k in range(400):
+            ds.create_ordered_zone(
+                data={"x": [0.0, 1.0]}, solution_time=float(k), strand_id=k + 1
+            )
+        ds.set_grid("x")
+        with pytest.raises(ValueError, match="400 strands in all") as info:
+            ds.integrate(zones=range(400))
+        assert len(str(info.value)) < 1000

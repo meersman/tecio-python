@@ -893,9 +893,14 @@ def evaluate(
                 f"Zone {zone.title!r}: a flux over {_axes_label(setup.over)} needs one "
                 "other index direction to orient it by."
             )
-        direction = to_stations(
-            zone, _rest_direction(zone, points, where.rest[0]), where
-        )
+        rest = where.rest[0]
+        if where.cells:
+            # From one bounding plane of the cell layer to the other: the layers
+            # beside it have no say in which way it faces
+            shaped = points.reshape(*zone._ordered_dims(), 3)
+            direction = np.diff(shaped, axis=rest).reshape(-1, 3)
+        else:
+            direction = _rest_direction(zone, points, rest)
     toward = None
     if setup.toward is not None and _needs_vectors(integrands):
         toward = _toward_signs(zone, setup.toward)
@@ -1037,44 +1042,58 @@ def _roundings(zone: Zone) -> FloatArray:
     return out
 
 
+_NOT_RECTILINEAR = (
+    "method='simpson' integrates over a rectilinear grid: straight, orthogonal "
+    "lines of the same spacing. Use method='trapezoid'."
+)
+
+
 def _rectilinear(shaped: FloatArray, over: Sequence[int], eps: FloatArray) -> None:
     """Raise unless the grid is rectilinear along the index axes *over*.
 
     The lines of each axis must be straight and parallel, the axes orthogonal, and
-    the spacing along each axis the same on all its lines. Each coordinate is
-    allowed ``1e-9`` of its own extent, or 16 roundings of its own values as
-    stored, *eps* ``(3,)``, so a thin direction is held to its own scale and
-    precision, not the grid's.
+    the spacing along each axis the same on all its lines. Each axis is held to
+    ``1e-9`` of its own length, whatever its direction in space, plus 4 roundings
+    of the coordinates as stored, *eps* ``(3,)`` each. An axis whose steps are not
+    100 times its roundings is too thin for its stored precision to tell, and is
+    refused too.
 
     Raises:
-        ValueError: If the grid is not rectilinear along *over*.
+        ValueError: If the grid is not rectilinear along *over*, or too thin to tell.
     """
     flat = shaped.reshape(-1, 3)
-    tol = 1e-9 * np.ptp(flat, axis=0) + 16.0 * eps * np.abs(flat).max(axis=0)
-    units = []
+    rounding = 4.0 * eps * np.abs(flat).max(axis=0)  # (3,)
+    units, angles = [], []
     for axis in over:
         steps = np.diff(shaped, axis=axis)
         rows = steps.reshape(-1, 3)
         lengths = np.sqrt(_dot(rows, rows))
         unit = rows[np.argmax(lengths)] / lengths.max()
+        # the longest line along the axis: its scale, wherever it points
+        length = float(
+            np.moveaxis(lengths.reshape(steps.shape[:-1]), axis, 0).sum(0).max()
+        )
+        geometric = 1e-9 * length
+        projected = float(np.abs(unit) @ rounding)
+        if projected > 1e-2 * lengths.min():
+            raise ValueError(
+                f"method='simpson' cannot tell the grid rectilinear: its steps along "
+                f"{_axes_label([axis])} are within 100 roundings of the coordinates "
+                "as stored. Use method='trapezoid'."
+            )
         across = rows - np.outer(rows @ unit, unit)
         along = np.moveaxis(steps @ unit, axis, 0)
         along = along.reshape(along.shape[0], -1)
-        if (np.abs(across) > tol).any() or (
-            np.abs(along - along[:, :1]) > np.abs(unit) @ tol
+        if (np.abs(across) > geometric + rounding).any() or (
+            np.abs(along - along[:, :1]) > geometric + projected
         ).any():
-            raise ValueError(
-                "method='simpson' integrates over a rectilinear grid: straight, "
-                "orthogonal lines of the same spacing. Use method='trapezoid'."
-            )
+            raise ValueError(_NOT_RECTILINEAR)
         units.append(unit)
+        angles.append(projected / lengths.min())
     for i, a in enumerate(units):
-        for b in units[i + 1 :]:
-            if abs(float(a @ b)) > 1e-9:
-                raise ValueError(
-                    "method='simpson' integrates over a rectilinear grid: straight, "
-                    "orthogonal lines of the same spacing. Use method='trapezoid'."
-                )
+        for j in range(i + 1, len(units)):
+            if abs(float(a @ units[j])) > 1e-9 + angles[i] + angles[j]:
+                raise ValueError(_NOT_RECTILINEAR)
 
 
 def _check_apart(zone: Zone, over: Sequence[int], lengths: list[FloatArray]) -> None:
@@ -1518,26 +1537,29 @@ def _output_times(picked: list[Zone]) -> list[float]:
     """Return the solution times of the transient zones of *picked*, ascending.
 
     Raises:
-        ValueError: If the strands are not all at the same times.
+        ValueError: If the strands are not all at the same times; the message names
+            a few of the strands and times missing, not all of them.
     """
     by_strand: dict[int, set[float]] = {}
     for zone in picked:
         if zone.strand_id != 0:
             by_strand.setdefault(zone.strand_id, set()).add(zone.solution_time)
     times = set().union(*by_strand.values()) if by_strand else set()
-    gaps = {
-        strand: sorted(times - present)
-        for strand, present in by_strand.items()
-        if present != times
-    }
-    if gaps:
+    short = [
+        strand for strand, present in by_strand.items() if len(present) < len(times)
+    ]
+    if short:
+        shown = 3
         detail = "; ".join(
-            f"strand {strand} has no zone at t = {missing}"
-            for strand, missing in sorted(gaps.items())
+            f"strand {strand} has no zone at t = "
+            f"{sorted(times - by_strand[strand])[:shown]}"
+            + (" and others" if len(times) - len(by_strand[strand]) > shown else "")
+            for strand in sorted(short)[:shown]
         )
+        more = f" ({len(short)} strands in all)" if len(short) > shown else ""
         raise ValueError(
             f"The strands are at different times, so the times would sum different "
-            f"surfaces: {detail}. Select zones of the same times."
+            f"surfaces: {detail}{more}. Select zones of the same times."
         )
     return sorted(times)
 
