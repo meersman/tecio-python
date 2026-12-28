@@ -427,10 +427,11 @@ to keep only some.
   it, is as sure as ever in the others. A triangle is too flat to keep only
   when it is flat to a rounding of its points. Points next to each other in a
   ring, on edges with a node in common, both a rounding from that node in
-  each coordinate and nearly at it along their edges, as where the value is a
-  rounding off the node's, are one point, so such a value cuts the cell as
-  the node's value does; points close to each other but not at a node, as
-  halfway along edges a few roundings long, stay apart.
+  each coordinate (and, on an edge only a few roundings long, nearly at it
+  by their weights), as where the value is a rounding off the node's, are
+  one point, so such a value cuts the cell as the node's value does; points
+  close to each other but not at a node, as halfway along edges a few
+  roundings long, stay apart.
 - A face whose nodes are above and below the value in turn, a saddle, is cut
   the same from both its cells, so the surface has no holes where the zone has
   none. Each run of nodes below the value is cut off, the nodes above joined

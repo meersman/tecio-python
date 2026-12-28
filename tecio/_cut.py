@@ -26,8 +26,8 @@ the level, and a node at the level counts as above it. No face lies in a
 field's level: points are keyed by their edge, so the cells close into rings as
 the surface just below the level would, and points at a node merge after, as do
 points next to each other in a ring, on edges with a node in common, both a
-rounding from that node in each coordinate and nearly at it along their edges.
-A face of a classic cell, cut once
+rounding from that node in each coordinate and, on an edge only a few
+roundings long, nearly at it by weight. A face of a classic cell, cut once
 for each of its two cells, crossed four times pairs its crossings by sign, each
 run of nodes below the level cut off, the same from both cells. A face or
 polygon of a poly zone is cut once: convex, it pairs them so too; concave, it
@@ -998,6 +998,8 @@ def _at_nodes(weights: Any) -> tuple[IntArray, sparse.csr_array]:
 # How near 1 a point's weight on a node is, for it to be at the node: well
 # above the rounding of a value a rounding off the node's, well below a half
 NEAR_NODE = 2.0**-20
+# How many roundings long an edge is, for the coordinates alone to tell
+LONG_EDGE = 16.0
 
 
 def _coincident(
@@ -1012,9 +1014,11 @@ def _coincident(
     as many points: points on edges with a node in common, both within a
     rounding of that node, in each coordinate of that coordinate and of their
     ring's extent in it, so of its own cells, not the zone's, nor of a
-    far-off other coordinate, and both with a weight on that node within
-    ``NEAR_NODE`` of 1. Points close to each other but not at a node they
-    share, as halfway along short edges nearly side by side, are apart. Each
+    far-off other coordinate. On an edge more than ``LONG_EDGE`` roundings
+    long that puts a point near the node along the edge too; on a shorter one
+    its weight on the node must also be within ``NEAR_NODE`` of 1. Points
+    close to each other but not at a node they share, as halfway along short
+    edges nearly side by side, are apart. Each
     merges into the least of those it is one with, keeping that one's
     weights, so the cells on either side of a face merge alike.
 
@@ -1024,9 +1028,11 @@ def _coincident(
     """
     eps = float(np.finfo(np.float64).eps)
 
-    def one(a: FloatArray, b: FloatArray, extent: FloatArray) -> npt.NDArray[np.bool_]:
+    def one(
+        a: FloatArray, b: FloatArray, extent: FloatArray, roundings: float = 1.0
+    ) -> npt.NDArray[np.bool_]:
         scale = np.maximum(np.abs(a), np.abs(b)) + extent
-        return np.asarray((np.abs(a - b) <= 64.0 * eps * scale).all(axis=-1))
+        return np.asarray((np.abs(a - b) <= roundings * 64.0 * eps * scale).all(-1))
 
     starts, ends, extents = [], [], []
     for corners, _ in rings:
@@ -1041,16 +1047,26 @@ def _coincident(
     if len(start):  # both at a node of both their edges
         shared = sparse.coo_array(weights[start].multiply(weights[end]))
         pair, node = shared.row[shared.data != 0], shared.col[shared.data != 0]
-        at = np.column_stack([np.asarray(g, dtype=np.float64)[node] for g in grid])
+        points = np.column_stack([np.asarray(g, dtype=np.float64) for g in grid])
+        at = points[node]
         extent = np.concatenate(extents)[pair]
         ok = one(coords[start[pair]], at, extent) & one(coords[end[pair]], at, extent)
-        at_node = sparse.csr_array(
-            (np.ones(len(pair)), (np.arange(len(pair)), node)),
-            shape=(len(pair), weights.shape[1]),
-        )
-        for side in (start, end):  # and near it along each edge, not halfway
-            on = sparse.csr_array(weights[side[pair]]).multiply(at_node)
-            ok &= np.ravel(np.asarray(on.sum(axis=1))) >= 1.0 - NEAR_NODE
+        for side in (start, end):  # and near it along its edge, not halfway
+            rows = sparse.csr_array(weights[side[pair]])
+            counts = np.diff(rows.indptr)
+            owner = np.repeat(np.arange(len(pair)), counts)
+            on = np.zeros(len(pair))
+            np.add.at(on, owner, np.where(rows.indices == node[owner], rows.data, 0))
+            far = np.zeros(len(pair), dtype=np.int64)  # the edge's other node
+            np.add.at(
+                far, owner, np.where(rows.indices == node[owner], 0, rows.indices)
+            )
+            far = np.where(counts == 2, far, node)
+            # On an edge many roundings long a point a rounding from its node
+            # is near it along the edge too; on a short one only its weight
+            # tells
+            long = ~one(points[far], at, extent, LONG_EDGE)
+            ok &= long | (on >= 1.0 - NEAR_NODE)
         common = np.zeros(len(start), dtype=bool)
         common[pair[ok]] = True
         start, end = start[common], end[common]

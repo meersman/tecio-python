@@ -854,8 +854,8 @@ class TestZoneTypes:
         """Moving a cell away changes nothing of another cell's surface.
 
         Two U prisms, the field cutting the first alone, its node raised so
-        its faces are warped: the second moved far off along x leaves the
-        first's triangles as they were.
+        its faces are warped: the second moved or stretched along any
+        coordinate leaves the first's triangles exactly as they were.
 
         Demonstrates:
         - A concave face is cut in the frame of its own cells, not of the
@@ -872,7 +872,27 @@ class TestZoneTypes:
                 (iso,) = ds.isosurface("v", 0.0).zones
             return iso.num_elements, _triangle_area(iso)
 
+        def triangles() -> npt.NDArray[np.float64]:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                (iso,) = ds.isosurface("v", 0.0).zones
+            return np.sort(_xyz(iso)[np.asarray(iso.node_map)].reshape(-1, 9), axis=0)
+
         count, area = surface()
+        first = triangles()
+        assert count == 10
+        original = {name: np.asarray(zone[name]).copy() for name in "xyz"}
+        for name in "xyz":
+            for change in ("+100", "+1e8", "*1e-6", "*1e4"):
+                values = original[name].copy()
+                amount = float(change[1:])
+                if change[0] == "+":
+                    values[16:] += amount
+                else:
+                    values[16:] *= amount
+                zone[name] = values
+                np.testing.assert_array_equal(triangles(), first)
+                zone[name] = original[name]
         zone["x"][16:] += 100.0
         assert surface() == (count, pytest.approx(area, rel=1e-12))
 
@@ -971,21 +991,24 @@ class TestZoneTypes:
         twice = (b - a)[:, 0] * (c - a)[:, 1] - (b - a)[:, 1] * (c - a)[:, 0]
         assert 0.5 * np.abs(twice).sum() == pytest.approx(whole, rel=1e-6)
 
+    @pytest.mark.parametrize("off", [1e-8, 1e-6])
     @pytest.mark.parametrize("shift", [0.0, 3e8])
     @pytest.mark.parametrize("thin", [1e-4, 1e-10])
-    def test_concave_thin(self, thin: float, shift: float) -> None:
+    def test_concave_thin(self, thin: float, shift: float, off: float) -> None:
         """A thin concave cell is cut whole, its small triangles kept.
 
         Demonstrates:
         - A triangle is flat only if its height is within a rounding of its
           points along its normal, not small beside the cell
+        - Far off, points a level *off* a node's value puts within a rounding
+          of it, on edges many roundings long, merge whatever their weights
         """
         ds = _prism(U_X + shift, U_Y + shift)
         ds.zones[0]["z"] = np.asarray(ds.zones[0]["z"]) * thin
         ds.zones[0]["g"] = np.asarray(ds.zones[0]["g"]) - shift
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            (iso,) = ds.isosurface("g", 1.0 - 1e-8).zones
+            (iso,) = ds.isosurface("g", 1.0 - off).zones
         assert _triangle_area(iso) == pytest.approx(3.0 * thin, rel=1e-6)
 
     def test_concave_thin_warped(self) -> None:
