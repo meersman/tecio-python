@@ -5690,7 +5690,9 @@ class Dataset:
             toward: The volume zones, or one, the normals turn into, as indices,
                 titles or zones; see :meth:`Zone.normals <tecio.Zone.normals>`.
                 A transient surface turns into the static volumes and those at its
-                own solution time.
+                own solution time; a static one into the static volumes and those
+                at each solution time of the results, so its share may change with
+                time.
             over: Index axes of ordered zones to integrate along, see
                 :meth:`integrate`.
             method: ``"trapezoid"`` or ``"simpson"``, see :meth:`integrate`.

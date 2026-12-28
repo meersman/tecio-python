@@ -867,3 +867,103 @@ class TestEdgeCases:
         assert ds.average("f", zones=(z for z in [0])) == pytest.approx(
             _box_linear_integral() / 6.0
         )
+
+
+class TestEdgeCasesFurther:
+    def _wall(self, ds: Dataset) -> Dataset:
+        """Add a static unit square at z = 0 with unit pressure, and zero the tops."""
+        g = np.array([0.0, 1.0])
+        x, y = np.meshgrid(g, g, indexing="ij")
+        ds.create_ordered_zone(
+            title="wall",
+            data={"x": x, "y": y, "z": np.zeros_like(x), "p": np.ones_like(x)},
+        )
+        for zone in ds.zones[2:4]:
+            zone["p"] = np.zeros(zone.shape)
+        return ds
+
+    @pytest.mark.parametrize("order", [[0, 1], [1, 0]])
+    def test_static_surface_transient_volumes(self, order: list[int]) -> None:
+        """A static wall turns into the cube of each time, not of the first listed."""
+        ds = self._wall(_translating_cube())
+        combined = ds.force("p", zones=[2, 3, 4], toward=order)
+        assert np.allclose(combined.zones[0]["F_z"], [-1.0, 1.0])
+        for time in (0, 1):
+            alone = ds.force("p", zones=[2 + time, 4], toward=time)
+            assert alone[2] == pytest.approx([-1.0, 1.0][time])
+
+    def test_static_surface_unrelated_static_volume(self) -> None:
+        """A static volume elsewhere does not hide the transient ones."""
+        ds = self._wall(_translating_cube())
+        g = np.array([10.0, 11.0])
+        x, y, z = np.meshgrid(g, g, g, indexing="ij")
+        ds.create_ordered_zone(title="far", data={"x": x, "y": y, "z": z})
+        combined = ds.force("p", zones=[2, 3, 4], toward=[0, 1, 5])
+        assert np.allclose(combined.zones[0]["F_z"], [-1.0, 1.0])
+
+    def test_static_surface_ambiguous(self) -> None:
+        ds = self._wall(_translating_cube())
+        with pytest.raises(ValueError, match="solution times"):
+            ds.force("p", zones=4, toward=[0, 1])
+        assert ds.force("p", zones=4, toward=1)[2] == pytest.approx(1.0)
+
+    @pytest.mark.parametrize("method", ["trapezoid", "simpson"])
+    def test_station_centroids_far_away(self, method: str) -> None:
+        far, d = 2.0**20, 2.0**-32
+        offsets = np.array([0.0, 65.0, 130.0, 195.0])
+        x, y = np.meshgrid(far + offsets * d, np.linspace(0, 1, 4097), indexing="ij")
+        ds = Dataset()
+        ds.create_ordered_zone(data={"x": x, "y": y})
+        ds.set_grid("x", "y")
+        line = ds.integrate(zones=0, over="j", method=method)
+        assert np.array_equal((np.asarray(line.zones[0]["x"]) - far) / d, offsets)
+        assert line.integrate(zones=0) == pytest.approx(195 * d, rel=1e-12)
+
+    @pytest.mark.parametrize("far", [0.0, 2.0**20])
+    def test_cell_stations_far_away(self, far: float) -> None:
+        d = 2.0**-32
+        i, j = np.meshgrid([0.0, 1.0], [0.0, 1.0], indexing="ij")
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={"x": i, "y": far + (65 * j + i) * d, "one": np.ones((1, 1))},
+            locations={"one": "cell_centered"},
+        )
+        ds.set_grid("x", "y")
+        line = ds.integrate("one", zones=0, over="j")
+        assert np.asarray(line.zones[0]["one"])[0] == pytest.approx(65 * d, rel=1e-12)
+
+    def test_simpson_mixed_precision(self) -> None:
+        """A float32 X does not loosen the check of a float64 Y."""
+        h = 2.0**-12
+        x = np.array([0.0, 0.75, 1.0])
+        heights = 256 + np.array([[0, h / 2, h], [0, h / 2, h], [0, h, 2 * h]])
+        for dtype in (np.float64, np.float32):
+            ds = Dataset()
+            ds.create_ordered_zone(
+                data={"x": np.repeat(x[:, None], 3, axis=1).astype(dtype), "y": heights}
+            )
+            ds.set_grid("x", "y")
+            assert ds.integrate(zones=0) == pytest.approx(1.125 * h, rel=1e-6)
+            with pytest.raises(ValueError, match="rectilinear"):
+                ds.integrate(zones=0, method="simpson")
+
+    @pytest.mark.parametrize("method", ["trapezoid", "simpson"])
+    def test_single_node_flux(self, method: str) -> None:
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={
+                "x": [1.0],
+                "y": [2.0],
+                "z": [3.0],
+                "u": [1.0],
+                "v": [0.0],
+                "w": [0.0],
+            }
+        )
+        ds.set_grid("x", "y", "z")
+        with pytest.raises(ValueError, match="one dimension less"):
+            ds.flux(["u", "v", "w"], zones=0, method=method)
+        with pytest.raises(ValueError, match="one dimension less"):
+            ds.force("u", zones=0)
+        assert ds.integrate("u", zones=0, method=method) == 0.0
+        assert np.isnan(ds.average("u", zones=0, method=method))

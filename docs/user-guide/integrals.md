@@ -87,7 +87,10 @@ pitch = ds.moment("p", zones="wing", origin=(0.25, 0.0, 0.0), toward="fluid")[1]
 
 Polygon zones keep the direction of their faces, `toward=` does not take them.
 For transient zones, each surface turns into the static volumes and those at
-its own solution time.
+its own solution time. A static surface turns into the static volumes and
+those at each solution time of the results, so a fixed wall beside a moving
+body is oriented anew at every time; with volumes at several times and no
+transient surface to give the times, the call is refused.
 A mass-flux-weighted average weighs the parts of a surface the flow goes back
 through negatively, so it may lie outside the values there.
 
