@@ -2263,6 +2263,36 @@ class Zone:
         vector = Vector([Located.wrap(p.reshape(shape), loc, self) for p in parts])
         return vector if area else vector.normalized()
 
+    def cell_measures(self) -> Located:
+        """Return the length, area or volume of each cell, a cell-centered array.
+
+        Segments have their length, surface cells their area, volume cells their
+        volume, in the units of the grid; a curve or surface in a 3-D grid has
+        its length or area in space. Every cell is split into triangles or
+        tetrahedra about the mean of its corners, so collapsed corners, as a
+        tetrahedron stored as a brick, count once, and the cells of a mesh fill it
+        without gaps; volumes are positive whichever way the cells are numbered.
+        Multiplied by a cell-centered value and summed, they give its integral, see
+        :meth:`Dataset.integrate <tecio.Dataset.integrate>`.
+
+        Returns:
+            Located: ``float64`` values of the cell-centered shape of the zone.
+
+        Raises:
+            ValueError: If the dataset has no grid, or a grid variable is not nodal
+                in this zone.
+
+        Example:
+            >>> volume = zone.cell_measures()
+            >>> mass = float((zone["rho"].as_cell_centered() * volume).sum())
+        """
+        from ._integrals import measures, zone_mesh
+
+        values = measures(zone_mesh(self))
+        return Located.wrap(
+            values.reshape(self.cell_shape), ValueLocation.CELL_CENTERED, self
+        )
+
     def _set_group(
         self,
         kind: str,

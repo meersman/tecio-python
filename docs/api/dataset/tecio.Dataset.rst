@@ -42,6 +42,7 @@
    
       ~Dataset.add_variable
       ~Dataset.add_zone
+      ~Dataset.average
       ~Dataset.branch_connectivity
       ~Dataset.branch_sharing
       ~Dataset.copy
@@ -52,6 +53,8 @@
       ~Dataset.delete_variables
       ~Dataset.delete_zones
       ~Dataset.denormalize
+      ~Dataset.flux
+      ~Dataset.force
       ~Dataset.from_dataframe
       ~Dataset.from_dict
       ~Dataset.get_var_auxdata
@@ -59,11 +62,13 @@
       ~Dataset.guess_grid
       ~Dataset.guess_tensors
       ~Dataset.guess_vectors
+      ~Dataset.integrate
       ~Dataset.isel
       ~Dataset.isosurface
       ~Dataset.merge
       ~Dataset.merge_connectivity
       ~Dataset.merge_grids
+      ~Dataset.moment
       ~Dataset.nondimensionalize
       ~Dataset.normalize
       ~Dataset.pop_variable

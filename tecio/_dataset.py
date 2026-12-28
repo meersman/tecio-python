@@ -5434,6 +5434,457 @@ class Dataset:
             raise ValueError("Give points or x, y, z, not both.")
         return probe_dataset(self, as_points(points, len(grid)), zones, strand_id)
 
+    # -- Integrals ---------------------------------------------------------------------
+
+    def _vector_components(
+        self, vector: str | Sequence[int | str]
+    ) -> list[tuple[int, str]]:
+        """Return the ``(axis, name)`` of the components of a vector, in X, Y, Z order.
+
+        Raises:
+            ValueError: If the vector is unknown, or has neither 3 components nor
+                one per grid variable.
+        """
+        if isinstance(vector, str) and vector in self.vectors:
+            names = list(self.vectors[vector])
+        elif isinstance(vector, str):
+            raise ValueError(
+                f"{vector!r} is not a vector of the dataset, {sorted(self.vectors)}; "
+                "set it with set_vector(), or give the component variables."
+            )
+        else:
+            names = [self._scalar_name(key) for key in vector]
+        if len(names) == 3:
+            return list(enumerate(names))
+        axes = self._grid_axes()
+        if len(names) != len(axes):
+            raise ValueError(
+                f"A vector has 3 components or one per grid variable, {len(axes)}; "
+                f"got {names}."
+            )
+        return list(zip(axes, names, strict=True))
+
+    def _scalar_name(self, variable: int | str) -> str:
+        return self._resolve_names([variable])[0]
+
+    def integrate(
+        self,
+        variable: int | str | None = None,
+        *,
+        zones: ZoneKeys,
+        weight: int | str | None = None,
+        over: str | None = None,
+        method: str = "trapezoid",
+    ) -> float | Dataset:
+        """Return the integral of a variable over the cells of zones.
+
+        Lines are integrated along their length, surfaces over their area and
+        volumes over their volume, in the units of the grid; the zones must all have
+        cells of one dimension. Without *variable* the result is the length, area or
+        volume. Nodal values are integrated with a linear function over every
+        triangle or tetrahedron of each cell, split about the mean of its corners,
+        which is exact for a field linear in space and, along a line, is
+        :func:`scipy.integrate.trapezoid` over the arc length. A cell-centered value
+        is multiplied by the cell's measure, see :meth:`Zone.cell_measures
+        <tecio.Zone.cell_measures>`; with values at both locations, the nodal ones
+        are integrated over each cell and the result multiplied by the
+        cell-centered ones. Cells whose value is not finite, as cells blanked by
+        NaN, are left out. A single node of an ordered zone is a cell of no
+        measure: its integrals are 0.
+
+        Zones at one time, static ones or transient ones of a single solution time,
+        give one number. When the transient zones span several solution times, the
+        zones of each time are summed, with the static ones at every time, into a
+        dataset of one I-ordered zone of the time ``t`` (``time`` if the result is
+        named ``t``) and the result. Each strand must then have zones at the same
+        times.
+
+        Args:
+            variable: Name or 0-based index of the variable, or ``None`` for the
+                length, area or volume.
+            zones: The zones to integrate over, 0-based indices or titles.
+            weight: A variable to multiply by, as the density for a mass.
+            over: Index axes of ordered zones to integrate along, ``"j"`` for the
+                J-lines at every I (and K), ``"jk"`` for the JK-planes at every I.
+                The result is a dataset of a zone per zone, of the other axes, with
+                the integrals at its nodes, at its cells for a cell-centered
+                variable or weight, and the grid variables the centroids of the
+                lines or planes.
+            method: ``"trapezoid"``, or ``"simpson"`` for ordered zones and nodal
+                values: :func:`scipy.integrate.simpson` along each line over its
+                arc length, fourth order on straight lines, and over planes and
+                volumes only of rectilinear grids on the coordinate axes (each
+                index direction along one coordinate of its own, strictly
+                monotonic, the others exactly constant along it; the spacing may
+                vary). Lines with consecutive nodes at one place are refused;
+                NaN values give NaN.
+
+        Returns:
+            The integral, or a dataset as described.
+
+        Raises:
+            ValueError: If no zone is selected, the dataset has no grid, the zones
+                have cells of different dimensions, a variable is passive, or
+                *over* or *method* do not fit the zones.
+
+        Example:
+            >>> volume = ds.integrate(zones="fluid")
+            >>> mass = ds.integrate("rho", zones="fluid")
+            >>> wake = ds.integrate("u", zones="wake", over="j")  # at every I
+        """
+        from ._integrals import Integrand, run, scalar_field
+
+        zones = self._zone_indices(zones)  # once: an iterator is read once
+        names: tuple[str, ...] = ()
+        specs = {}
+        for key in (variable, weight):
+            if key is not None:
+                name = self._scalar_name(key)
+                names += (name,)
+                specs[name] = scalar_field(name)
+        if names:
+            result_name = names[0]
+        else:
+            from ._integrals import measure_name
+
+            result_name = measure_name(self, zones, over)
+
+        def combine(sums: list[Any]) -> dict[str, Any]:
+            return {result_name: sums[0]}
+
+        result = run(
+            self,
+            zones,
+            [Integrand("scalar", names)],
+            specs,
+            combine,
+            title="integral",
+            over=over,
+            method=method,
+        )
+        return result[result_name] if isinstance(result, dict) else result
+
+    def average(
+        self,
+        variable: int | str,
+        *,
+        zones: ZoneKeys,
+        weight: int | str | None = None,
+        flux: str | Sequence[int | str] | None = None,
+        toward: ZoneKeys | Zone | Sequence[Zone] = None,
+        over: str | None = None,
+        method: str = "trapezoid",
+    ) -> float | Dataset:
+        """Return the average of a variable over the cells of zones.
+
+        The integral of the variable times a weight, divided by the integral of the
+        weight, both as :meth:`integrate` takes them, over the same cells: cells
+        where either is not finite are left out of both. The weight is the
+        length, area or volume by default; *weight* multiplies it by a variable,
+        and *flux* by the flux of a vector through surfaces (curves of a 2-D grid),
+        as :meth:`flux` takes it. With both, ``average("T", weight="rho",
+        flux="velocity")`` is the mass-flux-weighted average of ``T``. Where the
+        flow reverses through part of the surface, the weights there are
+        negative, so such an average may lie outside the values.
+
+        Results are as :meth:`integrate` gives them: a number for zones at one
+        time, a dataset over time for transient zones of several solution times, a
+        dataset of stations with *over*.
+
+        Args:
+            variable: Name or 0-based index of the variable to average.
+            zones: The zones, 0-based indices or titles.
+            weight: A variable to weight by.
+            flux: A vector of :attr:`vectors`, or its component variables, to
+                weight by its flux.
+            toward: Volume zones the normals of *flux* turn into, see :meth:`flux`.
+            over: Index axes of ordered zones to average along, see
+                :meth:`integrate`.
+            method: ``"trapezoid"`` or ``"simpson"``, see :meth:`integrate`.
+
+        Returns:
+            The average, NaN where the weights sum to 0, or a dataset.
+
+        Raises:
+            ValueError: As :meth:`integrate` and :meth:`flux` raise.
+
+        Example:
+            >>> ds.average("p", zones="outlet")  # area-weighted
+            >>> ds.average("T", zones="outlet", weight="rho", flux="velocity")
+        """
+        from ._integrals import Integrand, run, scalar_field, vector_field
+
+        zones = self._zone_indices(zones)  # once: an iterator is read once
+        name = self._scalar_name(variable)
+        specs = {name: scalar_field(name)}
+        weights: tuple[str, ...] = ()
+        if weight is not None:
+            weights = (self._scalar_name(weight),)
+            specs[weights[0]] = scalar_field(weights[0])
+        if flux is not None:
+            specs["\0flux"] = vector_field(self._vector_components(flux))
+            integrands = [
+                Integrand("flux", (name, *weights), "\0flux"),
+                Integrand("flux", weights, "\0flux"),
+            ]
+        else:
+            integrands = [
+                Integrand("scalar", (name, *weights)),
+                Integrand("scalar", weights),
+            ]
+
+        def combine(sums: list[Any]) -> dict[str, Any]:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                return {
+                    name: np.where(
+                        sums[1] != 0,
+                        sums[0] / np.where(sums[1] != 0, sums[1], 1.0),
+                        np.nan,
+                    )
+                }
+
+        result = run(
+            self,
+            zones,
+            integrands,
+            specs,
+            combine,
+            title="average",
+            over=over,
+            method=method,
+            toward=toward,
+            surfaces=flux is not None,
+        )
+        return result[name] if isinstance(result, dict) else result
+
+    def flux(
+        self,
+        vector: str | Sequence[int | str],
+        *,
+        zones: ZoneKeys,
+        weight: int | str | None = None,
+        toward: ZoneKeys | Zone | Sequence[Zone] = None,
+        over: str | None = None,
+        method: str = "trapezoid",
+    ) -> float | Dataset:
+        """Return the flux of a vector through surfaces, or curves of a 2-D grid.
+
+        The integral of ``weight * vector · n`` over the area, with ``n`` the unit
+        normal of :meth:`Zone.normals <tecio.Zone.normals>`: with ``weight="rho"``
+        and the velocity, the mass flow. The normals follow the order of the nodes
+        of each cell (for an ORDERED zone, the first grid direction crossed with
+        the second), which may differ from zone to zone; *toward* turns them into
+        volume zones, so a flux through a wall is positive into the flow. Nodal
+        values are integrated as :meth:`integrate` does, exactly for a linear
+        vector field on flat cells.
+
+        Results are as :meth:`integrate` gives them. With *over*, the lines or
+        planes are surfaces through an ordered zone, as the JK-planes of a duct at
+        every I with ``over="jk"``, each oriented toward the next station: the
+        flux is positive in the direction of increasing I.
+
+        Args:
+            vector: A vector of :attr:`vectors`, or its component variables: three,
+                or one per grid variable.
+            zones: The zones, 0-based indices or titles, of cells of one dimension
+                less than the grid.
+            weight: A variable to multiply by.
+            toward: The volume zones, or one, the normals turn into, as indices,
+                titles or zones; see :meth:`Zone.normals <tecio.Zone.normals>`.
+                A transient surface turns into the static volumes and those at its
+                own solution time; a static one into the static volumes and those
+                at each solution time of the results, so its share may change with
+                time.
+            over: Index axes of ordered zones to integrate along, see
+                :meth:`integrate`.
+            method: ``"trapezoid"`` or ``"simpson"``, see :meth:`integrate`.
+
+        Returns:
+            The flux, or a dataset as described.
+
+        Raises:
+            ValueError: As :meth:`integrate` raises, or if the cells are not of one
+                dimension less than the grid.
+
+        Example:
+            >>> ds.set_vector("velocity", ["u", "v", "w"])
+            >>> mdot = ds.flux("velocity", zones="outlet", weight="rho")
+            >>> along = ds.flux("velocity", zones="duct", weight="rho", over="jk")
+        """
+        from ._integrals import Integrand, run, scalar_field, vector_field
+
+        zones = self._zone_indices(zones)  # once: an iterator is read once
+        specs = {"\0flux": vector_field(self._vector_components(vector))}
+        weights: tuple[str, ...] = ()
+        if weight is not None:
+            weights = (self._scalar_name(weight),)
+            specs[weights[0]] = scalar_field(weights[0])
+        result = run(
+            self,
+            zones,
+            [Integrand("flux", weights, "\0flux")],
+            specs,
+            lambda sums: {"flux": sums[0]},
+            title="flux",
+            over=over,
+            method=method,
+            toward=toward,
+            surfaces=True,
+        )
+        return result["flux"] if isinstance(result, dict) else result
+
+    def _loads(
+        self,
+        kind: str,
+        pressure: int | str | None,
+        shear: str | Sequence[int | str] | None,
+        reference: float,
+        zones: ZoneKeys,
+        toward: Any,
+        origin: Any,
+    ) -> npt.NDArray[np.float64] | Dataset:
+        from ._integrals import Integrand, run, scalar_field, vector_field
+
+        zones = self._zone_indices(zones)  # once: an iterator is read once
+        if pressure is None and shear is None:
+            raise ValueError("Give the pressure, the shear stress, or both.")
+        specs = {}
+        integrands = []
+        moment = kind == "M"
+        if pressure is not None:
+            name = self._scalar_name(pressure)
+            specs[name] = scalar_field(name, offset=float(reference))
+            integrands.append(Integrand("area_moment" if moment else "area", (name,)))
+        if shear is not None:
+            specs["\0shear"] = vector_field(self._vector_components(shear))
+            integrands.append(
+                Integrand("vector_moment" if moment else "vector", (), "\0shear")
+            )
+        labels = [f"{kind}_{a}" for a in "xyz"]
+
+        def combine(sums: list[Any]) -> dict[str, Any]:
+            total = np.zeros_like(sums[0])
+            k = 0
+            if pressure is not None:
+                total = total - sums[0]
+                k = 1
+            if shear is not None:
+                total = total + sums[k]
+            return {label: total[:, a] for a, label in enumerate(labels)}
+
+        point = None
+        if moment:
+            given = np.asarray(origin, dtype=np.float64).reshape(-1)
+            axes = self._grid_axes()
+            point = np.zeros(3)
+            if len(given) == 3:
+                point = given
+            elif len(given) == len(axes):
+                point[list(axes)] = given
+            else:
+                raise ValueError(
+                    f"origin has one coordinate per grid variable, {len(axes)}, or 3; "
+                    f"got {len(given)}."
+                )
+        result = run(
+            self,
+            zones,
+            integrands,
+            specs,
+            combine,
+            title="force" if kind == "F" else "moment",
+            toward=toward,
+            origin=point,
+            surfaces=True,
+        )
+        if isinstance(result, dict):
+            return np.array([result[label] for label in labels])
+        return result
+
+    def force(
+        self,
+        pressure: int | str | None = None,
+        *,
+        zones: ZoneKeys,
+        shear: str | Sequence[int | str] | None = None,
+        reference: float = 0.0,
+        toward: ZoneKeys | Zone | Sequence[Zone] = None,
+    ) -> npt.NDArray[np.float64] | Dataset:
+        """Return the force of the flow on surfaces, or curves of a 2-D grid.
+
+        ``-∫ (p - reference) n dA + ∫ τ dA``, with ``n`` the unit normals of
+        :meth:`Zone.normals <tecio.Zone.normals>` pointing into the flow and ``τ``
+        the shear stress (wall shear stress vector) the flow exerts on the
+        surface. Give *toward* the volume zones of the flow for normals into it;
+        otherwise they follow the order of the nodes, which must then point into
+        the flow. Along a curve of a 2-D grid the force is per unit depth.
+        Nodal values are integrated as :meth:`integrate` does, exactly for a
+        pressure linear in space on flat cells.
+
+        Args:
+            pressure: Name or 0-based index of the pressure variable.
+            zones: The zones of the surfaces, 0-based indices or titles.
+            shear: A vector of :attr:`vectors`, or its component variables, of the
+                shear stress.
+            reference: Pressure subtracted from *pressure*, as the free-stream
+                pressure; a closed surface feels none of it.
+            toward: The volume zones of the flow, as indices, titles or zones.
+
+        Returns:
+            The force ``(Fx, Fy, Fz)`` on the X, Y and Z axes of the grid, 0 on an
+            axis the grid lacks; for transient zones of several solution times a
+            dataset over time of ``F_x``, ``F_y`` and ``F_z``, as
+            :meth:`integrate` gives.
+
+        Raises:
+            ValueError: If neither *pressure* nor *shear* is given, or as
+                :meth:`flux` raises.
+
+        Example:
+            >>> lift_drag = ds.force("p", zones="wing", reference=p_inf, toward="fluid")
+        """
+        return self._loads("F", pressure, shear, reference, zones, toward, None)
+
+    def moment(
+        self,
+        pressure: int | str | None = None,
+        *,
+        zones: ZoneKeys,
+        origin: npt.ArrayLike = (0.0, 0.0, 0.0),
+        shear: str | Sequence[int | str] | None = None,
+        reference: float = 0.0,
+        toward: ZoneKeys | Zone | Sequence[Zone] = None,
+    ) -> npt.NDArray[np.float64] | Dataset:
+        """Return the moment of the force of the flow on surfaces about a point.
+
+        ``∫ (r - origin) × dF`` with ``dF`` the force of :meth:`force` on each part
+        of the surface. Nodal values are integrated as :meth:`integrate` does,
+        exactly for a uniform pressure, nodal or cell-centered, on any cells:
+        a cell-centered value multiplies the moment of the cell's area.
+
+        Args:
+            pressure: Name or 0-based index of the pressure variable.
+            zones: The zones of the surfaces, 0-based indices or titles.
+            origin: The point the moments are about, one coordinate per grid
+                variable or 3.
+            shear: The shear stress, see :meth:`force`.
+            reference: Pressure subtracted from *pressure*.
+            toward: The volume zones of the flow, see :meth:`force`.
+
+        Returns:
+            The moment ``(Mx, My, Mz)`` about the X, Y and Z axes, or for transient
+            zones of several solution times a dataset over time of ``M_x``,
+            ``M_y`` and ``M_z``.
+
+        Raises:
+            ValueError: As :meth:`force` raises, or if *origin* does not fit the
+                grid.
+
+        Example:
+            >>> pitch = ds.moment("p", zones="wing", origin=(0.25, 0, 0))[1]
+        """
+        return self._loads("M", pressure, shear, reference, zones, toward, origin)
+
     def _reference_aux(self, names: Sequence[str]) -> dict[str, str]:
         """Return the reference state as the dataset auxiliary data of a file.
 

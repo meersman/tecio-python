@@ -19,6 +19,7 @@ creating
 arrays
 vectors
 selection
+integrals
 sharing
 metadata
 plotting
