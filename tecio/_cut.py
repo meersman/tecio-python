@@ -25,7 +25,8 @@ An isosurface is the same cut of a field: ``f`` is the value of a variable less
 the level, and a node at the level counts as above it. No face lies in a
 field's level: points are keyed by their edge, so the cells close into rings as
 the surface just below the level would, and points at a node merge after, as
-do points next to each other in a ring a rounding of their own size apart. A
+do points next to each other in a ring, on edges with a node in common, a
+rounding apart in each coordinate. A
 face of a classic cell, cut once for each of its two cells, crossed four times
 pairs its crossings by sign, each run of nodes below the level cut off, the same
 from both cells. A face or polygon of a poly zone is cut once: convex, it pairs
@@ -911,7 +912,7 @@ def _field_piece(
     if not rings:
         return None
     coords = _apply(weights, src, None)
-    near = _coincident(rings, coords)
+    near = _coincident(rings, coords, weights)
     if near is not None:  # apart by a rounding, as cut a rounding off a node
         merged, kept = near
         weights, coords = sparse.csr_array(weights[kept]), coords[kept]
@@ -993,15 +994,17 @@ def _at_nodes(weights: Any) -> tuple[IntArray, sparse.csr_array]:
 
 
 def _coincident(
-    rings: list[tuple[IntArray, IntArray]], coords: FloatArray
+    rings: list[tuple[IntArray, IntArray]], coords: FloatArray, weights: Any
 ) -> tuple[IntArray, IntArray] | None:
     """Merge points next to each other in a ring that are one but for rounding.
 
-    Within a rounding of their coordinates and of their ring's extent, so of
-    its own cells, not the zone's: a value a rounding off a node's cuts its
-    edges a rounding from the node, as many points. Each merges into the
-    least of those it is one with, keeping that one's weights, so the cells
-    on either side of a face merge alike.
+    Points on edges with a node in common, within a rounding in each
+    coordinate of that coordinate and of their ring's extent in it, so of
+    its own cells, not the zone's, nor of a far-off other coordinate: a
+    value a rounding off a node's cuts its edges a rounding from the node,
+    as many points. Each merges into the least of those it is one with,
+    keeping that one's weights, so the cells on either side of a face merge
+    alike.
 
     Returns:
         The new index of each point and the points kept, ``None`` if none
@@ -1012,12 +1015,17 @@ def _coincident(
     for corners, _ in rings:
         nearby = np.roll(corners, -1, axis=1)
         a, b = coords[corners], coords[nearby]
-        extent = np.ptp(a, axis=1).max(axis=1, keepdims=True)
-        scale = np.maximum(np.abs(a).max(axis=2), np.abs(b).max(axis=2)) + extent
-        close = np.abs(a - b).max(axis=2) <= 64.0 * eps * scale
+        extent = np.ptp(a, axis=1, keepdims=True)  # (r, 1, 3), each coordinate
+        scale = np.maximum(np.abs(a), np.abs(b)) + extent
+        close = (np.abs(a - b) <= 64.0 * eps * scale).all(axis=2)
         starts.append(corners[close])
         ends.append(nearby[close])
     start, end = np.concatenate(starts), np.concatenate(ends)
+    if len(start):  # only of edges with a node in common: maybe one at it
+        shared = sparse.csr_array(weights[start].multiply(weights[end]))
+        shared.eliminate_zeros()
+        common = np.diff(shared.indptr) > 0
+        start, end = start[common], end[common]
     if not len(start):
         return None
     count = len(coords)
@@ -1588,7 +1596,8 @@ def _crossed(
 
     A triangle of *boundary* with corners on both sides of one's plane meets
     that plane in a segment: through the triangle's inside, off its sides,
-    the surface crosses it there, and it is partly outside.
+    the surface crosses it there, and it is partly outside. One touching it
+    from one side does not.
 
     Returns:
         Whether each triangle is crossed, and the pairs of a triangle and a
@@ -1618,42 +1627,62 @@ def _crossed(
         n, t = np.nonzero(level)
         flat_t.append(rows[n])
         flat_b.append(t)
-        # A corner in the plane counts as above it: of two faces about an edge
-        # in it, one on either side, just one crosses; a touch from below, as
-        # a crossing, leaves out more triangles, never one outside
-        below = d < -tolerance
-        n, t = np.nonzero(below.any(axis=2) & ~below.all(axis=2))
-        if not len(n):
-            continue
-        dv, under, corners = d[n, t], below[n, t], offset[n, t]
-        ends, ok = [], []
-        for k in range(3):
-            j = (k + 1) % 3
-            across = under[:, k] != under[:, j]
-            frac = dv[:, k] / np.where(across, dv[:, k] - dv[:, j], 1.0)
-            frac = np.clip(frac, 0.0, 1.0)
-            ends.append(corners[:, k] + (corners[:, j] - corners[:, k]) * frac[:, None])
-            ok.append(across)
-        ends_all, ok_all = np.stack(ends, axis=1), np.stack(ok, axis=1)
-        pick = np.arange(len(n))
-        first = np.argmax(ok_all, axis=1)
-        ok_all[pick, first] = False
-        second = np.argmax(ok_all, axis=1)
-        row = rows[n]
-        segment = np.stack(
-            [ends_all[pick, first], ends_all[pick, second]], axis=1
-        )  # (m, 2, 3), from the triangle's first corner
-        e = np.stack(
-            [
-                np.einsum("mek,mk->me", segment, u[row]),
-                np.einsum("mek,mk->me", segment, v[row]),
-            ],
-            axis=2,
-        )
-        crossed[row[_meets(flat[row], e, tolerance)]] = True
+        # A corner in the plane counts as above it, then as below: of two
+        # faces about an edge in it, one on either side, one crosses either
+        # way; of two touching it from one side, both cross one way, none the
+        # other. Crossed both ways, it is crossed, whichever way it turns
+        hit = np.ones(len(rows), dtype=bool)
+        for below in (d < -tolerance, d <= tolerance):
+            hit &= _crossings(below, d, offset, flat[rows], u[rows], v[rows], tolerance)
+        crossed[rows[hit]] = True
     if not flat_t:  # no triangles
         return crossed, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
     return crossed, np.concatenate(flat_t), np.concatenate(flat_b)
+
+
+def _crossings(
+    below: npt.NDArray[np.bool_],
+    d: FloatArray,
+    offset: FloatArray,
+    flat: FloatArray,
+    u: FloatArray,
+    v: FloatArray,
+    tolerance: float,
+) -> npt.NDArray[np.bool_]:
+    """Return which triangles faces with corners *below* their plane and not cross.
+
+    *d* are the distances of the faces' corners ``(n, t, 3)`` along each
+    triangle's normal, *offset* the corners from its first corner, *flat* the
+    triangles in their planes along *u* and *v*.
+    """
+    out = np.zeros(len(flat), dtype=bool)
+    n, t = np.nonzero(below.any(axis=2) & ~below.all(axis=2))
+    if not len(n):
+        return out
+    dv, under, corners = d[n, t], below[n, t], offset[n, t]
+    ends, ok = [], []
+    for k in range(3):
+        j = (k + 1) % 3
+        across = under[:, k] != under[:, j]
+        frac = dv[:, k] / np.where(across, dv[:, k] - dv[:, j], 1.0)
+        frac = np.clip(frac, 0.0, 1.0)
+        ends.append(corners[:, k] + (corners[:, j] - corners[:, k]) * frac[:, None])
+        ok.append(across)
+    ends_all, ok_all = np.stack(ends, axis=1), np.stack(ok, axis=1)
+    pick = np.arange(len(n))
+    first = np.argmax(ok_all, axis=1)
+    ok_all[pick, first] = False
+    second = np.argmax(ok_all, axis=1)
+    segment = np.stack([ends_all[pick, first], ends_all[pick, second]], axis=1)
+    e = np.stack(
+        [
+            np.einsum("mek,mk->me", segment, u[n]),
+            np.einsum("mek,mk->me", segment, v[n]),
+        ],
+        axis=2,
+    )
+    out[n[_meets(flat[n], e, tolerance)]] = True
+    return out
 
 
 def _meets(
@@ -1808,13 +1837,41 @@ _SEARCHED = 1 << 24  # pairs of a triangle and a face triangle searched at most
 _CLIPPED = 12  # points of a ring above which its ears are clipped before a search
 
 
+def _degenerate(triangles: FloatArray) -> npt.NDArray[np.bool_]:
+    """Return which triangles ``(n, 3, 3)`` are flat to a rounding of their points.
+
+    The corner off their longest side is no farther from it, across it in
+    their plane, than rounding moves their points that way: in each
+    coordinate a rounding of it and of the triangle's extent in it, so a thin
+    triangle is not flat for being thin, nor one far from the origin in
+    another coordinate.
+    """
+    eps = float(np.finfo(np.float64).eps)
+    local = triangles - triangles[:, :1]
+    normal = np.cross(local[:, 1], local[:, 2])
+    twice = np.linalg.norm(normal, axis=1)
+    sides = np.roll(triangles, -1, axis=1) - triangles
+    lengths = np.linalg.norm(sides, axis=2)
+    longest = np.argmax(lengths, axis=1)
+    rows = np.arange(len(triangles))
+    length = np.maximum(lengths[rows, longest], 1e-300)
+    along = sides[rows, longest] / length[:, None]
+    unit = np.divide(
+        normal, twice[:, None], out=np.zeros_like(normal), where=twice[:, None] > 0.0
+    )
+    across = np.cross(unit, along)  # in the plane, across the longest side
+    noise = 64.0 * eps * (np.abs(triangles).max(axis=1) + np.ptp(triangles, axis=1))
+    return twice / length <= np.einsum("nk,nk->n", np.abs(across), noise)
+
+
 def _clip_inside(
-    corners: FloatArray, boundary: FloatArray, tolerance: float, least: float
+    corners: FloatArray, points: FloatArray, boundary: FloatArray, tolerance: float
 ) -> IntArray | None:
     """Clip a ring's ears inside a closed surface, the least first.
 
     An ear is three points in turn round the ring. Each clipped leaves two new
-    ears, so each ear is looked at once.
+    ears, so each ear is looked at once. *points* are the ring's *corners* in
+    the frame of *boundary*, where whether an ear is inside is found.
 
     Returns:
         The triangles, as positions in the ring, ``None`` if some ring left
@@ -1830,12 +1887,13 @@ def _clip_inside(
             ears = ears[1:2]  # the last triangle, once
         new = [e for e in ears if e not in found]
         if new:
-            tri = corners[np.asarray(new, dtype=np.int64)]
+            rows = np.asarray(new, dtype=np.int64)
+            tri = corners[rows]
             area = 0.5 * np.linalg.norm(
                 np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1
             )
-            ok = area > least
-            ok[ok] = _contained(tri[ok], boundary, tolerance)
+            ok = ~_degenerate(tri)
+            ok[ok] = _contained(points[rows[ok]], boundary, tolerance)
             found.update(zip(new, np.where(ok, area, np.inf).tolist(), strict=True))
         k = min(range(len(ears)), key=lambda e: found[ears[e]])
         if not np.isfinite(found[ears[k]]):
@@ -1868,10 +1926,19 @@ def _inside_triangles(
         such triangles cover the ring.
     """
     width = len(corners)
-    size = max(float(np.ptp(boundary.reshape(-1, 3), axis=0).max()), 1e-300)
-    far = float(np.abs(boundary).max())
-    tolerance = 1e-9 * size + 64.0 * float(np.spacing(far)) + 2.0 * warp
-    least = 1e-12 * size * size
+    # In the cell's own frame, each coordinate from its least by its extent:
+    # inside, through and on are the same there, and a rounding of each
+    # coordinate is one of its own, so a thin cell, or one far off in another
+    # coordinate, is cut as a round one near the origin
+    eps = float(np.finfo(np.float64).eps)
+    flat = boundary.reshape(-1, 3)
+    origin = flat.min(axis=0)
+    extent = np.ptp(flat, axis=0)
+    extent = np.maximum(extent, max(float(extent.max()), 1e-300) * 1e-300)
+    noise = 64.0 * eps * (np.abs(origin) + extent) / extent
+    tolerance = 1e-9 + float(noise.max()) + 2.0 * warp / float(extent.min())
+    points = (corners - origin) / extent
+    boundary = (boundary - origin) / extent
 
     def area(tri: FloatArray) -> FloatArray:
         return 0.5 * np.linalg.norm(
@@ -1881,10 +1948,11 @@ def _inside_triangles(
     clipped = _ear_clip(corners, _newell(corners[None])[0])
     if clipped is not None:
         tri = corners[clipped]
-        if (area(tri) > least).all() and _contained(tri, boundary, tolerance).all():
+        inside = _contained(points[clipped], boundary, tolerance)
+        if not _degenerate(tri).any() and inside.all():
             return clipped
     if width > _CLIPPED:
-        clipped = _clip_inside(corners, boundary, tolerance, least)
+        clipped = _clip_inside(corners, points, boundary, tolerance)
         if clipped is not None:
             return clipped
         if width * (width - 1) * (width - 2) // 6 * len(boundary) > _SEARCHED:
@@ -1892,8 +1960,8 @@ def _inside_triangles(
     # Sides through the surface, or with their middle outside it, first
     i, j = np.triu_indices(width, 1)
     good = np.zeros((width, width), dtype=bool)
-    through = _pierced(corners[i], corners[j], boundary, tolerance)
-    on, inside = _locate((corners[i] + corners[j]) / 2.0, boundary, tolerance)
+    through = _pierced(points[i], points[j], boundary, tolerance)
+    on, inside = _locate((points[i] + points[j]) / 2.0, boundary, tolerance)
     good[i, j] = ~through & inside
     deep = np.zeros((width, width), dtype=bool)  # a middle off the surface
     deep[i, j] = inside & ~on
@@ -1901,13 +1969,13 @@ def _inside_triangles(
     p, m, q = triples.T
     triples = triples[good[p, m] & good[m, q] & good[p, q]]
     tri = corners[triples]
-    size_ok = area(tri) > least
+    size_ok = ~_degenerate(tri)
     triples, tri = triples[size_ok], tri[size_ok]
     cost = np.full((width, width, width), np.inf)
     if len(triples):
         p, m, q = triples.T
         known = deep[p, m] | deep[m, q] | deep[p, q]
-        ok = _contained(tri, boundary, tolerance, known)
+        ok = _contained(points[triples], boundary, tolerance, known)
         p, m, q = triples[ok].T
         cost[p, m, q] = area(tri[ok])
     best = np.full((width, width), np.inf)

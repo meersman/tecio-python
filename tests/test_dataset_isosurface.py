@@ -752,6 +752,44 @@ class TestZoneTypes:
         assert _triangle_area(iso) == pytest.approx(2.0, rel=1e-6)
         assert not _cut._contained(np.zeros((0, 3, 3)), np.eye(3)[None], 1e-9).size
 
+    @pytest.mark.parametrize("offset", [0.0, 1e6])
+    def test_layers_far_in_another_coordinate(self, offset: float) -> None:
+        """Thin layers stay apart, however far off the origin in another coordinate.
+
+        Demonstrates:
+        - Points merge only within a rounding of each coordinate on its own,
+          and only on edges with a node in common
+        """
+        x, y, z = np.meshgrid(
+            [offset, offset + 1.0],
+            np.linspace(0.0, 1e-6, 101),
+            [0.0, 1.0],
+            indexing="ij",
+        )
+        ds = Dataset()
+        ds.create_ordered_zone(data={"x": x, "y": y, "z": z})
+        ds.set_grid("x", "y", "z")
+        (iso,) = ds.to_fe().isosurface("z", 0.5).zones
+        assert iso.num_elements == 200
+        assert _triangle_area(iso) == pytest.approx(1e-6, rel=1e-6)
+
+    @pytest.mark.parametrize("shift", [0.0, 3e8])
+    @pytest.mark.parametrize("thin", [1e-4, 1e-10])
+    def test_concave_thin(self, thin: float, shift: float) -> None:
+        """A thin concave cell is cut whole, its small triangles kept.
+
+        Demonstrates:
+        - A triangle is flat only if its height is within a rounding of its
+          points along its normal, not small beside the cell
+        """
+        ds = _prism(U_X + shift, U_Y + shift)
+        ds.zones[0]["z"] = np.asarray(ds.zones[0]["z"]) * thin
+        ds.zones[0]["g"] = np.asarray(ds.zones[0]["g"]) - shift
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            (iso,) = ds.isosurface("g", 1.0 - 1e-8).zones
+        assert _triangle_area(iso) == pytest.approx(3.0 * thin, rel=1e-6)
+
     def test_concave_cells_many(self) -> None:
         """Many concave cells of one zone are each cut inside them, alike.
 

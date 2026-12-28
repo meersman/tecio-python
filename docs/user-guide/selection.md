@@ -417,10 +417,14 @@ to keep only some.
   ring's ears clipped one at a time first. A ring with none, or too long to
   search, is left out with a warning rather than leave the cell. A face whose
   nodes are off its plane, as a warped face is, does not make its cell
-  concave, and a triangle may be off the cell's faces by as much. Points
-  next to each other in a ring that are apart only by a rounding, as where
-  the value is a rounding off a node's, are one point, so such a value cuts
-  the cell as the node's value does.
+  concave, and a triangle may be off the cell's faces by as much. Whether a
+  triangle is inside is found with each coordinate scaled to the cell's
+  extent in it, and a triangle is too flat to keep only when it is flat to
+  a rounding of its points: a thin cell, as in a boundary layer, is cut as
+  a round one. Points next to each other in a ring, on edges with a node in
+  common, apart only by a rounding in each coordinate, as where the value
+  is a rounding off a node's, are one point, so such a value cuts the cell
+  as the node's value does.
 - A face whose nodes are above and below the value in turn, a saddle, is cut
   the same from both its cells, so the surface has no holes where the zone has
   none. Each run of nodes below the value is cut off, the nodes above joined
