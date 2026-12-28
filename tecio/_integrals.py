@@ -1048,6 +1048,29 @@ _NOT_RECTILINEAR = (
 )
 
 
+def _bent(steps: FloatArray, reference: FloatArray, rounding: FloatArray) -> bool:
+    """Return whether any of *steps* ``(n, 3)`` is not parallel to *reference*.
+
+    In each plane of two coordinates, the 2x2 minor of a step and the reference
+    must be within what the roundings of those two coordinates, *rounding*
+    ``(3,)``, can make of it, so the rounding of a third coordinate excuses
+    nothing, however the grid is turned.
+    """
+    norms = np.sqrt(_dot(steps, steps)) * float(np.sqrt(reference @ reference))
+    for a, b in ((0, 1), (0, 2), (1, 2)):
+        sa, sb, ra, rb = steps[:, a], steps[:, b], reference[a], reference[b]
+        minor = np.abs(sa * rb - sb * ra)
+        bound = (
+            (np.abs(sa) + abs(ra)) * rounding[b]
+            + (np.abs(sb) + abs(rb)) * rounding[a]
+            + 2.0 * rounding[a] * rounding[b]
+            + 1e-9 * norms
+        )
+        if (minor > bound).any():
+            return True
+    return False
+
+
 def _rectilinear(
     shaped: FloatArray, over: Sequence[int], eps: FloatArray
 ) -> list[FloatArray]:
@@ -1058,8 +1081,10 @@ def _rectilinear(
     along its axis to ``1e-9`` of its own length, and the spacing agree to ``1e-9``
     of the axis's length, plus 4 roundings of the coordinates as stored, *eps*
     ``(3,)`` each, each coordinate allowed only the roundings that project onto
-    it. A step shorter than 100 times the roundings, along it or across
-    it, cannot give a direction, and the grid is refused.
+    it, and each step parallel to the longest in every plane of two coordinates
+    to what their own roundings allow. A step shorter than 100 times the
+    roundings, along it or across it, cannot give a direction, and the grid is
+    refused.
 
     Raises:
         ValueError: If the grid is not rectilinear along *over*, or too fine for its
@@ -1097,9 +1122,11 @@ def _rectilinear(
         )
         along = np.moveaxis(steps @ unit, axis, 0)
         along = along.reshape(along.shape[0], -1)
-        if (np.abs(across) > allowed).any() or (
-            np.abs(along - along[:, :1]) > geometric + projected
-        ).any():
+        if (
+            (np.abs(across) > allowed).any()
+            or _bent(rows, rows[np.argmax(lengths)], rounding)
+            or (np.abs(along - along[:, :1]) > geometric + projected).any()
+        ):
             raise ValueError(_NOT_RECTILINEAR)
         units.append(unit)
         angles.append(uncertain / lengths.min())

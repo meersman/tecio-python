@@ -1174,3 +1174,44 @@ class TestEdgeCasesFifth:
         )
         ds.set_grid("x", "y", "z")
         assert ds.integrate("f", zones=0, method="simpson") == pytest.approx(4.0)
+
+
+class TestEdgeCasesSixth:
+    @pytest.mark.parametrize("permutation", list(itertools.permutations(range(3))))
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize("wide", [False, True])
+    def test_simpson_oblique_ridge(
+        self, permutation: tuple[int, ...], reverse: bool, wide: bool
+    ) -> None:
+        """An oblique ridge is refused, whatever the rounding of Y."""
+        i, j = np.indices((3, 3), dtype=np.float32)
+        x, y, z = i + j, 8192 + i - 2 * j, i + j
+        x[1, :] += 2**-10
+        z[1, :] -= 2**-10
+        coords = [x, y, z]
+        if wide:
+            coords = [x.astype(np.float64), y, z.astype(np.float64)]
+        names = ["x", "y", "z"]
+        data = {names[permutation[a]]: coords[a] for a in range(3)}
+        data |= {k: np.ones((3, 3)) for k in "uvw"}
+        ds = Dataset()
+        ds.create_ordered_zone(data=data)
+        ds.set_grid("x", "y", "z")
+        if reverse:
+            ds = ds.isel(i=slice(None, None, -1))
+        assert ds.flux(["u", "v", "w"], zones=0) == pytest.approx(0.0, abs=1e-9)
+        with pytest.raises(ValueError, match="rectilinear"):
+            ds.flux(["u", "v", "w"], zones=0, method="simpson")
+
+    @pytest.mark.parametrize("wide", [False, True])
+    def test_simpson_oblique_flat(self, wide: bool) -> None:
+        """The same oblique plane without the ridge is still integrated."""
+        i, j = np.indices((3, 3), dtype=np.float32)
+        x, y, z = i + j, 8192 + i - 2 * j, i + j
+        if wide:
+            x, z = x.astype(np.float64), z.astype(np.float64)
+        ds = Dataset()
+        ds.create_ordered_zone(data={"x": x, "y": y, "z": z, "f": np.ones((3, 3))})
+        ds.set_grid("x", "y", "z")
+        area = np.linalg.norm(np.cross([1, 1, 1], [1, -2, 1])) * 4
+        assert ds.integrate("f", zones=0, method="simpson") == pytest.approx(area)
