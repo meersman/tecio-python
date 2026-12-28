@@ -699,3 +699,171 @@ class TestSimpson:
         ds.zones[0]["c"] = ds.zones[0]["f"].as_cell_centered()
         with pytest.raises(ValueError, match="nodal"):
             ds.integrate("c", zones=0, method="simpson")
+
+
+# ======================================================================================
+# Edge cases
+# ======================================================================================
+
+
+def _unit_brick(raise_corner: float = 1.0) -> Dataset:
+    """Return one ordered brick, its (1, 1, 1) corner at z = *raise_corner*, and faces."""
+    g = np.array([0.0, 1.0])
+    x, y, z = np.meshgrid(g, g, g, indexing="ij")
+    z[1, 1, 1] = raise_corner
+    ds = Dataset()
+    ds.create_ordered_zone(title="brick", data={"x": x, "y": y, "z": z})
+    ds.set_grid("x", "y", "z")
+    return _with_faces(
+        ds,
+        p=lambda x, y, z: z,
+        one=lambda x, y, z: np.ones_like(x),
+        zero=lambda x, y, z: np.zeros_like(x),
+    )
+
+
+def _translating_cube() -> Dataset:
+    """Return a unit cube moving down by 1 from t = 0 to 1, and its top faces."""
+    ds = Dataset()
+    g = np.array([0.0, 1.0])
+    for time, low in ((0.0, 0.0), (1.0, -1.0)):
+        x, y, z = np.meshgrid(g, g, g + low, indexing="ij")
+        ds.create_ordered_zone(
+            title=f"cube {time}",
+            data={"x": x, "y": y, "z": z, "p": np.ones_like(x)},
+            solution_time=time,
+            strand_id=1,
+        )
+    ds.set_grid("x", "y", "z")
+    for time in (0.0, 1.0):
+        top = ds.isel(k=-1).zones[int(time)].copy(deep=True)
+        top.title = f"top {time}"
+        top.strand_id = 2
+        ds.add_zone(top)
+    return ds
+
+
+class TestEdgeCases:
+    @pytest.mark.parametrize("order", [[0, 1], [1, 0]])
+    def test_transient_toward_same_time(self, order: list[int]) -> None:
+        """Each time's surface turns into the volume of its own time."""
+        ds = _translating_cube()
+        combined = ds.force("p", zones=[2, 3], toward=order)
+        assert np.allclose(combined.zones[0]["F_z"], [1.0, 1.0])
+        for time in (0, 1):
+            alone = ds.force("p", zones=2 + time, toward=time)
+            assert alone[2] == pytest.approx(1.0)
+
+    def test_superposition_of_locations(self) -> None:
+        """A zero cell-centered shear or a unit cell-centered weight changes nothing."""
+        ds = _unit_brick(2.0)
+        faces = list(range(1, 7))
+        for zone in ds.zones[1:]:
+            zone["tau0"] = zone["zero"].as_cell_centered()
+            zone["unit"] = zone["one"].as_cell_centered()
+        pressure = ds.force("p", zones=faces, toward=0)
+        assert pressure == pytest.approx([0.0, 0.0, ds.integrate(zones=0)], abs=1e-14)
+        both = ds.force("p", zones=faces, toward=0, shear=["tau0"] * 3)
+        assert np.array_equal(both, pressure)
+        ds.set_vector("V", ["one", "zero", "p"])
+        plain = ds.flux("V", zones=faces, toward=0)
+        weighted = ds.flux("V", zones=faces, toward=0, weight="unit")
+        assert weighted == pytest.approx(plain, rel=1e-14)
+
+    @pytest.mark.parametrize("cell", [False, True])
+    def test_uniform_pressure_closed_warped(self, cell: bool) -> None:
+        ds = _unit_brick(2.0)
+        if cell:
+            for zone in ds.zones[1:]:
+                zone["one"] = zone["one"].as_cell_centered()
+        faces = list(range(1, 7))
+        assert np.allclose(ds.force("one", zones=faces, toward=0), 0.0, atol=1e-14)
+        moment = ds.moment("one", zones=faces, toward=0, origin=(0.3, -2.0, 5.0))
+        assert np.allclose(moment, 0.0, atol=1e-13)
+
+    @pytest.mark.parametrize("dimension", [2, 3])
+    def test_thin_cell_far_away(self, dimension: int) -> None:
+        """A cell 65 roundings thick at 2^20 averages a field across it exactly."""
+        far, d = 2.0**20, 2.0**-32
+        g = np.array([0.0, 1.0])
+        thickness = np.array([far, far + 65 * d])
+        axes = [g, thickness] + ([g] if dimension == 3 else [])
+        coords = np.meshgrid(*axes, indexing="ij")
+        names = "xyz"[:dimension]
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={
+                **dict(zip(names, coords, strict=True)),
+                "f": (coords[1] - far) / (65 * d),
+            }
+        )
+        ds.set_grid(*names)
+        assert ds.average("f", zones=0) == pytest.approx(0.5, rel=1e-12)
+        assert ds.integrate(zones=0) == pytest.approx(65 * d, rel=1e-12)
+
+    def test_thin_polyhedron_far_away(self) -> None:
+        far, d = 2.0**20, 2.0**-32
+        g = np.array([0.0, 1.0])
+        x, y, z = np.meshgrid(g, g, g, indexing="ij")
+        z = np.where(z > 0, far + (64 + x) * d, far)
+        ds = Dataset()
+        ds.create_ordered_zone(data={"x": x, "y": y, "z": z})
+        ds.set_grid("x", "y", "z")
+        for d_ in (ds, _as_polyhedra(ds)):
+            assert d_.integrate(zones=0) == pytest.approx(64.5 * d, rel=1e-12)
+
+    @pytest.mark.parametrize(("dtype", "h"), [(np.float32, 1e-6), (np.float64, 1e-10)])
+    def test_simpson_thin_not_rectilinear(self, dtype: type, h: float) -> None:
+        x = np.array([0.0, 0.75, 1.0])
+        heights = np.array([[0, h / 2, h], [0, h / 2, h], [0, h, 2 * h]])
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={
+                "x": np.repeat(x[:, None], 3, axis=1).astype(dtype),
+                "y": heights.astype(dtype),
+            }
+        )
+        ds.set_grid("x", "y")
+        assert ds.integrate(zones=0) == pytest.approx(1.125 * h, rel=1e-5)
+        with pytest.raises(ValueError, match="rectilinear"):
+            ds.integrate(zones=0, method="simpson")
+
+    def test_simpson_coincident_nodes(self) -> None:
+        ds = _line(np.array([0.0, 0.0, 1.0]))
+        assert ds.integrate(zones=0) == 1.0
+        with pytest.raises(ValueError, match="apart"):
+            ds.integrate(zones=0, method="simpson")
+
+    def test_shear_needs_surfaces(self) -> None:
+        ds = _box()
+        zone = ds.zones[0]
+        zone["one"] = np.ones(zone.shape)
+        zone["zero"] = np.zeros(zone.shape)
+        for call in (ds.force, ds.moment):
+            with pytest.raises(ValueError, match="one dimension less"):
+                call(zones=0, shear=["one", "zero", "zero"])
+
+    def test_station_grid_axes(self) -> None:
+        """Stations of an X-Z grid stay on X and Z."""
+        g = np.linspace(0.0, 1.0, 3)
+        x, z = np.meshgrid(g, g, indexing="ij")
+        ds = Dataset()
+        ds.create_ordered_zone(data={"x": x, "z": z, "p": np.ones_like(x)})
+        ds.set_grid(x="x", z="z")
+        line = ds.average("p", zones=0, over="j")
+        assert line.grid == ("x", "z")
+        assert line._grid_axes() == (0, 2)
+        assert np.allclose(line.force("p", zones=0), [0.0, 0.0, 1.0])
+
+    @pytest.mark.parametrize("method", ["trapezoid", "simpson"])
+    def test_single_node(self, method: str) -> None:
+        ds = _line(np.array([2.0]), f=np.array([3.0]))
+        assert ds.integrate("f", zones=0, method=method) == 0.0
+        assert np.array_equal(ds.zones[0].cell_measures(), [0.0])
+
+    def test_zones_iterator(self) -> None:
+        ds = _box()
+        assert ds.integrate(zones=iter([0])) == pytest.approx(6.0)
+        assert ds.average("f", zones=(z for z in [0])) == pytest.approx(
+            _box_linear_integral() / 6.0
+        )

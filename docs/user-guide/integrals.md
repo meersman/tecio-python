@@ -49,12 +49,16 @@ the same means of the values. On a 1-D line this is
 the two cells they bound, so the cells of a mesh fill its volume without gaps,
 warped faces and polyhedra included, and collapsed corners, as a tetrahedron
 stored as a brick, count once. Cell-centered values are multiplied by the
-cell's measure. When the values of one integral are at different locations,
-nodal ones are averaged over each cell first.
+cell's measure. When the values of one integral are at both locations, the
+nodal ones are integrated over each cell and the result multiplied by the
+cell-centered ones, so a uniform cell-centered pressure on a closed surface,
+warped or not, gives no force or moment, and adding a cell-centered term to an
+integral leaves the others as they were.
 
 Volumes are positive however the cells are numbered, left-handed included.
-Coordinates are taken from each cell's center before they are multiplied, so
-meshes far from the origin keep their precision. Cells whose values are not
+Each cell is measured from one of its own nodes before any mean is taken, so
+thin cells far from the origin keep their precision. A single node of an
+ordered zone is a cell of no measure, with integrals of 0. Cells whose values are not
 finite, as cells blanked with NaN, are left out, of the numerator and the
 denominator of an average alike.
 
@@ -63,8 +67,9 @@ is NumPy throughout. `method="simpson"` uses {func}`scipy.integrate.simpson`
 instead for nodal values of ordered zones: along each line over its arc length,
 fourth order on straight lines such as wall-normal profiles, and over planes and
 volumes when the grid is rectilinear (straight, orthogonal lines of the same
-spacing). A curved grid is refused, since its area element is only known to
-second order.
+spacing, each coordinate held to its own extent, so a thin direction is not
+judged by a long one). A curved grid is refused, since its area element is only
+known to second order, and so is a line with two consecutive nodes at one place.
 
 ## Directions of fluxes and forces
 
@@ -81,6 +86,8 @@ pitch = ds.moment("p", zones="wing", origin=(0.25, 0.0, 0.0), toward="fluid")[1]
 ```
 
 Polygon zones keep the direction of their faces, `toward=` does not take them.
+For transient zones, each surface turns into the static volumes and those at
+its own solution time.
 A mass-flux-weighted average weighs the parts of a surface the flow goes back
 through negatively, so it may lie outside the values there.
 

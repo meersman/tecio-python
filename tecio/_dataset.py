@@ -5486,9 +5486,11 @@ class Dataset:
         which is exact for a field linear in space and, along a line, is
         :func:`scipy.integrate.trapezoid` over the arc length. A cell-centered value
         is multiplied by the cell's measure, see :meth:`Zone.cell_measures
-        <tecio.Zone.cell_measures>`; when the variable and *weight* are at
-        different locations, nodal ones are averaged over each cell first. Cells
-        whose value is not finite, as cells blanked by NaN, are left out.
+        <tecio.Zone.cell_measures>`; with values at both locations, the nodal ones
+        are integrated over each cell and the result multiplied by the
+        cell-centered ones. Cells whose value is not finite, as cells blanked by
+        NaN, are left out. A single node of an ordered zone is a cell of no
+        measure: its integrals are 0.
 
         Zones at one time, static ones or transient ones of a single solution time,
         give one number. When the transient zones span several solution times, the
@@ -5509,9 +5511,11 @@ class Dataset:
                 variable or weight, and the grid variables the centroids of the
                 lines or planes.
             method: ``"trapezoid"``, or ``"simpson"`` for ordered zones and nodal
-                values: :func:`scipy.integrate.simpson` along each index direction,
-                of the values times the Jacobian of the grid from second-order
-                differences. Higher order on smooth grids; NaN values give NaN.
+                values: :func:`scipy.integrate.simpson` along each line over its
+                arc length, fourth order on straight lines, and over planes and
+                volumes of rectilinear grids only (straight, orthogonal lines of
+                the same spacing, each coordinate to its own scale). Lines with
+                consecutive nodes at one place are refused; NaN values give NaN.
 
         Returns:
             The integral, or a dataset as described.
@@ -5528,6 +5532,7 @@ class Dataset:
         """
         from ._integrals import Integrand, run, scalar_field
 
+        zones = self._zone_indices(zones)  # once: an iterator is read once
         names: tuple[str, ...] = ()
         specs = {}
         for key in (variable, weight):
@@ -5607,6 +5612,7 @@ class Dataset:
         """
         from ._integrals import Integrand, run, scalar_field, vector_field
 
+        zones = self._zone_indices(zones)  # once: an iterator is read once
         name = self._scalar_name(variable)
         specs = {name: scalar_field(name)}
         weights: tuple[str, ...] = ()
@@ -5683,6 +5689,8 @@ class Dataset:
             weight: A variable to multiply by.
             toward: The volume zones, or one, the normals turn into, as indices,
                 titles or zones; see :meth:`Zone.normals <tecio.Zone.normals>`.
+                A transient surface turns into the static volumes and those at its
+                own solution time.
             over: Index axes of ordered zones to integrate along, see
                 :meth:`integrate`.
             method: ``"trapezoid"`` or ``"simpson"``, see :meth:`integrate`.
@@ -5701,6 +5709,7 @@ class Dataset:
         """
         from ._integrals import Integrand, run, scalar_field, vector_field
 
+        zones = self._zone_indices(zones)  # once: an iterator is read once
         specs = {"\0flux": vector_field(self._vector_components(vector))}
         weights: tuple[str, ...] = ()
         if weight is not None:
@@ -5732,6 +5741,7 @@ class Dataset:
     ) -> npt.NDArray[np.float64] | Dataset:
         from ._integrals import Integrand, run, scalar_field, vector_field
 
+        zones = self._zone_indices(zones)  # once: an iterator is read once
         if pressure is None and shear is None:
             raise ValueError("Give the pressure, the shear stress, or both.")
         specs = {}
@@ -5845,8 +5855,8 @@ class Dataset:
 
         ``∫ (r - origin) × dF`` with ``dF`` the force of :meth:`force` on each part
         of the surface. Nodal values are integrated as :meth:`integrate` does,
-        exactly for a uniform pressure on flat cells; cell-centered ones act at
-        the centroid of each cell.
+        exactly for a uniform pressure, nodal or cell-centered, on any cells:
+        a cell-centered value multiplies the moment of the cell's area.
 
         Args:
             pressure: Name or 0-based index of the pressure variable.

@@ -210,6 +210,8 @@ def _loops(
     n, k = corners.shape
     # Coordinates as (3, k, n): each corner's row of each axis is contiguous
     q = np.ascontiguousarray(points[corners.T].transpose(2, 0, 1))
+    # From a corner first: a mean of coordinates far from the origin would round
+    q = q - q[:, :1]
     q -= q.mean(axis=1, keepdims=True)
     x, y, z = q
     areas = np.empty((k, 3, n))
@@ -268,6 +270,8 @@ def _bricks(points: FloatArray, corners: IntArray) -> FloatArray:
     face, first, second, shares = _BRICK_TETS
     # Coordinates as (3, 8, n): each corner's row of each axis is contiguous
     q = np.ascontiguousarray(points[corners.T].transpose(2, 0, 1))
+    # From a corner first: a mean of coordinates far from the origin would round
+    q = q - q[:, :1]
     q -= q.mean(axis=1, keepdims=True)
     x, y, z = q
     centres = q[:, _FACE_TABLE].mean(axis=2)  # (3, 6, n)
@@ -374,7 +378,15 @@ def _poly_entries(zone: Zone, points: FloatArray, codim1: bool) -> Entries:
     count = zone.num_elements
     cells, cell_nodes = _poly_pairs(zone)
     per_cell = np.maximum(np.bincount(cells, minlength=count), 1)
-    apex = _sums(cells, points[cell_nodes], count) / per_cell[:, None]
+    # Each cell and face is measured from one of its nodes: means of coordinates
+    # far from the origin would round
+    _, first_pair = np.unique(cells, return_index=True)
+    reference = np.zeros(count, dtype=np.intp)
+    reference[cells[first_pair]] = cell_nodes[first_pair]
+    apex = (
+        _sums(cells, points[cell_nodes] - points[reference[cells]], count)
+        / per_cell[:, None]
+    )
     nodes = np.asarray(conn.face_nodes, dtype=np.intp)
     polyhedra = conn.face_node_counts is not None
     sizes = (
@@ -403,19 +415,23 @@ def _poly_entries(zone: Zone, points: FloatArray, codim1: bool) -> Entries:
     b = np.concatenate([s[2] for s in sides])
     f = np.concatenate([s[3] for s in sides])
     sign = np.concatenate([np.full(len(s[0]), s[4]) for s in sides])
+    base = points[reference[owner]]
     o = apex[owner]
-    qa, qb = points[a] - o, points[b] - o
+    qa, qb = (points[a] - base) - o, (points[b] - base) - o
     if polyhedra:
+        all_nodes = np.asarray(conn.face_nodes, dtype=np.intp)
+        face_first = all_nodes[offsets[:-1]]
+        of_face = np.repeat(np.arange(conn.num_faces), sizes)
         centre = (
             _sums(
-                np.repeat(np.arange(conn.num_faces), sizes),
-                points[np.asarray(conn.face_nodes, dtype=np.intp)],
-                conn.num_faces,
+                of_face, points[all_nodes] - points[face_first[of_face]], conn.num_faces
             )
             / sizes[:, None]
         )
+        # the face center from the cell's apex
+        arm = (points[face_first[f]] - base) + centre[f] - o
         # a quarter of each tetrahedron's volume, the share of each of its corners
-        share = sign * _dot(centre[f] - o, _cross(qa, qb)) / 24.0
+        share = sign * _dot(arm, _cross(qa, qb)) / 24.0
         quarter = np.bincount(owner, weights=share, minlength=count)
         # the face center's share, over the face's nodes, per side of the face
         key = owner.astype(np.int64) * conn.num_faces + f
@@ -423,7 +439,6 @@ def _poly_entries(zone: Zone, points: FloatArray, codim1: bool) -> Entries:
         on_pair = np.bincount(inverse, weights=share, minlength=len(pair))
         pair_owner, pair_face = pair // conn.num_faces, pair % conn.num_faces
         repeat = sizes[pair_face]
-        all_nodes = np.asarray(conn.face_nodes, dtype=np.intp)
         start = np.repeat(offsets[pair_face], repeat)
         within = np.arange(repeat.sum()) - np.repeat(np.cumsum(repeat) - repeat, repeat)
         element = np.concatenate([owner, owner, np.repeat(pair_owner, repeat), cells])
@@ -482,7 +497,7 @@ def _codim1(zone: Zone, dimension: int) -> bool:
     """Return whether cells of *dimension* in *zone* have area vectors."""
     dataset = zone.dataset
     assert dataset is not None
-    return dimension == len(dataset.grid) - 1
+    return dimension >= 1 and dimension == len(dataset.grid) - 1
 
 
 def _plane(zone: Zone) -> tuple[int, ...]:
@@ -513,7 +528,11 @@ def zone_mesh(zone: Zone, points: FloatArray | None = None) -> Mesh:
     if points is None:
         points = grid_points(zone)
     if zone.zone_type is ZoneType.ORDERED:
-        return ordered_mesh(zone, points, zone.active_axes, cells=False)
+        axes = tuple(a for a in range(3) if zone._ordered_dims()[a] > 1)
+        if not axes:
+            # A single node: one cell, of no length, area or volume
+            return Mesh(points, zone.num_elements, {0}, False, lambda: iter(()))
+        return ordered_mesh(zone, points, axes, cells=False)
     conn = zone._conn
     count = zone.num_elements
     plane = _plane(zone)
@@ -663,12 +682,10 @@ def station_sums(mesh: Mesh, terms: Sequence[Term]) -> list[FloatArray]:
     for e in mesh.entries():
         for i, term in enumerate(terms):
             sums = _reduce(e, term(e))
-            if e.station is None:
-                part = sums.sum(axis=0, keepdims=True)
-            else:
-                part = _sums(e.station, sums, mesh.num_stations)
-            previous = out[i]
-            out[i] = part if previous is None else previous + part
+            total = out[i]
+            if total is None:
+                total = out[i] = np.zeros((mesh.num_stations, *sums.shape[1:]))
+            _station_add(total, e.station, sums)
     return [np.zeros(mesh.num_stations) if o is None else o for o in out]
 
 
@@ -723,6 +740,7 @@ class Setup:
     over: tuple[int, ...] | None = None
     toward: list[Zone] | None = None
     origin: FloatArray = field(default_factory=lambda: np.zeros(3))
+    surfaces: bool = False
 
 
 def _needs_vectors(integrands: Sequence[Integrand]) -> bool:
@@ -755,6 +773,21 @@ def _toward_signs(zone: Zone, volumes: list[Zone]) -> FloatArray:
     return np.where(dots < 0, -1.0, 1.0)
 
 
+def _station_add(
+    total: FloatArray, station: IntArray | None, values: FloatArray
+) -> None:
+    """Add *values* of elements to their stations in *total*, in place.
+
+    Only the stations of the elements are touched, so a part of a mesh costs its
+    own size, not that of all the stations.
+    """
+    if station is None:
+        total[0] += values.sum(axis=0)
+        return
+    touched, inverse = np.unique(station, return_inverse=True)
+    total[touched] += _sums(inverse.reshape(-1), values, len(touched))
+
+
 def evaluate(
     zone: Zone,
     integrands: Sequence[Integrand],
@@ -763,12 +796,15 @@ def evaluate(
 ) -> tuple[list[FloatArray], Stations | None]:
     """Return the sums of *integrands* over *zone* per station, and the stations.
 
-    Elements where any integrand is not finite, as cells blanked by NaN, are left
-    out of all of them.
+    Each integrand is integrated on its own: its nodal factors with the quadrature
+    of the cells, its cell-centered factors multiplying the integral of the nodal
+    part over each cell. Elements where any integrand is not finite, as cells
+    blanked by NaN, are left out of all of them.
 
     Raises:
-        ValueError: If a flux or force is asked of cells that have no area vectors,
-            or a flux over lines or planes has no single direction to face.
+        ValueError: If a flux or load is asked of cells that are not surfaces of
+            the grid, or a flux over lines or planes has no single direction to
+            face.
     """
     points = grid_points(zone)
     used = {
@@ -781,9 +817,9 @@ def evaluate(
     else:
         where = stations(zone, setup.over, cells=not nodal)
         mesh = ordered_mesh(zone, points, setup.over, cells=not nodal)
-    if _needs_vectors(integrands) and not mesh.codim1:
+    if (setup.surfaces or _needs_vectors(integrands)) and not mesh.codim1:
         raise ValueError(
-            f"Zone {zone.title!r}: fluxes and forces need cells of one dimension less "
+            f"Zone {zone.title!r}: fluxes and loads need cells of one dimension less "
             "than the grid, surfaces in a 3-D grid or curves in a 2-D one."
         )
 
@@ -808,15 +844,17 @@ def evaluate(
     if setup.toward is not None and _needs_vectors(integrands):
         toward = _toward_signs(zone, setup.toward)
     values = {n: nodal_values(n) for n in used if fields[n].nodal}
-    totals: list[FloatArray | None] = [None] * len(integrands)
+    totals = [
+        np.zeros(
+            (mesh.num_stations,)
+            if i.kind in ("scalar", "flux")
+            else (mesh.num_stations, 3)
+        )
+        for i in integrands
+    ]
     for e in mesh.entries():
         lo, hi = e.start, e.start + e.size
-        if nodal:
-            results = [
-                _reduce(e, _nodal_term(i, e, values, relative)) for i in integrands
-            ]
-        else:
-            results = _cell_terms(e, integrands, fields, values, relative, lo, hi)
+        results = [_term(i, e, fields, values, relative, lo, hi) for i in integrands]
         sign = None
         if direction is not None:
             facing = _dot(
@@ -835,26 +873,14 @@ def evaluate(
         valid = np.ones(e.size, dtype=bool)
         for r in results:
             valid &= np.isfinite(r) if r.ndim == 1 else np.isfinite(r).all(axis=1)
-        for k, r in enumerate(results):
+        for total, r in zip(totals, results, strict=True):
             r = np.where(valid if r.ndim == 1 else valid[:, None], r, 0.0)
-            if e.station is None:
-                part = r.sum(axis=0, keepdims=True)
-            else:
-                part = _sums(e.station, r, mesh.num_stations)
-            previous = totals[k]
-            totals[k] = part if previous is None else previous + part
-    out = []
-    for k, i in enumerate(integrands):
-        total = totals[k]
-        if total is None:  # a zone of no cells
-            width = () if i.kind in ("scalar", "flux") else (3,)
-            total = np.zeros((mesh.num_stations, *width))
-        out.append(total)
-    return out, where
+            _station_add(total, e.station, r)
+    return totals, where
 
 
 def _scalar(
-    e: Entries, names: tuple[str, ...], values: dict[str, FloatArray]
+    e: Entries, names: Sequence[str], values: dict[str, FloatArray]
 ) -> FloatArray:
     """Return the product of the nodal fields *names* at the entries."""
     g = np.ones(len(e.node))
@@ -863,85 +889,60 @@ def _scalar(
     return g
 
 
-def _nodal_term(
+def _term(
     i: Integrand,
     e: Entries,
-    values: dict[str, FloatArray],
-    relative: FloatArray | None,
-) -> FloatArray:
-    """Return the integrand at each entry of *e*, weighted, for nodal fields."""
-    g = _scalar(e, i.scalars, values)
-    if i.kind == "scalar":
-        return e.weight * g
-    if i.kind == "flux":
-        return _dot(e.area, values[i.vec][e.node]) * g
-    if i.kind == "area":
-        return e.area * g[:, None]
-    if i.kind == "vector":
-        return e.weight[:, None] * values[i.vec][e.node] * g[:, None]
-    assert relative is not None
-    if i.kind == "area_moment":
-        return _cross(relative[e.node], e.area * g[:, None])
-    return _cross(
-        relative[e.node], e.weight[:, None] * values[i.vec][e.node] * g[:, None]
-    )
-
-
-def _cell_terms(
-    e: Entries,
-    integrands: Sequence[Integrand],
     fields: dict[str, Field],
     values: dict[str, FloatArray],
     relative: FloatArray | None,
     lo: int,
     hi: int,
-) -> list[FloatArray]:
-    """Return the integrands over the elements of *e*, every field at the elements.
+) -> FloatArray:
+    """Return integrand *i* over each element of *e*.
 
-    Nodal fields are taken as their mean over each element.
+    The nodal factors are integrated over the element by its quadrature, and the
+    result multiplied by the cell-centered factors: exact for any cell-centered
+    value constant over the cell, as a uniform pressure on a warped face.
     """
-    measure = _reduce(e, e.weight)
-    element = {n: _per(_reduce(e, _weighted(e, v)), measure) for n, v in values.items()}
-    for n, f in fields.items():
-        if not f.nodal:
-            element[n] = f.values[lo:hi]
-    area = centroid = None
-    if _needs_vectors(integrands):
-        area = _reduce(e, e.area)
-    if relative is not None:
-        centroid = _per(_reduce(e, e.weight[:, None] * relative[e.node]), measure)
-    results = []
-    for i in integrands:
-        g = np.ones(e.size)
-        for n in i.scalars:
-            g = g * element[n]
-        if i.kind == "scalar":
-            results.append(g * measure)
-        elif i.kind == "flux":
-            assert area is not None
-            results.append(g * _dot(element[i.vec], area))
-        elif i.kind == "area":
-            assert area is not None
-            results.append(g[:, None] * area)
-        elif i.kind == "vector":
-            results.append(g[:, None] * element[i.vec] * measure[:, None])
-        elif i.kind == "area_moment":
-            assert area is not None and centroid is not None
-            results.append(_cross(centroid, g[:, None] * area))
+    nodal = [n for n in i.scalars if fields[n].nodal]
+    factor = np.ones(e.size)
+    for n in i.scalars:
+        if not fields[n].nodal:
+            factor = factor * fields[n].values[lo:hi]
+    g = _scalar(e, nodal, values)
+    cell_vector = None
+    if i.vector is not None and not fields[i.vector].nodal:
+        cell_vector = fields[i.vector].values[lo:hi]
+    if i.kind == "scalar":
+        out = _reduce(e, e.weight * g)
+    elif i.kind == "flux":
+        if cell_vector is None:
+            out = _reduce(e, _dot(e.area, values[i.vec][e.node]) * g)
         else:
-            assert centroid is not None
-            results.append(
-                _cross(centroid, g[:, None] * element[i.vec] * measure[:, None])
+            out = _dot(_reduce(e, e.area * g[:, None]), cell_vector)
+    elif i.kind == "area":
+        out = _reduce(e, e.area * g[:, None])
+    elif i.kind == "vector":
+        if cell_vector is None:
+            out = _reduce(e, e.weight[:, None] * values[i.vec][e.node] * g[:, None])
+        else:
+            out = _reduce(e, e.weight * g)[:, None] * cell_vector
+    else:
+        assert relative is not None
+        if i.kind == "area_moment":
+            out = _reduce(e, _cross(relative[e.node], e.area * g[:, None]))
+        elif cell_vector is None:
+            out = _reduce(
+                e,
+                _cross(
+                    relative[e.node],
+                    e.weight[:, None] * values[i.vec][e.node] * g[:, None],
+                ),
             )
-    return results
-
-
-def _weighted(e: Entries, values: FloatArray) -> FloatArray:
-    return (
-        e.weight * values[e.node]
-        if values.ndim == 1
-        else e.weight[:, None] * values[e.node]
-    )
+        else:
+            arm = _reduce(e, (e.weight * g)[:, None] * relative[e.node])
+            out = _cross(arm, cell_vector)
+    return out * (factor if out.ndim == 1 else factor[:, None])
 
 
 def _per(total: FloatArray, measure: FloatArray) -> FloatArray:
@@ -962,29 +963,31 @@ def _arc_lengths(shaped: FloatArray, axis: int) -> FloatArray:
     return np.cumsum(np.concatenate([zero, steps], axis=axis), axis=axis)
 
 
-def _rectilinear(
-    shaped: FloatArray, over: Sequence[int], extent: float, eps: float
-) -> list[FloatArray]:
-    """Return the unit direction of each axis of *over* if the grid is rectilinear.
+def _rectilinear(shaped: FloatArray, over: Sequence[int], eps: float) -> None:
+    """Raise unless the grid is rectilinear along the index axes *over*.
 
     The lines of each axis must be straight and parallel, the axes orthogonal, and
-    the spacing along each axis the same on all its lines, within ``1e-9`` of the
-    extent of the grid, or 16 roundings *eps* of the coordinates as stored.
+    the spacing along each axis the same on all its lines. Each coordinate is
+    allowed ``1e-9`` of its own extent, or 16 roundings *eps* of its values as
+    stored, so a thin direction is held to its own scale, not the grid's.
 
     Raises:
         ValueError: If the grid is not rectilinear along *over*.
     """
-    tol = max(1e-9, 16.0 * eps) * max(extent, 1e-300)
+    flat = shaped.reshape(-1, 3)
+    rounding = 16.0 * max(eps, float(np.finfo(np.float64).eps))
+    tol = 1e-9 * np.ptp(flat, axis=0) + rounding * np.abs(flat).max(axis=0)
     units = []
     for axis in over:
-        steps = np.diff(shaped, axis=axis).reshape(-1, 3)
-        lengths = np.sqrt(_dot(steps, steps))
-        unit = steps[np.argmax(lengths)] / lengths.max()
-        across = steps - np.outer(steps @ unit, unit)
-        first = np.moveaxis(np.diff(shaped, axis=axis) @ unit, axis, 0)
-        reference = first.reshape(first.shape[0], -1)[:, :1]
+        steps = np.diff(shaped, axis=axis)
+        rows = steps.reshape(-1, 3)
+        lengths = np.sqrt(_dot(rows, rows))
+        unit = rows[np.argmax(lengths)] / lengths.max()
+        across = rows - np.outer(rows @ unit, unit)
+        along = np.moveaxis(steps @ unit, axis, 0)
+        along = along.reshape(along.shape[0], -1)
         if (np.abs(across) > tol).any() or (
-            np.abs(first.reshape(first.shape[0], -1) - reference) > tol
+            np.abs(along - along[:, :1]) > np.abs(unit) @ tol
         ).any():
             raise ValueError(
                 "method='simpson' integrates over a rectilinear grid: straight, "
@@ -998,7 +1001,21 @@ def _rectilinear(
                     "method='simpson' integrates over a rectilinear grid: straight, "
                     "orthogonal lines of the same spacing. Use method='trapezoid'."
                 )
-    return units
+
+
+def _check_apart(zone: Zone, over: Sequence[int], lengths: list[FloatArray]) -> None:
+    """Raise if consecutive nodes of a line coincide, which Simpson's rule cannot take.
+
+    Raises:
+        ValueError: If the arc length along a line does not grow at every node.
+    """
+    for axis, length in zip(over, lengths, strict=True):
+        if not (np.diff(length, axis=axis) > 0).all():
+            raise ValueError(
+                f"method='simpson' needs nodes apart along each line; zone "
+                f"{zone.title!r} has consecutive nodes at one place along "
+                f"{_axes_label([axis])}. Use method='trapezoid'."
+            )
 
 
 def evaluate_simpson(
@@ -1047,10 +1064,16 @@ def evaluate_simpson(
         else tuple(a for a in range(3) if dims[a] > 1)
     )
     where = None if setup.over is None else stations(zone, over, cells=False)
+    if not over:  # a single node: nothing to integrate over
+        return [
+            np.zeros(1) if i.kind in ("scalar", "flux") else np.zeros((1, 3))
+            for i in integrands
+        ], where
     dimension = len(over)
     codim1 = _codim1(zone, dimension)
     if dimension == 1:
         lengths = [_arc_lengths(shaped, over[0])]
+        _check_apart(zone, over, lengths)
         tangent = np.gradient(shaped, axis=over[0]).reshape(-1, 3)
         normal = None
         if codim1:
@@ -1066,11 +1089,15 @@ def evaluate_simpson(
                 where=size[:, None] > 0,
             )
     else:
-        extent = float(np.ptp(points, axis=0).max()) if len(points) else 0.0
         from ._geometry import _rounding
 
-        units = _rectilinear(shaped, over, extent, _rounding(zone))
         lengths = [_arc_lengths(shaped, a) for a in over]
+        _check_apart(zone, over, lengths)
+        _rectilinear(shaped, over, _rounding(zone))
+        units = [
+            np.take(np.diff(shaped, axis=a), 0, axis=a).reshape(-1, 3)[0] for a in over
+        ]
+        units = [u / np.linalg.norm(u) for u in units]
         normal = None
         if codim1:
             normal = np.broadcast_to(np.cross(units[0], units[1]), points.shape)
@@ -1298,7 +1325,6 @@ def run(
                 f"toward= turns cells of triangles, quadrilaterals or segments; the "
                 f"polygon zones {poly} keep the direction of their faces."
             )
-    setup = Setup(axes, volumes, np.zeros(3) if origin is None else origin)
     evaluator = evaluate_simpson if method == "simpson" else evaluate
     if surfaces and volumes is not None:
         dimension = dimensions.pop()
@@ -1312,6 +1338,17 @@ def run(
     per_zone = []
     for zone in picked:
         fields = {name: spec(zone) for name, spec in specs.items()}
+        setup = Setup(
+            axes,
+            None if volumes is None else _volumes_at(zone, volumes),
+            np.zeros(3) if origin is None else origin,
+            surfaces,
+        )
+        if setup.toward is not None and not setup.toward:
+            raise ValueError(
+                f"toward: no volume zone is static or at the solution time "
+                f"{zone.solution_time} of zone {zone.title!r}."
+            )
         sums, where = evaluator(zone, integrands, fields, setup)
         per_zone.append((zone, sums, where))
     if axes is not None:
@@ -1347,10 +1384,18 @@ def run(
             for i in range(len(integrands))
         ]
         return {k: float(v[0]) for k, v in combine(totals).items()}
+    # One pass: the static zones once, the transient ones into their time
+    static = [np.zeros_like(s) for s in per_zone[0][1]]
+    at: dict[float, list[FloatArray]] = {
+        t: [np.zeros_like(s) for s in per_zone[0][1]] for t in times
+    }
+    for zone, sums, _ in per_zone:
+        target = static if zone.strand_id == 0 else at[zone.solution_time]
+        for total, part in zip(target, sums, strict=True):
+            total += part
     columns: dict[str, list[float]] = {}
     for t in times:
-        at = [s for z, s, _ in per_zone if z.strand_id == 0 or z.solution_time == t]
-        totals = [np.sum([s[i] for s in at], axis=0) for i in range(len(integrands))]
+        totals = [a + b for a, b in zip(at[t], static, strict=True)]
         for k, v in combine(totals).items():
             columns.setdefault(k, []).append(float(v[0]))
     from ._dataset import Dataset as DatasetClass
@@ -1366,6 +1411,20 @@ def run(
     )
     out.set_grid(x=time_name)
     return out
+
+
+def _volumes_at(zone: Zone, volumes: list[Zone]) -> list[Zone]:
+    """Return the volumes of *volumes* that can orient *zone*: of its time.
+
+    Static volumes, and transient ones at the solution time of a transient zone;
+    a static zone takes all of them when none is static.
+    """
+    static = [v for v in volumes if v.strand_id == 0]
+    if zone.strand_id == 0:
+        return static or volumes
+    return static + [
+        v for v in volumes if v.strand_id != 0 and v.solution_time == zone.solution_time
+    ]
 
 
 def _station_dataset(
@@ -1420,5 +1479,5 @@ def _station_dataset(
             solution_time=zone.solution_time,
             strand_id=zone.strand_id,
         )
-    out.set_grid(*grid)
+    out.set_grid(**{"xyz"[axis]: name for name, axis in zip(grid, plane, strict=True)})
     return out
