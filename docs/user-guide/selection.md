@@ -371,6 +371,101 @@ profiles = next(ds.slice_lines(starts[:10], ends[:10])).to_dataset()
   second, either way along the line. A variable normalized in some zones and
   not in others is an error, as for `slice_line`.
 
+## Isosurfaces
+
+{meth}`~tecio.Dataset.isosurface` cuts the zones where a variable takes a
+value, as {meth}`~tecio.Dataset.slice` cuts them by a plane: by linear
+interpolation along the edges of the cells, so the variable is the value on
+it, and each other variable is interpolated:
+
+```python
+sonic = ds.isosurface("mach", 1.0, group="all")  # one surface of all the blocks
+shells = ds.isosurface("temp", [300.0, 400.0, 500.0])  # a zone per value
+isobars = ds.isosurface("pres", 1.0e5, zones=["wing"])  # lines on a surface
+sonic.write("sonic.szplt")  # only the surface: a small file
+small = ds.select(variables=["x", "y", "z", "mach", "pres"]).isosurface("mach", 1.0)
+```
+
+The surface carries every variable of the dataset; select the variables first
+to keep only some.
+
+| Zone cut | Isosurface |
+| --- | --- |
+| Ordered, each line of one index crossing the value once, all from the same side | Ordered, of the other indices |
+| Other ordered zones, FE, FEMIXED and FEPOLYHEDRON volumes | FETRIANGLE |
+| Surfaces | Contour lines: an I-ordered line, or FELINESEG when the pieces do not chain into one |
+| Lines | Points, one I-ordered zone |
+
+- Each triangle runs counterclockwise about the way the variable grows, so its
+  normal points to higher values: outward on a sphere of a growing radius. The
+  way is that of the edges the triangle's points are cut on, kept for a point
+  at a node too; a triangle whose points are all at nodes faces away from the
+  cell it is cut from. This orients the surface; a physical normal, as for a
+  flux, is the variable's gradient, interpolated to the surface as any other
+  variable. An ordered surface keeps the order of its grid, and faces the way
+  its indices do.
+- A cell is cut in a ring of points, one on each edge crossing the value. A
+  ring of three or four points is one or two triangles, a quadrilateral split
+  across its shorter diagonal, or across the other where that one lies outside
+  it. A ring of five or more, which an isosurface need not hold flat, is fanned
+  about a point added at its middle, whose values are the mean of the ring's.
+  A concave ring that does not wind once about its middle is cut into
+  triangles of its own points instead. In a concave polyhedron, where the
+  middle or a diagonal can be outside the cell, a ring is cut into triangles
+  of its points that stay inside the cell, every point of them, not just a
+  few: its projection's ears if they do, else the least area in all, a long
+  ring's ears clipped one at a time first. A ring with none, or too long to
+  search, is left out with a warning rather than leave the cell. Whether a
+  triangle is inside is found with each coordinate scaled to the cell's
+  extent in it, where the cell's faces are also cut into triangles: a thin
+  cell, as in a boundary layer, is cut as a round one. A face whose nodes are
+  off its plane, as a warped face is, does not make its cell concave, and a
+  triangle may be off that face, and that face alone, by as far as its nodes
+  are off each of its triangles. That and the rounding of each coordinate are
+  each taken along the direction a distance is measured in, so a cell unsure
+  in one coordinate, for a warped face or for being far from the origin in
+  it, is as sure as ever in the others. A triangle is too flat to keep only
+  when it is flat to a rounding of its points. Points next to each other in a
+  ring, on edges with a node in common, both a rounding from that node in
+  each coordinate (and, on an edge only a few roundings long, nearly at it
+  by their weights), as where the value is a rounding off the node's, are
+  one point, so such a value cuts the cell as the node's value does; points
+  close to each other but not at a node, as halfway along edges a few
+  roundings long, stay apart.
+- A face whose nodes are above and below the value in turn, a saddle, is cut
+  the same from both its cells, so the surface has no holes where the zone has
+  none. Each run of nodes below the value is cut off, the nodes above joined
+  across the face, on bricks and on convex faces of polyhedra and polygons
+  alike, however the nodes are numbered. A concave face or polygon is cut into
+  triangles of its nodes first, the same for both its cells, so the surface or
+  contour line bends round inside it; it is found concave, and cut, with each
+  coordinate scaled to the extent of the face's cells in it, so the same
+  however far off other cells are; a polygon by its own extent, but no
+  coordinate's taken as less than the lesser of the other two, so a polygon a
+  little off its plane is cut as the plane one. An ordered zone whose lines
+  cross the value from either side is cut cell by cell for this, unstructured.
+- Polygons and polyhedron faces are assumed planar or nearly so. A strongly
+  nonplanar polygon does not define one surface between its nodes, so its
+  contour or surface may follow any of several; where that geometry matters,
+  split such polygons into triangles before extracting.
+- A node at the value counts as above it: the surface is that just below the
+  value, its points at such nodes merged. A layer of nodes at the value is cut
+  from the cells below it: once where the cells on its other side are above,
+  and twice, two sheets facing apart, where they are below too, as along a
+  ridge at the value; zones joined with `group="all"` or `"region"` keep both
+  sheets, even where the layer is the face between two zones. Where nodes at
+  the value meet, the surface can touch itself, more than two triangles sharing
+  an edge.
+- Cells with a node where the variable is not finite, as blanked by NaN, are
+  not cut. Zones where the variable is passive are not cut.
+- A cell-centered variable is averaged to the nodes first, as
+  {meth}`~tecio.Located.as_nodal` does. A cut cell keeps the values of its
+  cell, and cell-centered values make the surface unstructured.
+- `zones=`, `group=`, `strand_id=` and `tolerance=` are as for `slice`, and
+  each surface has an auxiliary item `Isosurface` describing it. The surface
+  depends on the values, so each time is cut on its own and the surfaces of
+  transient zones do not share their grid.
+
 ## Probing points
 
 {meth}`~tecio.Dataset.probe` returns the values at points, one I-ordered zone of

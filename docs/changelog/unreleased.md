@@ -2,6 +2,14 @@
 
 ### Added
 
+- **`Dataset.isosurface`:** the surfaces where a variable takes values, as
+  FETRIANGLE zones facing the way it grows, contour lines on surfaces, and
+  ordered zones where every grid line of one index crosses the value once,
+  from the same side. Closed through saddles, cut the same however the nodes
+  are numbered, staying inside concave polygons and polyhedra, warped faces
+  or not, with memory bounded however long a ring, as far from the origin as
+  near it, NaN-blanked cells left out, cell-centered variables
+  averaged to the nodes, and the zones, groups and strands of `slice`.
 - **`tolerance=` for `Dataset.slice` and `Dataset.slice_line`:** a distance in
   each coordinate within which points of different zones also join, for zones
   whose faces meet only approximately.
@@ -18,6 +26,18 @@
 
 ### Fixed
 
+- **Ordered slices through a saddle.** An ordered zone whose lines of one
+  index each cross the plane once, but some from one side and some from the
+  other, was sliced as an ordered zone, joining crossings across faces whose
+  nodes are on both sides in turn; it is now cut cell by cell. A plane cuts
+  a face so only where the face is warped or folded across it.
+- **Slices with many regions.** `group="region"` interpolated every variable
+  over the whole slice once per region, so thousands of regions took
+  seconds; each variable is now interpolated once, and the points of joined
+  zones are sorted once for all regions.
+- **Slices far from the origin face the plane's normal.** A surface slice
+  turned each cell by its area from the origin, which cancels to rounding for
+  small cells far from it; the area is now taken from the cell's own corner.
 - **Zones join only where they meet.** With `group="all"` or `"region"`,
   points of different zones joined within 1e-9 of the extent of all the points
   cut, so a long line, a slice reaching a far zone, or a mesh far from the

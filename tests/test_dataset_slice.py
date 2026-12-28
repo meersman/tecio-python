@@ -842,6 +842,27 @@ class TestSurfaceLines:
         (zone,) = ds.slice_line((1e6, 0.5, 0.0), (1e6 + 2, 0.5, 0.0)).zones
         np.testing.assert_allclose(zone["y"], 0.5)
 
+    def test_warped_saddle(self) -> None:
+        """A warped ordered surface whose lines cross the plane from either side.
+
+        Demonstrates:
+        - Its lines each cross the plane once, but from either side: the face
+          between them is a saddle, cut as the FE zone's, in two pieces
+        """
+        x, y = np.meshgrid([0.0, 1.0], [0.0, 1.0], indexing="ij")
+        ds = Dataset()
+        ds.create_ordered_zone(
+            data={"x": x, "y": y, "z": (2.0 * x - 1.0) * (2.0 * y - 1.0)}
+        )
+        ds.set_grid("x", "y", "z")
+        (ordered,) = ds.slice(plane=(0.0, 0.0, 1.0, 0.25)).zones
+        (fe,) = ds.to_fe().slice(plane=(0.0, 0.0, 1.0, 0.25)).zones
+        assert ordered.zone_type is fe.zone_type is ZoneType.FELINESEG
+        assert ordered.num_elements == 2
+        for name in "xyz":
+            np.testing.assert_array_equal(ordered[name], fe[name])
+        np.testing.assert_array_equal(np.asarray(ordered.node_map), fe.node_map)
+
     def test_long_wall(self) -> None:
         """A wall 1e6 long is not in a plane 1e-4 above it."""
         x, y = np.meshgrid(np.linspace(0, 1e6, 5), [0.0, 1.0], indexing="ij")

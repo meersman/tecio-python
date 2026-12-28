@@ -4969,10 +4969,10 @@ class Dataset:
         so a cut has no holes where the zone has none. A volume gives a surface, a
         surface a line and a line points:
 
-        - An ordered zone whose lines of one index each cross the plane once gives
-          an ordered zone of the other indices, an IJK block cut across I a JK
-          zone. Otherwise, and for zones with cell-centered data, the slice is
-          unstructured.
+        - An ordered zone whose lines of one index each cross the plane once,
+          all from the same side, gives an ordered zone of the other indices,
+          an IJK block cut across I a JK zone. Otherwise, and for zones with
+          cell-centered data, the slice is unstructured.
         - Surfaces cut from volumes are FEQUADRILATERAL zones, a triangle with a
           repeated node, and FEPOLYGON zones when cut from polyhedra.
         - Lines are I-ordered zones when they chain into one line, FELINESEG zones
@@ -5083,6 +5083,105 @@ class Dataset:
                 cuts = [Cut(planes, label)]
         else:
             raise ValueError("Give a cut: x, y or z values, plane=, or i, j or k.")
+        return slice_dataset(self, cuts, zones, group, strand_id, tolerance=tolerance)
+
+    def isosurface(
+        self,
+        variable: str,
+        values: float | npt.ArrayLike,
+        *,
+        zones: ZoneKeys = None,
+        group: str = "zone",
+        strand_id: int | None = None,
+        tolerance: float = 0.0,
+    ) -> Dataset:
+        """Return a dataset of the surfaces where a variable takes values.
+
+        The zones are cut where *variable* crosses each of *values*, by linear
+        interpolation along the edges of the cells, as :meth:`slice` cuts by a
+        plane. A volume gives a surface, a surface lines and a line points, so
+        the zones of a 2-D grid, or surfaces named with *zones*, give contour
+        lines:
+
+        - Surfaces are FETRIANGLE zones, each triangle facing the way the
+          variable grows, by the edges its points are cut on. A cell cut in a
+          ring of five points or more is fanned about a point added at the
+          middle of the ring, its values the mean of the ring's, unless the
+          ring is concave about it: then it is cut into triangles of its own
+          points. In a concave polyhedron, the triangles are those of the
+          ring's points that stay inside the cell, to within the warp of its
+          faces; a ring with none, or too long to search, is left out, with a
+          warning.
+        - An ordered zone whose lines of one index each cross the value once,
+          all from the same side, gives an ordered zone of the other indices,
+          as a shock crossing each grid line from a body once. It keeps the
+          order of its grid, and faces the way its indices do. Otherwise, and
+          for zones with cell-centered data, the surface is unstructured.
+        - Lines are I-ordered zones when they chain into one line, FELINESEG
+          zones otherwise. Points are an I-ordered zone.
+
+        A node at the value counts as above it, so a layer of nodes at the
+        value is cut from the cells below it, twice, two sheets facing apart,
+        where both sides are below, as along a ridge. Cell-centered values of
+        *variable* are averaged to the nodes first, and cells with a node where
+        it is not finite, as blanked by NaN, are not cut. A face crossed four
+        times, its nodes above and below the value in turn, joins the nodes
+        above it across the face, the same from both of its cells and however
+        its nodes are numbered, so the surface has no holes where the zone has
+        none. A concave face of a polyhedron, or a concave polygon, is cut into
+        triangles of its nodes first, so the surface or line bends round
+        inside it. Zones where *variable* is passive are not cut.
+
+        Nodal values are interpolated, a cell keeps the value of the cell it was
+        cut from. The surface depends on the values, so the isosurfaces of each
+        time are cut on their own and do not share their grid. *zones*, *group*,
+        *strand_id* and *tolerance* are as for :meth:`slice`: without *zones*,
+        the zones whose cells have the dimension of the grid are cut.
+
+        Args:
+            variable: Name of the variable.
+            values: Value of the variable, or values for many surfaces.
+            zones: Zones to cut, 0-based indices or titles.
+            group: ``"zone"``, one surface per zone cut, with its title, time,
+                strand and auxiliary data. ``"all"``, one surface per time of
+                all the zones cut, points that coincide joined. ``"region"``,
+                as ``"all"`` with one zone per connected region.
+            strand_id: First strand of the transient surfaces. A transient
+                zone's surfaces take a new strand per value, numbered from 1 by
+                default.
+            tolerance: Distance in each coordinate within which points of
+                different zones also join, as for :meth:`slice`.
+
+        Returns:
+            A new dataset of the surfaces, with the variables, grid and metadata
+            of this one. Surfaces take the solution time of their zones and an
+            auxiliary item ``Isosurface`` describing the cut.
+
+        Raises:
+            KeyError: If there is no variable *variable*.
+            ValueError: If no value is given or a value is not finite, the grid
+                is not set, *group* is unknown, or *tolerance* is negative or
+                not finite.
+
+        Example:
+            >>> shell = ds.isosurface("mach", 1.0, group="all")
+            >>> levels = ds.isosurface("temp", [300.0, 400.0, 500.0])
+            >>> isobars = ds.isosurface("pres", 1.0e5, zones=["wall"])  # lines
+        """
+        from ._slicing import Cut, slice_dataset
+
+        if variable not in self.variable_names:
+            raise KeyError(f"No variable {variable!r} in the dataset.")
+        levels = np.atleast_1d(np.asarray(values, dtype=np.float64)).ravel()
+        if not len(levels):
+            raise ValueError("Give a value of the variable to cut at.")
+        if not np.isfinite(levels).all():
+            raise ValueError(f"Values must be finite, got {levels.tolist()}.")
+        if not tuple(self.grid):
+            raise ValueError("Set the grid first, with set_grid() or guess_grid().")
+        cuts = [
+            Cut([], f"{variable} = {v:g}", iso=(variable, float(v))) for v in levels
+        ]
         return slice_dataset(self, cuts, zones, group, strand_id, tolerance=tolerance)
 
     def slice_line(
