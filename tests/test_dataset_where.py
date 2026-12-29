@@ -7,6 +7,7 @@ doubles as a reference:
 * ``tecio.var`` criteria: comparisons with numbers and other variables, ``&``,
   ``|``, ``~``, NaN and passive variables, and the mistakes that raise.
 * ``Zone.to_fe`` and ``Dataset.to_fe``: node order, cell orientation, sharing.
+* ``Zone.to_ordered`` and ``Dataset.to_ordered``: round trips, refusals.
 * ``Zone.where`` and ``Dataset.where`` for FE, FEMIXED and 1-D ordered zones,
   and the zones that refuse.
 
@@ -303,6 +304,309 @@ class TestToFE:
             ds.zones["tri"].to_fe()
         with pytest.raises(ValueError, match="single node"):
             Zone("p", data={"x": np.zeros(1)}).to_fe()
+
+
+def _fe(
+    zone_type: str, node_map: np.ndarray, num_nodes: int, **data: np.ndarray
+) -> Zone:
+    """Return a zone of *zone_type* in a dataset of its own, ``x`` its node index."""
+    ds = Dataset()
+    return ds.create_fe_zone(
+        title="fe",
+        zone_type=zone_type,
+        node_map=node_map,
+        num_nodes=num_nodes,
+        data={"x": np.arange(float(num_nodes)), **data},
+    )
+
+
+class TestToOrdered:
+    """``to_ordered`` turns FE zones that make one structured block into ordered ones."""
+
+    @pytest.mark.parametrize("dims", [(4, 3, 2), (5, 3, 1), (6, 1, 1), (3, 1, 4)])
+    def test_round_trip(self, dims: tuple[int, int, int]) -> None:
+        """``to_fe().to_ordered()`` gives back the ordered zone.
+
+        Demonstrates:
+        - Nodal and cell-centered arrays, dimensions and metadata come back
+        - An I by 1 by K zone comes back as I by K
+        """
+        ds = _block(dims)
+        block = ds.zones[0]
+        back = ds.to_fe().to_ordered().zones[0]
+        assert back.zone_type is ZoneType.ORDERED
+        assert back.dimensions == tuple(
+            [n for n in dims if n > 1] + [1] * (3 - sum(n > 1 for n in dims))
+        )
+        for name in ("x", "y", "z", "c"):
+            np.testing.assert_array_equal(
+                np.asarray(back[name]).ravel(), np.asarray(block[name]).ravel()
+            )
+        assert back.auxdata["tag"] == "b"
+
+    def test_numbering_does_not_matter(self) -> None:
+        """Nodes and cells numbered anyhow give the same block.
+
+        Demonstrates:
+        - Only the connectivity counts: node and cell order are free
+        """
+        ds = _block((5, 4, 3))
+        fe = ds.to_fe().zones[0]
+        rng = np.random.default_rng(3)
+        nodes = rng.permutation(fe.num_nodes)
+        cells = rng.permutation(fe.num_elements)
+        renumber = np.empty_like(nodes)
+        renumber[nodes] = np.arange(nodes.size)
+        shuffled = Dataset()
+        zone = shuffled.create_fe_zone(
+            zone_type="FEBRICK",
+            node_map=renumber[np.asarray(fe.node_map)[cells]],
+            data={
+                "x": np.asarray(fe["x"])[nodes],
+                "c": np.asarray(fe["c"])[cells],
+            },
+            locations={"c": "cell"},
+        )
+        back = zone.to_ordered()
+        np.testing.assert_array_equal(back["x"], ds.zones[0]["x"])
+        np.testing.assert_array_equal(back["c"], ds.zones[0]["c"])
+
+    def test_axes_follow_the_cells(self) -> None:
+        """I, J and K are the first, second and third axes of the cells.
+
+        Demonstrates:
+        - Corners relabeled alike in every cell, I and J swapped, give the
+          block transposed
+        """
+        ds = _block((4, 3, 2))
+        fe = ds.to_fe().zones[0]
+        swapped = np.asarray(fe.node_map)[:, [0, 3, 2, 1, 4, 7, 6, 5]]
+        zone = _fe("FEBRICK", swapped, fe.num_nodes)
+        zone["x"] = np.asarray(fe["x"])
+        back = zone.to_ordered()
+        assert back.dimensions == (3, 4, 2)
+        np.testing.assert_array_equal(
+            back["x"], np.transpose(ds.zones[0]["x"], (1, 0, 2))
+        )
+
+    def test_sharing(self) -> None:
+        """Zones sharing arrays and cells share the converted ones.
+
+        Demonstrates:
+        - ``Dataset.to_ordered`` walks a shared connectivity once and keeps
+          shared arrays shared; other zones are kept
+        """
+        fe = _block((4, 3, 2)).to_fe()
+        zone = fe.zones[0]
+        fe.create_fe_zone(
+            title="t1",
+            zone_type="FEBRICK",
+            node_map=zone.node_map,
+            data={"x": zone.variables["x"]},
+            strand_id=1,
+        )
+        fe.create_fe_zone(
+            title="tri",
+            zone_type="FETRIANGLE",
+            data={"x": np.arange(3.0)},
+            node_map=[[0, 1, 2]],
+        )
+        out = fe.to_ordered()
+        assert [z.zone_type for z in out.zones] == [
+            ZoneType.ORDERED,
+            ZoneType.ORDERED,
+            ZoneType.FETRIANGLE,
+        ]
+        assert out.zones[1].variables["x"].is_shared()
+        with pytest.raises(TypeError, match="only FELINESEG"):
+            fe.zones["tri"].to_ordered()
+
+    @pytest.mark.parametrize(
+        ("case", "match"),
+        [
+            ("collapsed", "repeats a node"),
+            ("two blocks", "corner cells"),
+            ("ring", "wrap around"),
+            ("mirrored", "not oriented alike"),
+            ("unused node", "in no cell"),
+            ("twisted", "disagree"),
+        ],
+    )
+    def test_refusals(self, case: str, match: str) -> None:
+        """Cells that make no one structured block are refused, with the reason.
+
+        Demonstrates:
+        - A collapsed cell (a pole), two blocks, a block that wraps around, cells
+          oriented differently, nodes in no cell and a cell whose corners
+          disagree with its neighbors' each say why
+        """
+        # A strip of quadrilaterals two rows high, nodes (i, j) at i + 5 j
+        strip = np.array([[i, i + 1, i + 6, i + 5] for i in range(4)])
+        num_nodes = 10
+        if case == "collapsed":
+            strip[0, 3] = strip[0, 0]
+        elif case == "two blocks":
+            # a second strip sharing no corner orientation with the first
+            strip = np.r_[strip, strip + 10]
+            num_nodes = 20
+        elif case == "ring":
+            # the last cell closes back onto the first column of nodes
+            strip = np.array([
+                [i, (i + 1) % 4, (i + 1) % 4 + 4, i + 4] for i in range(4)
+            ])
+            num_nodes = 8
+        elif case == "mirrored":
+            strip[2:] = strip[2:][:, [1, 0, 3, 2]]
+        elif case == "unused node":
+            num_nodes = 11
+        elif case == "twisted":
+            # the first cell's third corner is its neighbor's, not the one between
+            strip[0, 2] = 7
+        zone = _fe("FEQUADRILATERAL", strip, num_nodes)
+        with pytest.raises(ValueError, match=match):
+            zone.to_ordered()
+
+    def test_errors_option(self) -> None:
+        """``errors="raise"`` names every zone refused, ``"keep"`` keeps them.
+
+        Demonstrates:
+        - Face-neighbor connections are left out with a warning
+        """
+        ds = Dataset()
+        strip = np.array([[i, i + 1, i + 6, i + 5] for i in range(4)])
+        ds.create_fe_zone(
+            title="good",
+            zone_type="FEQUADRILATERAL",
+            node_map=strip,
+            data={"x": np.arange(10.0)},
+            face_neighbors=[0, 1, 1],
+        )
+        bad = strip.copy()
+        bad[0, 3] = bad[0, 0]
+        for title in ("bad1", "bad2"):
+            ds.create_fe_zone(
+                title=title,
+                zone_type="FEQUADRILATERAL",
+                node_map=bad,
+                data={"x": np.arange(10.0)},
+            )
+        with (
+            pytest.raises(ValueError, match="(?s)bad1.*bad2"),
+            pytest.warns(UserWarning, match="face-neighbor"),
+        ):
+            ds.to_ordered()
+        with pytest.warns(UserWarning, match="face-neighbor"):
+            kept = ds.to_ordered(errors="keep")
+        assert [z.zone_type for z in kept.zones] == [
+            ZoneType.ORDERED,
+            ZoneType.FEQUADRILATERAL,
+            ZoneType.FEQUADRILATERAL,
+        ]
+        with pytest.raises(ValueError, match="errors must be"):
+            ds.to_ordered(errors="ignore")
+
+    @pytest.mark.parametrize("order", [["a", "b"], ["b", "a"]])
+    def test_shared_arrays_numbered_differently(self, order: list[str]) -> None:
+        """Arrays shared by zones numbered differently are permuted for each.
+
+        Demonstrates:
+        - Converting zones together gives what converting each alone does, in
+          either order, nodal and cell-centered arrays alike
+        """
+        ds = Dataset()
+        first = ds.create_fe_zone(
+            title="a",
+            zone_type="FELINESEG",
+            node_map=[[0, 1], [1, 2]],
+            data={"x": np.array([0.0, 1.0, 2.0]), "p": np.array([10.0, 20.0])},
+            locations={"p": "CELL_CENTERED"},
+        )
+        ds.create_fe_zone(
+            title="b",
+            zone_type="FELINESEG",
+            node_map=[[2, 1], [1, 0]],
+            data={"x": first.variables["x"], "p": first.variables["p"]},
+            locations={"p": "CELL_CENTERED"},
+        )
+        alone = {z.title: z.to_ordered() for z in ds.zones}
+        together = ds.to_ordered(zones=order)
+        for zone in together.zones:
+            for name in ("x", "p"):
+                np.testing.assert_array_equal(zone[name], alone[zone.title][name])
+        np.testing.assert_array_equal(alone["b"]["x"], [2.0, 1.0, 0.0])
+        np.testing.assert_array_equal(alone["b"]["p"], [10.0, 20.0])
+
+    @pytest.mark.parametrize("errors", ["raise", "keep"])
+    @pytest.mark.parametrize("order", [["three", "four"], ["four", "three"]])
+    def test_shared_node_map_other_node_count(
+        self, order: list[str], errors: str
+    ) -> None:
+        """A node map shared by zones of different node counts is checked for each.
+
+        Demonstrates:
+        - A node in no cell is refused whichever zone is converted first
+        """
+        ds = Dataset()
+        three = ds.create_fe_zone(
+            title="three",
+            zone_type="FELINESEG",
+            node_map=[[0, 1], [1, 2]],
+            data={"x": np.arange(3.0)},
+        )
+        ds.create_fe_zone(
+            title="four",
+            zone_type="FELINESEG",
+            node_map=three.node_map,
+            num_nodes=4,
+            data={"x": np.arange(4.0)},
+        )
+        if errors == "raise":
+            with pytest.raises(ValueError, match="'four'.*in no cell"):
+                ds.to_ordered(zones=order)
+        else:
+            kept = ds.to_ordered(zones=order, errors="keep")
+            types = {z.title: z.zone_type for z in kept.zones}
+            assert types == {"three": ZoneType.ORDERED, "four": ZoneType.FELINESEG}
+            assert kept.zones["four"].num_nodes == 4
+
+    def test_refusal_is_found_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Zones sharing a node map that is refused are refused from one attempt.
+
+        Demonstrates:
+        - Each zone is named in the error
+        """
+        from tecio import _subset
+
+        calls = []
+        real = _subset.structured_block
+
+        def counted(*args: object) -> object:
+            calls.append(1)
+            return real(*args)
+
+        monkeypatch.setattr(_subset, "structured_block", counted)
+        ds = Dataset()
+        ring = [[0, 1], [1, 2], [2, 3], [3, 0]]
+        first = ds.create_fe_zone(
+            title="t0",
+            zone_type="FELINESEG",
+            node_map=ring,
+            data={"x": np.arange(4.0)},
+            locations={"x": "NODAL"},
+        )
+        for i in range(1, 5):
+            ds.create_fe_zone(
+                title=f"t{i}",
+                zone_type="FELINESEG",
+                node_map=first.node_map,
+                data={"x": np.arange(4.0)},
+                locations={"x": "NODAL"},
+            )
+        ds.share_connectivity("t0")
+        assert all(z.shared_connectivity == 0 for z in list(ds.zones)[1:])
+        with pytest.raises(ValueError, match="(?s)t0.*t4"):
+            ds.to_ordered()
+        assert len(calls) == 1
 
 
 # ======================================================================================

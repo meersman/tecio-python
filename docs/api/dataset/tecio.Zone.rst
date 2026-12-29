@@ -89,6 +89,7 @@
       ~Zone.tensor
       ~Zone.to_dict
       ~Zone.to_fe
+      ~Zone.to_ordered
       ~Zone.validate
       ~Zone.vector
       ~Zone.where

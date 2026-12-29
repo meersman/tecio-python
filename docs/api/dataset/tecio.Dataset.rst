@@ -97,6 +97,7 @@
       ~Dataset.stack_time
       ~Dataset.time_series
       ~Dataset.to_fe
+      ~Dataset.to_ordered
       ~Dataset.validate
       ~Dataset.where
       ~Dataset.write

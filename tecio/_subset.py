@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable
 from numbers import Real
 from typing import TYPE_CHECKING, Any, TypeAlias
@@ -465,3 +466,186 @@ def _ordered_node_map(dims: tuple[int, int, int], axes: list[int]) -> Any:
     num_nodes = dims[0] * dims[1] * dims[2]
     index_type = np.int32 if num_nodes <= np.iinfo(np.int32).max else np.int64
     return _node_map(node_map.astype(index_type), num_nodes)
+
+
+def fe_to_ordered(zone: Zone, memo: dict[Any, Any]) -> Zone:
+    """Return FELINESEG, FEQUADRILATERAL or FEBRICK *zone* as an ordered zone.
+
+    The cells must make one structured block: every cell oriented alike, as
+    :meth:`Zone.to_fe <tecio.Zone.to_fe>` makes them, and the block neither
+    wrapping around nor holding a node twice. Arrays permuted from the same
+    array are the same array while *memo* is shared, and zones of the same
+    connectivity are walked once.
+
+    Raises:
+        TypeError: If the zone is not one of those types.
+        ValueError: If its cells do not make one structured block.
+    """
+    dim = {ZoneType.FELINESEG: 1, ZoneType.FEQUADRILATERAL: 2, ZoneType.FEBRICK: 3}
+    if zone.zone_type not in dim:
+        raise TypeError(
+            f"Zone {zone.title!r} is {zone.zone_type.name}, only FELINESEG, "
+            "FEQUADRILATERAL and FEBRICK zones are made ordered zones."
+        )
+    from ._zone import NodeMap
+
+    conn = zone._conn
+    if not isinstance(conn, NodeMap):
+        raise ValueError(f"Zone {zone.title!r} has no connectivity yet.")
+    # The block depends on the node map, the number of nodes and the cells'
+    # dimension; the node map is kept in the entry so that its id is not reused
+    key = ("lattice", id(conn.node_map), conn.num_nodes, dim[zone.zone_type])
+    found = memo.get(key)
+    if found is None:
+        try:
+            found = structured_block(
+                np.asarray(conn.node_map), conn.num_nodes, dim[zone.zone_type]
+            )
+        except ValueError as error:
+            found = str(error)  # refused once, for every zone that shares it
+        memo[key] = (conn.node_map, found)
+    else:
+        found = found[1]
+    if isinstance(found, str):
+        raise ValueError(f"Zone {zone.title!r}: {found}")
+    cells, nodes = found
+    given = conn.given_neighbors
+    if given is not None and given.size:
+        warnings.warn(
+            f"Zone {zone.title!r}: an ordered zone holds no face-neighbor "
+            "connections, they are left out.",
+            stacklevel=3,
+        )
+    # Cells are numbered anew: references to them by number no longer hold
+    new = _detached(zone)
+    new._zone_type = ZoneType.ORDERED
+    shape = (*nodes.shape, 1, 1)
+    new._dims = (int(shape[0]), int(shape[1]), int(shape[2]))
+    new._conn = None
+    new._sizes = None
+    for var in new._vars:
+        values = var._values
+        if values is None:
+            continue
+        # Shared only where both the array and its permutation are shared
+        index = cells if var._location is ValueLocation.CELL_CENTERED else nodes
+        array_key = ("array", id(values), id(index))
+        found_array = memo.get(array_key)
+        if found_array is None:
+            out = np.asarray(values)[index]
+            carry_state(values, out)
+            memo[array_key] = (values, out)
+        else:
+            out = found_array[1]
+        var._values = out
+    return new
+
+
+def structured_block(
+    node_map: npt.NDArray[np.integer], num_nodes: int, dim: int
+) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """Return the cells and nodes of *node_map* as a structured block.
+
+    The walk follows each cell to the one whose first corner is its next
+    corner along an axis, from the one cell whose first corner is no cell's
+    next corner. It needs nothing of the coordinates, only that every cell is
+    oriented alike, and checks every corner of every cell before it returns.
+
+    Returns:
+        The cell at each ``(i, j, k)`` of the block, and the node at each grid
+        point, both with one axis per cell axis, I first.
+
+    Raises:
+        ValueError: If the cells do not make one structured block, with the
+            reason.
+    """
+    cells_count = node_map.shape[0]
+    corners = _CORNERS[dim]
+    ahead = [corners.index(tuple(int(a == b) for b in range(dim))) for a in range(dim)]
+    if cells_count == 0:
+        raise ValueError("it has no cells.")
+    ordered = np.sort(node_map, axis=1)
+    if (ordered[:, 1:] == ordered[:, :-1]).any():
+        raise ValueError(
+            "a cell repeats a node (a collapsed cell, as at a pole), which no grid "
+            "point of an ordered zone can stand for."
+        )
+    del ordered
+
+    def at_corner(corner: int) -> npt.NDArray[np.int64]:
+        """Return the cell with each node at *corner*, -1 where none has.
+
+        Raises:
+            ValueError: If a node is at *corner* of two cells.
+        """
+        column = node_map[:, corner]
+        if np.bincount(column, minlength=num_nodes).max() > 1:
+            raise ValueError(
+                "cells are not oriented alike, or make more than one block: a node "
+                f"is corner {corner} of two cells."
+            )
+        cell = np.full(num_nodes, -1, dtype=np.int64)
+        cell[column] = np.arange(cells_count)
+        return cell
+
+    first = at_corner(0)
+    is_ahead = np.zeros(num_nodes, dtype=bool)
+    for corner in ahead:
+        at_corner(corner)  # checked alike
+        is_ahead[node_map[:, corner]] = True
+    seeds = np.flatnonzero(~is_ahead[node_map[:, 0]])
+    if seeds.size != 1:
+        reason = (
+            "the cells wrap around, as an O-grid or a periodic block"
+            if seeds.size == 0
+            else "they make more than one block, or are not oriented alike"
+        )
+        raise ValueError(
+            f"its cells have {seeds.size} corner cells, not one: {reason}."
+        )
+    block = np.asarray(seeds[0], dtype=np.int64)  # no axes, one per axis walked
+    for axis in range(dim):
+        steps = [block]
+        while True:
+            step = first[node_map[steps[-1], ahead[axis]]]
+            if (step < 0).all():
+                break
+            if (step < 0).any() or len(steps) * block.size >= cells_count:
+                raise ValueError(
+                    "its cells do not make one structured block: grid lines of "
+                    "different lengths, or cells that wrap around."
+                )
+            steps.append(step)
+        block = np.stack(steps, axis=-1)
+    if (
+        block.size != cells_count
+        or (np.bincount(block.ravel(), minlength=cells_count) != 1).any()
+    ):
+        raise ValueError(
+            f"its cells do not make one structured block: {block.size} of "
+            f"{cells_count} cells lie in the block walked."
+        )
+    nodes = np.full(tuple(n + 1 for n in block.shape), -1, dtype=np.int64)
+    for corner, offset in enumerate(corners):
+        target = nodes[
+            tuple(slice(o, o + n) for o, n in zip(offset, block.shape, strict=True))
+        ]
+        given = node_map[block, corner]
+        if ((target >= 0) & (target != given)).any():
+            raise ValueError(
+                "its cells do not make one structured block: neighbors disagree on "
+                "the node at a grid point."
+            )
+        target[...] = given
+    used = np.bincount(nodes.ravel(), minlength=num_nodes)
+    if used.max() > 1:
+        raise ValueError(
+            "a node is at more than one grid point (a seam where the block meets "
+            "itself), which an ordered zone cannot share."
+        )
+    if used.size > num_nodes or used.min() == 0:
+        raise ValueError(
+            f"{int((used == 0).sum())} of its nodes are in no cell, and an ordered "
+            "zone has no place for them."
+        )
+    return block, nodes
