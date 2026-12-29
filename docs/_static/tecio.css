@@ -14,32 +14,26 @@ html[data-theme="dark"] figure.tecio-diagram img {
     color-scheme: dark;
 }
 
-/* Compact landing-page navigation without an extra Sphinx extension. */
-.tecio-home-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
-    gap: 1rem;
+/* Cards of the front page */
+.front-cards {
     margin: 1.5rem 0 2rem;
 }
-.tecio-home-grid .tecio-home-card {
-    padding: 1rem 1.1rem !important;
-    border: 1px solid var(--pst-color-border);
-    border-radius: 0.35rem;
-    background: var(--pst-color-surface);
-    display: flex;
-    flex-direction: column;
+.front-cards .sd-card {
+    text-align: center;
 }
-.tecio-home-card > p:first-child {
-    margin: 0 0 0.5rem;
-    font-weight: 600;
+.front-cards .front-icon {
+    color: var(--pst-color-primary);
+    font-size: 2.2rem;
+}
+.front-cards .sd-card-header {
+    background: none;
+    border: none;
     font-size: 1.15rem;
 }
-.tecio-home-card > p:last-child {
-    margin-bottom: 0;
-}
-.tecio-home-card:focus-within,
-.tecio-home-card:hover {
-    border-color: var(--pst-color-primary);
+.front-cards .sd-card-footer {
+    background: none;
+    border: none;
+    padding-bottom: 1rem;
 }
 
 /* Project identity: the compact mark in the sidebar, the detailed mark

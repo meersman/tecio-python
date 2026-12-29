@@ -17,27 +17,90 @@
       without an active Tecplot license.
 ```
 
-```{eval-rst}
-.. container:: tecio-home-grid
+:::::{grid} 1 2 2 2
+:gutter: 3
+:class-container: front-cards
 
-   .. container:: tecio-home-card
+::::{grid-item-card} {fas}`rocket`
+:class-title: front-icon
 
-      :doc:`Getting started <quickstart>`
+**Getting started**
 
-      Install tecio and create, read, or write your first dataset.
+Install tecio, then create, read, and write your first dataset.
 
-   .. container:: tecio-home-card
+:::{card-footer}
+```{button-ref} user-guide/quickstart
+:ref-type: doc
+:click-parent:
+:color: primary
+:outline:
+:expand:
 
-      :doc:`User guide <user-guide/index>`
-
-      Learn the data model and common scientific workflows.
-
-   .. container:: tecio-home-card
-
-      :doc:`API reference <api/index>`
-
-      Find classes, functions, methods, and console scripts.
+To the quickstart
 ```
+:::
+::::
+
+::::{grid-item-card} {fas}`book-open`
+:class-title: front-icon
+
+**User guide**
+
+The data model and the common workflows of scientific computing and CFD.
+
+:::{card-footer}
+```{button-ref} user-guide/index
+:ref-type: doc
+:click-parent:
+:color: primary
+:outline:
+:expand:
+
+To the user guide
+```
+:::
+::::
+
+::::{grid-item-card} {fas}`code`
+:class-title: front-icon
+
+**API reference**
+
+Every public class, function, and method, with its signature and return type.
+
+:::{card-footer}
+```{button-ref} api/index
+:ref-type: doc
+:click-parent:
+:color: primary
+:outline:
+:expand:
+
+To the API reference
+```
+:::
+::::
+
+::::{grid-item-card} {fas}`terminal`
+:class-title: front-icon
+
+**Command line interface**
+
+Convert, inspect, extract, and modify Tecplot files from the shell.
+
+:::{card-footer}
+```{button-ref} api/cli
+:ref-type: doc
+:click-parent:
+:color: primary
+:outline:
+:expand:
+
+To the commands
+```
+:::
+::::
+:::::
 
 ## Key features
 
@@ -70,15 +133,12 @@ ds.write("flow_speed.szplt")
 
 The {class}`~tecio.Dataset` interface keeps the mesh topology, fields, and
 metadata together. For direct, file-oriented access, use {func}`tecio.open`.
-Both interfaces are introduced in the {doc}`quickstart`.
+Both interfaces are introduced in the {doc}`user-guide/quickstart`.
 
 ```{toctree}
 :hidden:
 :maxdepth: 2
-:caption: Getting started
 
-installation
-quickstart
 user-guide/index
 ```
 

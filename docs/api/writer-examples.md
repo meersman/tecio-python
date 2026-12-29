@@ -1,6 +1,6 @@
 # File-oriented examples
 
-These examples show complete workflows using the file writers and low-level C wrappers. For a first example, see {doc}`../quickstart`.
+These examples show complete workflows using the file writers and low-level C wrappers. For a first example, see {doc}`../user-guide/quickstart`.
 
 (qs-examples)=
 ## Writing ordered zones

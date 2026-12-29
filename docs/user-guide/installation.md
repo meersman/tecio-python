@@ -22,7 +22,7 @@ and makes them available on your shell's `PATH`.
 pipx install tecio-python
 ```
 
-See {doc}`api/cli` for the available commands.
+See {doc}`../api/cli` for the available commands.
 
 (dependencies)=
 ## Dependencies
@@ -114,7 +114,7 @@ On success, `LIBRARY_PATH` is the loaded library's path and
 `LIBRARY_LOAD_ERROR` is `None`. A TecIO library from Tecplot 360
 EX 2024 R1 or later is recommended for FEMIXED support. Missing
 library symbols affect only the corresponding operations; see
-{doc}`api/libtecio` for details.
+{doc}`../api/libtecio` for details.
 
 ## Install from source
 

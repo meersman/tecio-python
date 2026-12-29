@@ -7,7 +7,7 @@
 The console scripts provide standalone commands for common Tecplot file
 operations. All commands accept `--help` for their arguments and usage.
 
-See {doc}`../installation` to install the tools with pip or pipx.
+See {doc}`../user-guide/installation` to install the tools with pip or pipx.
 
 ## Inspection and metadata
 
