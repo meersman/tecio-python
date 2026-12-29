@@ -1491,36 +1491,134 @@ class TestOneFaceValue:
         del ds
 
 
+def _l_shape(lift: float = 0.0) -> tuple[Dataset, Zone]:
+    """An L-shaped polygon, centroid outside it, and two triangles in its notch.
+
+    *lift* raises the notch's far corner (4, 4) out of the plane: every cell stays
+    planar, and the two edges the triangles share with the L fold.
+    """
+    points = np.array(
+        [
+            [0, 0, 0],
+            [4, 0, 0],
+            [4, 1, 0],
+            [1, 1, 0],
+            [1, 4, 0],
+            [0, 4, 0],
+            [4, 4, lift],
+        ],
+        dtype=float,
+    )
+    # (first node, second node, left cell, right cell), counterclockwise
+    edges = np.array([
+        [0, 1, 0, -1],
+        [1, 2, 0, -1],
+        [2, 3, 0, 1],
+        [3, 4, 0, 2],
+        [4, 5, 0, -1],
+        [5, 0, 0, -1],
+        [2, 6, 1, -1],
+        [6, 3, 1, 2],
+        [6, 4, 2, -1],
+    ])
+    ds = Dataset()
+    data = _xyz(points) if lift else {"x": points[:, 0], "y": points[:, 1]}
+    zone = ds.create_poly_zone(
+        title="L",
+        zone_type="FEPOLYGON",
+        data=data,
+        face_nodes=edges[:, :2].ravel(),
+        face_left_elements=edges[:, 2],
+        face_right_elements=edges[:, 3],
+    )
+    if lift:
+        ds.set_grid(x="x", y="y", z="z")
+    else:
+        ds.set_grid(x="x", y="y")
+    return ds, zone
+
+
 class TestConcavePolygon:
     def test_l_shape(self) -> None:
-        """An L-shaped polygon, centroid outside it, and two triangles in its notch."""
-        points = np.array(
-            [[0, 0], [4, 0], [4, 1], [1, 1], [1, 4], [0, 4], [4, 4]], dtype=float
-        )
-        # (first node, second node, left cell, right cell), counterclockwise
-        edges = np.array([
-            [0, 1, 0, -1],
-            [1, 2, 0, -1],
-            [2, 3, 0, 1],
-            [3, 4, 0, 2],
-            [4, 5, 0, -1],
-            [5, 0, 0, -1],
-            [2, 6, 1, -1],
-            [6, 3, 1, 2],
-            [6, 4, 2, -1],
-        ])
-        ds = Dataset()
-        zone = ds.create_poly_zone(
-            title="L",
-            zone_type="FEPOLYGON",
-            data={"x": points[:, 0], "y": points[:, 1]},
-            face_nodes=edges[:, :2].ravel(),
-            face_left_elements=edges[:, 2],
-            face_right_elements=edges[:, 3],
-        )
-        ds.set_grid(x="x", y="y")
+        _ds, zone = _l_shape()
         c = _centroids(zone)
         np.testing.assert_allclose(c[:, 0], [19 / 14, 3, 2])
         for method in ("least-squares", "green-gauss-corrected"):
             grad = _flat(zone.gradient(c[:, 0], method=method))
             np.testing.assert_allclose(grad, [[1.0, 0.0]] * 3, atol=1e-13)
+
+    @pytest.mark.parametrize("lift", [1.0, 3.0])
+    @pytest.mark.parametrize("corrected", [False, True])
+    def test_folded_l_shape_one_face_value(self, lift: float, corrected: bool) -> None:
+        """Folded concave edges: the L and a triangle agree on their shared edge."""
+        _ds, zone = _l_shape(lift)
+        value, _, other = _face_values(zone, _centroids(zone)[:, 0], corrected)
+        inner = other >= 0
+        np.testing.assert_allclose(value[inner], value[other[inner]], atol=1e-13)
+
+
+def _fanned(p: np.ndarray, faces: list) -> tuple[float, np.ndarray]:
+    """Volume and centroid of a cell from its faces, fanned about their node means.
+
+    An independent reference: signed tetrahedra from a point far from the cell.
+    """
+    o = np.array([10.0, -7.0, 3.0])
+    volume, moment = 0.0, np.zeros(3)
+    for face in faces:
+        q = p[face]
+        m = q.mean(axis=0)
+        for k in range(len(face)):
+            a, b = q[k], q[(k + 1) % len(face)]
+            v = np.dot(m - o, np.cross(a - o, b - o)) / 6
+            volume += v
+            moment += v * (o + m + a + b) / 4
+    return volume, moment / volume
+
+
+class TestIndependentCentroids:
+    """Centroids against a reference computed apart from the implementation."""
+
+    @pytest.mark.parametrize("twist", [0.375, 0.75])
+    @pytest.mark.parametrize("height", [1.0, 3.0])
+    def test_twisted_l_prism(self, twist: float, height: float) -> None:
+        """A warped face whose pieces cancel in volume, not in first moment."""
+        from tecio._gradients import centroids
+
+        base = np.array([[0, 0], [2, 0], [2, 1], [1, 1], [1, 2], [0, 2]], dtype=float)
+        p = np.r_[
+            np.column_stack([base, np.zeros(6)]),
+            np.column_stack([base, np.full(6, height)]),
+        ]
+        # The re-entrant face x = 1 twisted about the cell's node mean, which
+        # lies on it
+        p[4, 0] += twist
+        p[10, 0] -= twist
+        faces = [[5, 4, 3, 2, 1, 0], [6, 7, 8, 9, 10, 11]]
+        faces += [[k, (k + 1) % 6, (k + 1) % 6 + 6, k + 6] for k in range(6)]
+        ds = Dataset()
+        zone = ds.create_poly_zone(
+            title="L",
+            zone_type="FEPOLYHEDRON",
+            data=_xyz(p),
+            face_node_counts=np.array([len(f) for f in faces]),
+            face_nodes=np.concatenate(faces),
+            face_left_elements=np.zeros(len(faces), dtype=int),
+            face_right_elements=np.full(len(faces), -1),
+        )
+        ds.set_grid(x="x", y="y", z="z")
+        volume, centroid = _fanned(p, faces)
+        found, geometry = centroids(zone)
+        np.testing.assert_allclose(geometry.measure, [volume], rtol=1e-14)
+        np.testing.assert_allclose(found[0], centroid, atol=1e-14)
+
+    @pytest.mark.parametrize("kind", ["ORDERED", "FEBRICK", "FEPOLYHEDRON"])
+    def test_jittered_bricks(self, kind: str) -> None:
+        """Warped bricks: every centroid as the fans of its faces give it."""
+        p = _grid(jitter=0.4)
+        _ds, zone = _volume(kind, p)
+        flat = p.reshape(-1, 3)
+        expected = np.array([
+            _fanned(flat, [list(cell[list(f)]) for f in BRICK_FACES])[1]
+            for cell in _hexes(p.shape[:3])
+        ])
+        np.testing.assert_allclose(_centroids(zone), expected, atol=1e-13)

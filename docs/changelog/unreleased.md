@@ -21,7 +21,7 @@
   for linear fields at nodes and cell centroids, and `"green-gauss"` from face
   values, the gradient of a cell-centered finite-volume solver, plain or
   `"green-gauss-corrected"` for skewness and warped faces, exact for linear
-  fields on any cells. Surfaces and
+  fields on volume cells of any shape and on planar surfaces. Surfaces and
   curves give the tangential gradient. Fits are solved by SVD, exact on cells
   stretched a million to one; a point whose neighbors miss a direction is NaN,
   with a warning. `Dataset.gradient` replaces a result only with

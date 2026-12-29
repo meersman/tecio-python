@@ -40,9 +40,13 @@ Methods:
         point between the centroids to the face's centroid with the least-squares
         gradients of the two cells, interpolated alike, and a warped face summed
         over its triangles with that gradient, ``Σ_t [∇φ_f · (x_t − x_f)] A_t``:
-        exact for a linear field on any cells, tetrahedra, skewed cells and
-        warped faces included. On a surface the cell across a shared edge is
-        unfolded about it into the cell's plane for the correction.
+        exact for a linear field on volume cells of any shape, tetrahedra,
+        skewed cells and warped faces included, and on planar surfaces, where
+        every cell has neighbors along each direction. On a surface the cell
+        across a shared edge is unfolded about it into the cell's plane for the
+        correction, each cell's gradient taken in its own plane, so the two
+        agree on the edge; on a curved surface a linear field of space is not
+        linear along the surface, and the result has discretization error.
 
 Solving
     Every fit is solved by the singular value decomposition of its weighted design
@@ -1102,7 +1106,7 @@ def _assemble(
             part = slice(start, min(start + step, total))
             held = sides.cell[part]
             into = part if faces else slice(0, part.stop - part.start)
-            size, middle = _side_pieces(
+            size, first = _side_pieces(
                 p[sides.loop[part]] - p[ref[held]][:, None],
                 sides.loop[part],
                 sides.sign[part],
@@ -1116,7 +1120,7 @@ def _assemble(
             )
             _add(measure, held, size)
             for d in range(3):
-                _add(moment[:, d], held, size * middle[:, d])
+                _add(moment[:, d], held, first[:, d])
         sided.append((sides, area, centre, edge, spread))
     flipped = measure < 0
     measure = np.abs(measure)
@@ -1194,8 +1198,10 @@ def _side_pieces(
             each face about its centroid, ``Σ_t A_t ⊗ (x_t − x_f)``.
 
     Returns:
-        The signed measure and the centroid of the piece of the cell from *base*
-        through each side: half a segment, a triangle, or tetrahedra.
+        The signed measure and the signed first moment of the piece of the cell
+        from *base* through each side: half a segment, a triangle, or tetrahedra.
+        The moment is not the measure times one centroid: the tetrahedra of a
+        warped face can cancel in volume and not in moment.
     """
     if dimension == 1:
         centre[:] = q[:, 0]
@@ -1203,7 +1209,8 @@ def _side_pieces(
         length = np.linalg.norm(out, axis=1, keepdims=True)
         np.divide(out, length, out=area, where=length > 0)
         area[(length == 0)[:, 0]] = 0.0
-        return np.einsum("ij,ij->i", area, out), base + 0.5 * out
+        size = np.einsum("ij,ij->i", area, out)
+        return size, size[:, None] * (base + 0.5 * out)
     if dimension == 2:
         assert unit is not None
         a, b = q[:, 0], q[:, 1]
@@ -1212,7 +1219,8 @@ def _side_pieces(
         if edge is not None:
             edge[:] = b - a
         # area · (centre - base) / 2 is the triangle's area, with the outward edge
-        return 0.5 * np.einsum("ij,ij->i", area, centre - base), (base + a + b) / 3
+        size = 0.5 * np.einsum("ij,ij->i", area, centre - base)
+        return size, size[:, None] * (base + a + b) / 3
     # A face: triangles from the mean of its distinct nodes to each edge, and the
     # tetrahedra from them to the cell's mean
     width = q.shape[1]
@@ -1247,8 +1255,7 @@ def _side_pieces(
         spread[:] = 0.0
         for t, c in triangles:
             spread += t[:, :, None] * (c - centre)[:, None, :]
-    piece = np.divide(moment, size[:, None], out=base.copy(), where=size[:, None] != 0)
-    return size, piece
+    return size, moment
 
 
 def _match(sides: list[_Sides]) -> IntArray:
@@ -1317,6 +1324,10 @@ class _Faces:
             their centroids meets the face.
         to_face: ``(s, d)`` from the cell's centroid to the face's.
         skew: ``(s, d)`` from the point at *t* to the face's centroid.
+        skew_across: ``(s, d)`` that offset in the frame of the cell across: the
+            same for volume cells, for surface cells turned with the edge's
+            normal into the other cell's plane, so each cell's gradient meets it
+            in its own plane.
         unknown: The cells with a face that needs a fit that is not resolved.
     """
 
@@ -1325,6 +1336,7 @@ class _Faces:
     t: Array
     to_face: Array
     skew: Array
+    skew_across: Array
     unknown: npt.NDArray[np.bool_]
 
 
@@ -1362,6 +1374,7 @@ def _faces(
     theirs = np.where(inner, mine[behind], 0.0)
     near, far = np.abs(mine), np.abs(theirs)
     t = np.divide(near, near + far, out=np.full(near.size, 0.5), where=near + far > 0)
+    skew_across: Array | None = None
     if space.intrinsic == 1:
         # Faces are points: the line between the centroids, unfolded, meets them
         skew = np.zeros_like(to_face)
@@ -1380,6 +1393,11 @@ def _faces(
             (t * theirs - (1 - t) * mine)[:, None] * unit
         )
         skew = -point
+        # Turned into the plane of the cell across: along the edge it stays, and
+        # this cell's outward normal becomes the inward normal of the other
+        lengthwise = np.einsum("ij,ij->i", skew, edge)
+        crosswise = np.einsum("ij,ij->i", skew, unit)
+        skew_across = lengthwise[:, None] * edge - crosswise[:, None] * unit[behind]
     else:
         skew = to_face - t[:, None] * to_next
     d = space.space
@@ -1390,7 +1408,11 @@ def _faces(
         missing |= inner & ~(resolved[cell] & resolved[across])
     unknown = np.zeros(geometry.measure.size, dtype=bool)
     unknown[cell[missing]] = True
-    return _Faces(inner, across, t, to_face[:, :d], skew[:, :d], unknown)
+    if skew_across is None:
+        skew_across = skew
+    return _Faces(
+        inner, across, t, to_face[:, :d], skew[:, :d], skew_across[:, :d], unknown
+    )
 
 
 def _face_terms(
@@ -1422,7 +1444,9 @@ def _face_terms(
     face_gradient = gradient[cell]
     if corrected:
         mixed = (1 - t)[:, None] * gradient[cell] + t[:, None] * gradient[across]
-        jump += np.einsum("ij,ij->i", mixed, faces.skew)
+        # Each cell's gradient against the offset in its own frame
+        jump += (1 - t) * np.einsum("ij,ij->i", gradient[cell], faces.skew)
+        jump += t * np.einsum("ij,ij->i", gradient[across], faces.skew_across)
         face_gradient = np.where(inner[:, None], mixed, face_gradient)
     # Face values as differences from the cell's value: the area vectors of a
     # cell close only to rounding, which would leak a large constant
