@@ -228,6 +228,15 @@ def _surface(kind: str, p: np.ndarray) -> tuple[Dataset, Zone]:
         zone = ds.create_poly_zone(
             title=kind, zone_type=kind, data=_xyz(flat), **_polygons(quads)
         )
+    elif kind == "FEMIXED":
+        half = len(quads) // 2
+        tris = np.concatenate([quads[:half, [0, 1, 2]], quads[:half, [0, 2, 3]]])
+        zone = ds.create_femixed_zone(
+            title=kind,
+            cell_shapes=["TRIANGLE", "QUADRILATERAL"],
+            node_maps=[tris, quads[half:]],
+            data=_xyz(flat),
+        )
     else:
         raise AssertionError(kind)
     ds.set_grid(x="x", y="y", z="z")
@@ -252,7 +261,7 @@ def _flat(vector: Vector | Tensor) -> np.ndarray:
 
 VOLUMES = ["ORDERED", "FEBRICK", "FETETRAHEDRON", "degenerate", "prisms", "pyramids"]
 VOLUMES += ["FEMIXED", "FEPOLYHEDRON"]
-SURFACES = ["ORDERED", "FEQUADRILATERAL", "FETRIANGLE", "FEPOLYGON"]
+SURFACES = ["ORDERED", "FEQUADRILATERAL", "FETRIANGLE", "FEPOLYGON", "FEMIXED"]
 
 
 # --------------------------------------------------------------------------------------
@@ -383,7 +392,7 @@ class TestLinear:
     @pytest.mark.parametrize(
         ("method", "cell"),
         [("element", False), ("least-squares", False), ("least-squares", True)]
-        + [("green-gauss", True)],
+        + [("green-gauss", True), ("green-gauss-corrected", True)],
     )
     def test_tilted_surface_is_tangential(
         self, kind: str, method: str, cell: bool
@@ -392,7 +401,7 @@ class TestLinear:
         normal = np.array([1.0, 2.0, 2.0]) / 3
         e1 = np.array([2.0, -1.0, 0.0]) / np.sqrt(5)
         e2 = np.cross(normal, e1)
-        flat = _grid(dims=2, jitter=0.0 if method == "green-gauss" else 0.4)
+        flat = _grid(dims=2, jitter=0.0 if method.startswith("green") else 0.4)
         p = flat[..., :1] * e1 + flat[..., 1:2] * e2 + 5.0
         _, zone = _surface(kind, p)
         if cell:
@@ -403,7 +412,7 @@ class TestLinear:
             count = zone.num_nodes
         tangential = G - (G @ normal) * normal
         grad = _flat(zone.gradient("f", method=method))
-        if kind == "FETRIANGLE" and method == "green-gauss":
+        if kind in ("FETRIANGLE", "FEMIXED") and method == "green-gauss":
             # Triangles are not rectilinear: inexact, but in the plane
             np.testing.assert_allclose(_dot(grad, normal), 0.0, atol=1e-12)
             return
@@ -748,9 +757,10 @@ class TestProperties:
             data=_xyz(np.r_[np.zeros((1, 3)), np.eye(3)]),
         )
         ds.set_grid(x="x", y="y", z="z")
-        with pytest.warns(UserWarning, match="fewer directions"):
-            grad = zone.gradient(np.array([1.0]), method="least-squares")
-        assert np.isnan(_flat(grad)).all()
+        for method in ("least-squares", "green-gauss", "green-gauss-corrected"):
+            with pytest.warns(UserWarning, match="fewer directions"):
+                grad = zone.gradient(np.array([1.0]), method=method)
+            assert np.isnan(_flat(grad)).all()
         nodal = _flat(zone.gradient(np.array([0.0, 1.0, 2.0, 3.0])))
         np.testing.assert_allclose(nodal, np.broadcast_to([1.0, 2.0, 3.0], (4, 3)))
 
@@ -786,10 +796,11 @@ class TestErrors:
         with pytest.raises(ValueError, match="least-squares"):
             zone.gradient(values, method="differences")
         # One layer of cells: no neighbor across it, NaN rather than a zero there
-        with pytest.warns(UserWarning, match="4 cells"):
-            grad = zone.gradient(values)
-        assert grad["X"].shape == zone.cell_shape
-        assert np.isnan(_flat(grad)).all()
+        for method in ("auto", "green-gauss", "green-gauss-corrected"):
+            with pytest.warns(UserWarning, match="4 cells"):
+                grad = zone.gradient(values, method=method)
+            assert grad["X"].shape == zone.cell_shape
+            assert np.isnan(_flat(grad)).all()
 
 
 # --------------------------------------------------------------------------------------
@@ -1167,13 +1178,20 @@ class TestDatasetNames:
         np.testing.assert_allclose(ds.zones[0]["grad_p_X"], G[0])
 
     def test_grid_never_replaced(self) -> None:
-        ds = self._dataset()
-        ds.set_vector("grad_p", ["x", "y", "z"])
-        x = np.asarray(ds.zones[0]["x"]).copy()
+        ds = Dataset()
+        p = _grid(n=4)
+        zone = ds.create_ordered_zone(
+            title="g",
+            data={"CoordX": p[..., 0], "CoordY": p[..., 1], "CoordZ": p[..., 2]},
+        )
+        ds.set_grid(x="CoordX", y="CoordY", z="CoordZ")
+        zone["p"] = _dot(p, G)
+        ds.set_vector("grad_p", ["CoordX", "CoordY", "CoordZ"])
+        x = np.asarray(zone["CoordX"]).copy()
         for overwrite in (False, True):
             with pytest.raises(ValueError, match="the grid"):
                 ds.gradient("p", overwrite=overwrite)
-        np.testing.assert_array_equal(ds.zones[0]["x"], x)
+        np.testing.assert_array_equal(zone["CoordX"], x)
 
     def test_component_of_another_group(self) -> None:
         ds = self._dataset()

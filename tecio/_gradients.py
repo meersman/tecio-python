@@ -261,10 +261,10 @@ def gradient(
         fitted, ok = _least_squares(
             _incidence(zone), space, geometry.ref, geometry.local, frames, flat
         )
-        out = _green_gauss(
+        out, unknown = _green_gauss(
             geometry, space, flat, fitted, ok, method == "green-gauss-corrected"
         )
-        lost = int((geometry.measure <= 0).sum())
+        lost = int(((geometry.measure <= 0) | unknown).sum())
     for v, row in zip(flat, out, strict=True):
         bad = np.isnan(v)
         if bad.any():
@@ -971,7 +971,8 @@ def _assemble(
         unit = None
         if sides.dimension == 2:
             unit = _cell_normals(sides, p, ref, mean, count)
-            normal = unit
+            # Sections are disjoint: each fills the normals of its own cells
+            normal = unit if normal is None else normal + unit
         total = len(sides.cell)
         step = max(1, _CHUNK // 4)
         # Kept for the faces, else one chunk's worth reused
@@ -1174,14 +1175,17 @@ def _green_gauss(
     fitted: list[list[Array]],
     resolved: npt.NDArray[np.bool_],
     corrected: bool,
-) -> list[list[Array]]:
+) -> tuple[list[list[Array]], npt.NDArray[np.bool_]]:
     """Return the Green-Gauss gradient of the cell-centered *values*.
 
     *fitted* are the least-squares gradients, which extrapolate the values to the
     faces with no cell behind them and, *corrected*, move the interpolated value of
-    a face to its centroid; a cell whose fit is not *resolved* takes its own value
-    there. The sum is of the face values less the cell's, equal for faces that
-    close, so a large constant does not leak in.
+    a face to its centroid. A cell with a face that needs a fit that is not
+    *resolved* has a NaN gradient. The sum is of the face values less the cell's,
+    equal for faces that close, so a large constant does not leak in.
+
+    Returns:
+        The gradients, and the cells whose faces need a fit that is missing.
     """
     assert geometry.cell is not None and geometry.area is not None
     assert geometry.centre is not None and geometry.other is not None
@@ -1210,6 +1214,13 @@ def _green_gauss(
     # From that point to the face's centroid
     skew = (to_face - t[:, None] * to_next)[:, :d]
     to_face = to_face[:, :d]
+    # A face needs the fit of its cell at a boundary, and of both its cells to
+    # correct for skewness
+    missing = ~inner & ~resolved[cell]
+    if corrected:
+        missing |= inner & ~(resolved[cell] & resolved[across])
+    unknown = np.zeros(count, dtype=bool)
+    unknown[cell[missing]] = True
     out: list[list[Array]] = []
     for v, row in zip(values, fitted, strict=True):
         g = np.where(resolved[:, None], np.stack(row, -1), 0.0)
@@ -1232,5 +1243,6 @@ def _green_gauss(
                     where=geometry.measure > 0,
                 )
             )
+            result[-1][unknown] = np.nan
         out.append(result)
-    return out
+    return out, unknown
