@@ -2053,7 +2053,12 @@ class Zone:
         method: str = "auto",
         location: ValueLocation | str | None = None,
     ) -> Vector | Tensor:
-        """Return the gradient of a scalar or a vector in this zone.
+        """Return an estimate of the gradient of a scalar or a vector in this zone.
+
+        The gradient is reconstructed from the stored values and the grid, so it
+        is an estimate: it is not the gradient the solver that wrote the data
+        used, which had its own stencils, weights, limiters and locations, and on
+        stretched, curved cells the methods differ from each other and from it.
 
         The gradient of a scalar is a :class:`~tecio.Vector`, of a vector a
         :class:`~tecio.Tensor` with ``T[i, j]`` the derivative of component *i*

@@ -1,12 +1,19 @@
 # Gradients
 
-{meth}`Zone.gradient <tecio.Zone.gradient>` differentiates a variable or a
-vector over the cells of a zone. A scalar gives a {class}`~tecio.Vector`, a
+{meth}`Zone.gradient <tecio.Zone.gradient>` estimates the gradient of a
+variable or a vector over the cells of a zone. A scalar gives a {class}`~tecio.Vector`, a
 vector a {class}`~tecio.Tensor` with `T["XY"]` the derivative of the X
 component along y, the order of VTK and PyVista. The result is at the location
 of the values, nodal or cell-centered. {meth}`Dataset.gradient
 <tecio.Dataset.gradient>` stores it in every zone as a vector or tensor of the
-dataset, like PyVista's `compute_derivative` adds arrays to a mesh:
+dataset, like PyVista's `compute_derivative` adds arrays to a mesh.
+
+Like VTK's gradient filter behind `compute_derivative`, these are estimates
+reconstructed from the stored values and the grid. They are not the gradients
+the solver that wrote the data used: a finite-volume or finite-element solver
+has its own stencils, weights, limiters and locations, and where the cells
+resolve the field poorly, as across thin, curved boundary-layer cells, the
+methods here differ from each other and from the solver's.
 
 ```python
 ds.gradient("p")  # the vector "grad_p"
@@ -53,12 +60,16 @@ zone type, except as noted.
 | --- | --- | --- | --- |
 | `"differences"` | ORDERED zones | second-order differences along the grid lines ({func}`numpy.gradient`), with the grid metrics | yes; also a quadratic on a uniform grid |
 | `"element"` | nodal, cell | a linear fit to the corners of each cell, averaged over the cells around each node | nodal values; cell-centered values are averaged to the nodes first, which is not |
-| `"least-squares"` | nodal, cell | a linear fit about each point to its neighbors, weighted by `1/d²` | yes, also at boundaries |
+| `"least-squares"` | nodal, cell | a linear fit about each point to its neighbors, each squared residual weighted by `1/d²` (inverse-distance weighting) | yes, also at boundaries |
 | `"green-gauss"` | cell | `(1/V) Σ φ_f A_f` over the faces of each cell | only with planar faces met at their centroids by the line between neighbor centroids |
 | `"green-gauss-corrected"` | cell | as `"green-gauss"`, each face value corrected to the face's centroid, warped faces summed over their triangles | yes, on volume cells of any shape and planar surfaces |
 
 The default, `"auto"`, takes `"differences"` for ORDERED zones and, for other
 zones, `"element"` for nodal and `"least-squares"` for cell-centered values.
+Being exact for a linear field is necessary, not sufficient: it says nothing of
+how a method does on a curved field across thin, curved cells, where plain
+`"green-gauss"`, not exact for a linear field, can do better than a method that
+is.
 Cell-centered values of an ORDERED zone with fewer than two cells along a grid
 direction cannot be differenced and use `"least-squares"`.
 
