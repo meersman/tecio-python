@@ -55,7 +55,7 @@ zone type, except as noted.
 | `"element"` | nodal, cell | a linear fit to the corners of each cell, averaged over the cells around each node | nodal values; cell-centered values are averaged to the nodes first, which is not |
 | `"least-squares"` | nodal, cell | a linear fit about each point to its neighbors, weighted by `1/d²` | yes, also at boundaries |
 | `"green-gauss"` | cell | `(1/V) Σ φ_f A_f` over the faces of each cell | only with planar faces met at their centroids by the line between neighbor centroids |
-| `"green-gauss-corrected"` | cell | as `"green-gauss"`, each face value corrected to the face's centroid | yes, with planar faces |
+| `"green-gauss-corrected"` | cell | as `"green-gauss"`, each face value corrected to the face's centroid, warped faces summed over their triangles | yes |
 
 The default, `"auto"`, takes `"differences"` for ORDERED zones and, for other
 zones, `"element"` for nodal and `"least-squares"` for cell-centered values.
@@ -103,9 +103,15 @@ two cells' least-squares gradients, interpolated alike:
 φ_f = (1−t) φ_P + t φ_N + [(1−t) ∇φ_P + t ∇φ_N] · (x_f − x_i)
 ```
 
-It is exact for a linear field on any cells of planar faces, tetrahedra
-included, and equals `"green-gauss"` where the line meets the face at its
-centroid. Compare either with the solver's own gradient before relying on it:
+A warped face, whose triangles do not share one normal, is not summed exactly
+by one value at one centroid; the correction spreads the face value over the
+triangles `t` of the face with the same interpolated gradient,
+`Σ_t [∇φ_f · (x_t − x_f)] A_t`, zero for a planar face. With both, the
+method is exact for a linear field on any cells, tetrahedra, skewed cells and
+warped faces included, and equals `"green-gauss"` on rectilinear grids. On a
+surface, the cell across an edge is unfolded about the edge into the cell's
+plane for the correction, so the two cells of an edge agree on its value
+however the surface bends. Compare either with the solver's own gradient before relying on it:
 a solver uses its boundary conditions on the boundary faces, which a solution
 file seldom holds.
 

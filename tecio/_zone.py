@@ -2098,8 +2098,9 @@ class Zone:
         - ``"green-gauss-corrected"``, cell-centered values: ``"green-gauss"`` with
           each interpolated face value moved to the face's centroid with the two
           cells' least-squares gradients, interpolated alike (skewness
-          correction). Exact for a linear field on cells of planar faces,
-          tetrahedra and skewed cells included.
+          correction), and warped faces summed over their triangles with that
+          gradient. Exact for a linear field on any cells, tetrahedra, skewed
+          cells and warped faces included.
         - ``"auto"``, the default: ``"differences"`` for ORDERED zones, unless their
           cell-centered values cannot be differenced; ``"element"`` for nodal and
           ``"least-squares"`` for cell-centered values of other zones.

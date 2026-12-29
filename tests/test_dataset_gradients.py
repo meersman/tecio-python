@@ -1161,15 +1161,25 @@ class TestNonFinite:
 
 
 class TestCorrectedGreenGauss:
-    @pytest.mark.parametrize("kind", ["FETETRAHEDRON", "degenerate", "FEMIXED"])
-    def test_skewed_tetrahedra_exact(self, kind: str) -> None:
+    @pytest.mark.parametrize("kind", VOLUMES)
+    def test_skewed_and_warped_exact(self, kind: str) -> None:
+        """Jittered cells: skewed, and with warped faces but for tetrahedra."""
         _, zone = _volume(kind, _grid(jitter=0.4))
-        zone["f"] = _dot(_centroids(zone), G) + 3.0
+        zone["f"] = (_dot(_centroids(zone), G) + 3.0).reshape(zone.cell_shape)
         grad = _flat(zone.gradient("f", method="green-gauss-corrected"))
-        if kind == "FEMIXED":  # its prisms and bricks have warped faces
-            tets = slice(0, len(zone.node_maps[0]))
-            grad = grad[tets]
         np.testing.assert_allclose(grad, np.broadcast_to(G, grad.shape), atol=1e-11)
+
+    def test_planar_faces_have_no_spread(self) -> None:
+        """The warped-face term vanishes on planar faces."""
+        from tecio._geometry import positions
+        from tecio._gradients import _geometry, _space
+
+        _, zone = _volume("FEBRICK", _grid(affine=AFFINE))
+        geometry = _geometry(
+            zone, _space(zone, positions(zone, 3)), faces=True, moments=True
+        )
+        assert geometry.spread is not None
+        np.testing.assert_allclose(geometry.spread, 0.0, atol=1e-15)
 
     @pytest.mark.parametrize("kind", VOLUMES)
     def test_affine_exact(self, kind: str) -> None:
@@ -1413,3 +1423,104 @@ class TestScatteredFaces:
         a, b = centroids(zone)[1], centroids(other)[1]
         np.testing.assert_allclose(b.measure, a.measure, rtol=1e-13)
         np.testing.assert_allclose(centroids(other)[0], centroids(zone)[0], atol=1e-13)
+
+
+# --------------------------------------------------------------------------------------
+# Review, round 3
+# --------------------------------------------------------------------------------------
+
+
+def _face_values(zone: Zone, f: np.ndarray, corrected: bool) -> tuple:
+    """Return each side's reconstructed face value, warped term and side across."""
+    from tecio._geometry import positions
+    from tecio._gradients import (
+        _cell_frames,
+        _face_terms,
+        _faces,
+        _geometry,
+        _incidence,
+        _least_squares,
+        _space,
+    )
+
+    space = _space(zone, positions(zone, 3))
+    geometry = _geometry(zone, space, faces=True, moments=corrected)
+    frames = _cell_frames(zone, space, geometry)
+    fitted, ok = _least_squares(
+        _incidence(zone), space, geometry.ref, geometry.local, frames, [f]
+    )
+    faces = _faces(geometry, space, ok, corrected)
+    gradient = np.where(ok[:, None], np.stack(fitted[0], -1), 0.0)
+    jump, warped = _face_terms(geometry, faces, f, gradient, corrected)
+    assert geometry.cell is not None and geometry.other is not None
+    return f[geometry.cell] + jump, warped, geometry.other
+
+
+def _warped_sheet(kind: str) -> tuple[Dataset, Zone]:
+    """A flat 4 x 4 node sheet with one inner node lifted: warped quadrilaterals."""
+    i, j = np.indices((4, 4), dtype=float)
+    z = np.zeros_like(i)
+    z[1, 1] = 0.25
+    return _surface(kind, np.stack([i, j, z], -1))
+
+
+class TestOneFaceValue:
+    """Both cells of every face reconstruct one value there, before summing."""
+
+    @pytest.mark.parametrize("corrected", [False, True])
+    @pytest.mark.parametrize(
+        "make",
+        [
+            *[lambda k=k: _warped_sheet(k) for k in ("ORDERED", "FEQUADRILATERAL")],
+            lambda: _warped_sheet("FEPOLYGON"),
+            lambda: _cylinder("FETRIANGLE"),
+            lambda: _cylinder("FEMIXED"),
+            lambda: _fold("FEQUADRILATERAL")[:2],
+            *[lambda k=k: _volume(k, _grid(jitter=0.4)) for k in VOLUMES],
+        ],
+    )
+    def test_both_sides_agree(self, make: Any, corrected: bool) -> None:
+        ds, zone = make()
+        c = _centroids(zone)
+        f = _dot(np.sin(c), G) + c[:, 0] * c[:, 1]
+        value, warped, other = _face_values(zone, f, corrected)
+        inner = other >= 0
+        np.testing.assert_allclose(value[inner], value[other[inner]], atol=1e-13)
+        if warped is not None:
+            np.testing.assert_allclose(warped[inner], -warped[other[inner]], atol=1e-13)
+        del ds
+
+
+class TestConcavePolygon:
+    def test_l_shape(self) -> None:
+        """An L-shaped polygon, centroid outside it, and two triangles in its notch."""
+        points = np.array(
+            [[0, 0], [4, 0], [4, 1], [1, 1], [1, 4], [0, 4], [4, 4]], dtype=float
+        )
+        # (first node, second node, left cell, right cell), counterclockwise
+        edges = np.array([
+            [0, 1, 0, -1],
+            [1, 2, 0, -1],
+            [2, 3, 0, 1],
+            [3, 4, 0, 2],
+            [4, 5, 0, -1],
+            [5, 0, 0, -1],
+            [2, 6, 1, -1],
+            [6, 3, 1, 2],
+            [6, 4, 2, -1],
+        ])
+        ds = Dataset()
+        zone = ds.create_poly_zone(
+            title="L",
+            zone_type="FEPOLYGON",
+            data={"x": points[:, 0], "y": points[:, 1]},
+            face_nodes=edges[:, :2].ravel(),
+            face_left_elements=edges[:, 2],
+            face_right_elements=edges[:, 3],
+        )
+        ds.set_grid(x="x", y="y")
+        c = _centroids(zone)
+        np.testing.assert_allclose(c[:, 0], [19 / 14, 3, 2])
+        for method in ("least-squares", "green-gauss-corrected"):
+            grad = _flat(zone.gradient(c[:, 0], method=method))
+            np.testing.assert_allclose(grad, [[1.0, 0.0]] * 3, atol=1e-13)

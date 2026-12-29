@@ -38,8 +38,11 @@ Methods:
     ``"green-gauss-corrected"``
         As ``"green-gauss"``, with each interpolated face value corrected from the
         point between the centroids to the face's centroid with the least-squares
-        gradients of the two cells, interpolated alike: exact for a linear field
-        on cells of planar faces, tetrahedra and skewed cells included.
+        gradients of the two cells, interpolated alike, and a warped face summed
+        over its triangles with that gradient, ``Σ_t [∇φ_f · (x_t − x_f)] A_t``:
+        exact for a linear field on any cells, tetrahedra, skewed cells and
+        warped faces included. On a surface the cell across a shared edge is
+        unfolded about it into the cell's plane for the correction.
 
 Solving
     Every fit is solved by the singular value decomposition of its weighted design
@@ -254,14 +257,13 @@ def gradient(
             )
         lost = int((~ok).sum())
     else:
-        geometry = _geometry(zone, space, faces=True)
+        corrected = method == "green-gauss-corrected"
+        geometry = _geometry(zone, space, faces=True, moments=corrected)
         frames = _cell_frames(zone, space, geometry)
         fitted, ok = _least_squares(
             _incidence(zone), space, geometry.ref, geometry.local, frames, flat
         )
-        out, unknown = _green_gauss(
-            geometry, space, flat, fitted, ok, method == "green-gauss-corrected"
-        )
+        out, unknown = _green_gauss(geometry, space, flat, fitted, ok, corrected)
         lost = int(((geometry.measure <= 0) | unknown).sum())
     for v, row in zip(flat, out, strict=True):
         bad = np.isnan(v)
@@ -890,6 +892,10 @@ class Geometry:
         area: ``(s, 3)`` outward area vector of each side.
         centre: ``(s, 3)`` centroid of each side's face from its cell's reference.
         other: The side across the face, ``-1`` at a face with no cell behind it.
+        edge: ``(s, 3)`` the vector along each side's edge, for surface cells.
+        spread: ``(s, 3, 3)`` the first moment ``Σ_t A_t ⊗ (x_t − x_f)`` of the
+            triangles of each side's face about its centroid, for volume cells
+            when asked: zero for a planar face.
     """
 
     measure: Array
@@ -900,6 +906,8 @@ class Geometry:
     area: Array | None = None
     centre: Array | None = None
     other: IntArray | None = None
+    edge: Array | None = None
+    spread: Array | None = None
 
 
 def _sides(zone: Zone) -> list[_Sides]:
@@ -990,12 +998,19 @@ def _poly_sides(zone: Zone, conn: Any) -> _Sides:
     )
 
 
-def _geometry(zone: Zone, space: _Space, *, faces: bool = False) -> Geometry:
-    """Return the measure and centroid of each cell, and with *faces* its sides."""
+def _geometry(
+    zone: Zone, space: _Space, *, faces: bool = False, moments: bool = False
+) -> Geometry:
+    """Return the measure and centroid of each cell, and with *faces* its sides.
+
+    With *moments* too, the first moments of the faces of volume cells.
+    """
     p = space.p
     ref, mean = _means(zone, p)
     listed = _sides(zone)
-    geometry = _assemble(listed, p, ref, mean, zone.num_elements, faces=faces)
+    geometry = _assemble(
+        listed, p, ref, mean, zone.num_elements, faces=faces, moments=moments
+    )
     if faces:
         geometry.other = _match(listed)
     return geometry
@@ -1057,12 +1072,13 @@ def _assemble(
     count: int,
     *,
     faces: bool = False,
+    moments: bool = False,
 ) -> Geometry:
     """Return the measure and centroid of *count* cells from their sides."""
     measure = np.zeros(count)
     moment = np.zeros((count, 3))
     normal: Array | None = None
-    sided: list[tuple[_Sides, Array, Array]] = []
+    sided: list[tuple[_Sides, Array, Array, Array | None, Array | None]] = []
     for sides in listed:
         unit = None
         if sides.dimension == 2:
@@ -1075,6 +1091,12 @@ def _assemble(
         kept = total if faces else min(total, step)
         area = np.empty((kept, 3))
         centre = np.empty((kept, 3))
+        edge = np.empty((kept, 3)) if faces and sides.dimension == 2 else None
+        spread = (
+            np.empty((kept, 3, 3))
+            if faces and moments and sides.dimension == 3
+            else None
+        )
         # Sides at a time, which bounds the temporary memory
         for start in range(0, total, step):
             part = slice(start, min(start + step, total))
@@ -1089,11 +1111,13 @@ def _assemble(
                 None if unit is None else unit[held],
                 area[into],
                 centre[into],
+                None if edge is None else edge[into],
+                None if spread is None else spread[into],
             )
             _add(measure, held, size)
             for d in range(3):
                 _add(moment[:, d], held, size * middle[:, d])
-        sided.append((sides, area, centre))
+        sided.append((sides, area, centre, edge, spread))
     flipped = measure < 0
     measure = np.abs(measure)
     local = np.divide(
@@ -1105,14 +1129,21 @@ def _assemble(
     if not faces:
         return Geometry(measure, ref, local, normal)
     cell = (
-        np.concatenate([s.cell for s, _, _ in sided])
-        if sided
-        else np.zeros(0, np.int64)
+        np.concatenate([s[0].cell for s in sided]) if sided else np.zeros(0, np.int64)
     )
-    area = np.concatenate([a for _, a, _ in sided]) if sided else np.zeros((0, 3))
-    centre = np.concatenate([c for _, _, c in sided]) if sided else np.zeros((0, 3))
-    area[flipped[cell]] *= -1
-    return Geometry(measure, ref, local, normal, cell, area, centre)
+    area = np.concatenate([s[1] for s in sided]) if sided else np.zeros((0, 3))
+    centre = np.concatenate([s[2] for s in sided]) if sided else np.zeros((0, 3))
+    edges = [s[3] for s in sided if s[3] is not None]
+    spreads = [s[4] for s in sided if s[4] is not None]
+    edge = np.concatenate(edges) if sided and len(edges) == len(sided) else None
+    spread = np.concatenate(spreads) if sided and len(spreads) == len(sided) else None
+    turn = flipped[cell]
+    area[turn] *= -1
+    if spread is not None:
+        spread[turn] *= -1
+    return Geometry(
+        measure, ref, local, normal, cell, area, centre, edge=edge, spread=spread
+    )
 
 
 def _cell_normals(
@@ -1144,6 +1175,8 @@ def _side_pieces(
     unit: Array | None,
     area: Array,
     centre: Array,
+    edge: Array | None = None,
+    spread: Array | None = None,
 ) -> tuple[Array, Array]:
     """Fill the outward *area* vector and *centre* of each side's face.
 
@@ -1156,6 +1189,9 @@ def _side_pieces(
         unit: The unit normal of each side's surface cell, for 2-D cells.
         area: Filled with the area vectors.
         centre: Filled with the centroids of the faces, from the reference.
+        edge: Filled, for 2-D cells, with the vector along each edge.
+        spread: Filled, for 3-D cells, with the first moment of the triangles of
+            each face about its centroid, ``Σ_t A_t ⊗ (x_t − x_f)``.
 
     Returns:
         The signed measure and the centroid of the piece of the cell from *base*
@@ -1173,6 +1209,8 @@ def _side_pieces(
         a, b = q[:, 0], q[:, 1]
         area[:] = np.cross(b - a, unit) * sign[:, None]
         centre[:] = 0.5 * (a + b)
+        if edge is not None:
+            edge[:] = b - a
         # area · (centre - base) / 2 is the triangle's area, with the outward edge
         return 0.5 * np.einsum("ij,ij->i", area, centre - base), (base + a + b) / 3
     # A face: triangles from the mean of its distinct nodes to each edge, and the
@@ -1205,6 +1243,10 @@ def _side_pieces(
         shares += share
     np.divide(weighted, shares[:, None], out=centre, where=shares[:, None] != 0)
     centre[shares == 0] = middle[shares == 0]
+    if spread is not None:
+        spread[:] = 0.0
+        for t, c in triangles:
+            spread += t[:, :, None] * (c - centre)[:, None, :]
     piece = np.divide(moment, size[:, None], out=base.copy(), where=size[:, None] != 0)
     return size, piece
 
@@ -1264,6 +1306,134 @@ def _match(sides: list[_Sides]) -> IntArray:
 # --------------------------------------------------------------------------------------
 
 
+@dataclass
+class _Faces:
+    """How the face value of each side is reconstructed from its two cells.
+
+    Attributes:
+        inner: Whether there is a cell across the side.
+        across: The cell across, the side's own cell where there is none.
+        t: The fraction of the way to the cell across at which the line between
+            their centroids meets the face.
+        to_face: ``(s, d)`` from the cell's centroid to the face's.
+        skew: ``(s, d)`` from the point at *t* to the face's centroid.
+        unknown: The cells with a face that needs a fit that is not resolved.
+    """
+
+    inner: npt.NDArray[np.bool_]
+    across: IntArray
+    t: Array
+    to_face: Array
+    skew: Array
+    unknown: npt.NDArray[np.bool_]
+
+
+def _faces(
+    geometry: Geometry,
+    space: _Space,
+    resolved: npt.NDArray[np.bool_],
+    corrected: bool,
+) -> _Faces:
+    """Return the interpolation of each side's face between its two cells.
+
+    The fraction *t* comes from the two cells' distances from the face, each along
+    its own outward normal, so both sides of a face give it one value, also on a
+    curved surface. The skewness offset is from the point at *t* on the line
+    between the centroids to the face's centroid: in space for volume cells; for
+    surface cells with the cell across unfolded about the shared edge into this
+    cell's plane, so it is alike from both sides however the surface bends.
+    """
+    assert geometry.cell is not None and geometry.area is not None
+    assert geometry.centre is not None and geometry.other is not None
+    cell, area, other = geometry.cell, geometry.area, geometry.other
+    local, ref, p = geometry.local, geometry.ref, space.p
+    inner = other >= 0
+    behind = np.where(inner, other, 0)
+    across = cell[behind]
+    to_face = geometry.centre - local[cell]  # from the cell's centroid to the face's
+    # From the cell's centroid to the one across, node difference plus offsets
+    to_next = p[ref[across]] - p[ref[cell]] + (local[across] - local[cell])
+    size = np.linalg.norm(area, axis=1)
+    unit = np.divide(
+        area, size[:, None], out=np.zeros_like(area), where=size[:, None] > 0
+    )
+    # Signed distance of each centroid from its face, inside positive
+    mine = np.einsum("ij,ij->i", to_face, unit)
+    theirs = np.where(inner, mine[behind], 0.0)
+    near, far = np.abs(mine), np.abs(theirs)
+    t = np.divide(near, near + far, out=np.full(near.size, 0.5), where=near + far > 0)
+    if space.intrinsic == 1:
+        # Faces are points: the line between the centroids, unfolded, meets them
+        skew = np.zeros_like(to_face)
+    elif space.intrinsic == 2 and geometry.edge is not None:
+        # In this cell's plane, edge e and outward normal m from the face's
+        # centroid: this centroid at (a, -s), the one across unfolded to its
+        # own (a', +s'); coplanar cells are where they are, folded ones turned
+        # about the edge, and both sides find the same point
+        length = np.linalg.norm(geometry.edge, axis=1, keepdims=True)
+        edge = np.divide(
+            geometry.edge, length, out=np.zeros_like(geometry.edge), where=length > 0
+        )
+        along = np.einsum("ij,ij->i", -to_face, edge)
+        along_next = np.einsum("ij,ij->i", to_next - to_face, edge)
+        point = ((1 - t) * along + t * along_next)[:, None] * edge + (
+            (t * theirs - (1 - t) * mine)[:, None] * unit
+        )
+        skew = -point
+    else:
+        skew = to_face - t[:, None] * to_next
+    d = space.space
+    # A face needs the fit of its cell at a boundary, and of both its cells to
+    # correct for skewness
+    missing = ~inner & ~resolved[cell]
+    if corrected:
+        missing |= inner & ~(resolved[cell] & resolved[across])
+    unknown = np.zeros(geometry.measure.size, dtype=bool)
+    unknown[cell[missing]] = True
+    return _Faces(inner, across, t, to_face[:, :d], skew[:, :d], unknown)
+
+
+def _face_terms(
+    geometry: Geometry,
+    faces: _Faces,
+    values: Array,
+    gradient: Array,
+    corrected: bool,
+) -> tuple[Array, Array | None]:
+    """Return each side's face value less its cell's, and its warped-face term.
+
+    Args:
+        geometry: The geometry with its faces.
+        faces: How the faces are interpolated.
+        values: The cell-centered values.
+        gradient: ``(n, d)`` their least-squares gradients, 0 where unresolved.
+        corrected: Whether to correct for skewness and warped faces.
+
+    Returns:
+        The jump from the cell's value to the face's, and with *corrected* on
+        volume cells ``Σ_t [∇φ_f · (x_t − x_f)] A_t``, ``(s, d)``, the face's
+        triangles' values beyond the value at its centroid: zero for a planar
+        face, alike with the sign turned from both sides.
+    """
+    assert geometry.cell is not None
+    cell, inner, across, t = geometry.cell, faces.inner, faces.across, faces.t
+    outer = np.einsum("ij,ij->i", gradient[cell], faces.to_face)
+    jump = t * (values[across] - values[cell])
+    face_gradient = gradient[cell]
+    if corrected:
+        mixed = (1 - t)[:, None] * gradient[cell] + t[:, None] * gradient[across]
+        jump += np.einsum("ij,ij->i", mixed, faces.skew)
+        face_gradient = np.where(inner[:, None], mixed, face_gradient)
+    # Face values as differences from the cell's value: the area vectors of a
+    # cell close only to rounding, which would leak a large constant
+    jump = np.where(inner, jump, outer)
+    warped = None
+    if corrected and geometry.spread is not None:
+        d = gradient.shape[1]
+        warped = np.einsum("sij,sj->si", geometry.spread[:, :d, :d], face_gradient)
+    return jump, warped
+
+
 def _green_gauss(
     geometry: Geometry,
     space: _Space,
@@ -1276,76 +1446,27 @@ def _green_gauss(
 
     *fitted* are the least-squares gradients, which extrapolate the values to the
     faces with no cell behind them and, *corrected*, move the interpolated value of
-    a face to its centroid. A cell with a face that needs a fit that is not
-    *resolved* has a NaN gradient. The sum is of the face values less the cell's,
-    equal for faces that close, so a large constant does not leak in.
+    a face to its centroid and spread it over the triangles of a warped face. A
+    cell with a face that needs a fit that is not *resolved* has a NaN gradient.
 
     Returns:
         The gradients, and the cells whose faces need a fit that is missing.
     """
     assert geometry.cell is not None and geometry.area is not None
-    assert geometry.centre is not None and geometry.other is not None
-    cell, area, centre, other = (
-        geometry.cell,
-        geometry.area,
-        geometry.centre,
-        geometry.other,
-    )
+    cell, area = geometry.cell, geometry.area
     d = space.space
     count = geometry.measure.size
-    local, ref, p = geometry.local, geometry.ref, space.p
-    inner = other >= 0
-    across = cell[np.where(inner, other, 0)]
-    to_face = centre - local[cell]  # from the cell's centroid to the face's
-    # From the cell's centroid to the one across, node difference plus offsets
-    to_next = p[ref[across]] - p[ref[cell]] + (local[across] - local[cell])
-    size = np.linalg.norm(area, axis=1)
-    unit = np.divide(
-        area, size[:, None], out=np.zeros_like(area), where=size[:, None] > 0
-    )
-    # Each cell's distance from the face, along its own outward normal: on a curved
-    # surface the two cells of an edge do not share a plane, and the distance of
-    # the one across is taken from its own side, so both sides of a face give it
-    # one value
-    near = np.abs(np.einsum("ij,ij->i", to_face, unit))
-    far = np.where(inner, near[np.where(inner, other, 0)], 0.0)
-    # The fraction of the way to the cell across at which the line meets the face
-    t = np.divide(near, near + far, out=np.full(near.size, 0.5), where=near + far > 0)
-    # From that point to the face's centroid
-    if space.intrinsic == 2 and geometry.normal is not None:
-        # The cell across unfolded about the edge into this cell's plane: the line
-        # meets the edge where the parts along it of the two centroids, mixed by
-        # t, put it; the rotation leaves that offset, along the edge, alike from
-        # both sides
-        edge = np.cross(geometry.normal[cell], unit)
-        mine = np.einsum("ij,ij->i", -to_face, edge)
-        theirs = np.einsum("ij,ij->i", to_next - to_face, edge)
-        skew = (-((1 - t) * mine + t * theirs))[:, None] * edge
-    else:
-        skew = to_face - t[:, None] * to_next
-    skew = skew[:, :d]
-    to_face = to_face[:, :d]
-    # A face needs the fit of its cell at a boundary, and of both its cells to
-    # correct for skewness
-    missing = ~inner & ~resolved[cell]
-    if corrected:
-        missing |= inner & ~(resolved[cell] & resolved[across])
-    unknown = np.zeros(count, dtype=bool)
-    unknown[cell[missing]] = True
+    faces = _faces(geometry, space, resolved, corrected)
     out: list[list[Array]] = []
     for v, row in zip(values, fitted, strict=True):
         g = np.where(resolved[:, None], np.stack(row, -1), 0.0)
-        outer = np.einsum("ij,ij->i", g[cell], to_face)
-        jump = t * (v[across] - v[cell])
-        if corrected:
-            mixed = (1 - t)[:, None] * g[cell] + t[:, None] * g[across]
-            jump += np.einsum("ij,ij->i", mixed, skew)
-        # Face values as differences from the cell's value: the area vectors of a
-        # cell close only to rounding, which would leak a large constant
-        jump = np.where(inner, jump, outer)
+        jump, warped = _face_terms(geometry, faces, v, g, corrected)
         result = []
         for axis in range(d):
-            total = np.bincount(cell, weights=jump * area[:, axis], minlength=count)
+            flux = jump * area[:, axis]
+            if warped is not None:
+                flux = flux + warped[:, axis]
+            total = np.bincount(cell, weights=flux, minlength=count)
             result.append(
                 np.divide(
                     total,
@@ -1354,6 +1475,6 @@ def _green_gauss(
                     where=geometry.measure > 0,
                 )
             )
-            result[-1][unknown] = np.nan
+            result[-1][faces.unknown] = np.nan
         out.append(result)
-    return out, unknown
+    return out, faces.unknown
