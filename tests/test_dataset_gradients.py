@@ -300,12 +300,13 @@ class TestGeometry:
         np.testing.assert_allclose(_centroids(zone), expected, atol=1e-14)
 
     @pytest.mark.parametrize("kind", ["FEBRICK", "FETETRAHEDRON", "FEPOLYHEDRON"])
-    def test_faces_close_and_divergence(self, kind: str) -> None:
+    @pytest.mark.parametrize("warped", [False, True])
+    def test_faces_close_and_divergence(self, kind: str, warped: bool) -> None:
         """Per cell the area vectors sum to 0 and ``sum x ⊗ S`` is ``V I``."""
         from tecio._geometry import positions
         from tecio._gradients import _geometry
 
-        _, zone = _volume(kind, _grid(affine=AFFINE))
+        _, zone = _volume(kind, _grid(affine=AFFINE, jitter=0.4 if warped else 0.0))
         geometry = _geometry(zone, positions(zone, 3), faces=True)
         assert geometry.cell is not None and geometry.area is not None
         assert geometry.centre is not None
@@ -319,6 +320,9 @@ class TestGeometry:
             geometry.centre[:, :, None] * geometry.area[:, None, :],
         )
         np.testing.assert_allclose(total, 0.0, atol=1e-15)
+        if warped:
+            # Warped faces close, but one centroid per face is no longer exact
+            return
         np.testing.assert_allclose(
             moment, geometry.measure[:, None, None] * np.eye(3), atol=1e-15
         )
@@ -529,6 +533,19 @@ class TestGreenGauss:
             _flat(grad), np.broadcast_to(G, (zone.num_elements, 3)), atol=1e-11
         )
 
+    @pytest.mark.parametrize("kind", ["ORDERED", "FEBRICK", "FEPOLYHEDRON"])
+    def test_large_constant_on_fine_cells(self, kind: str) -> None:
+        """A constant of 1e5 does not leak into the gradient of fine cells far from
+        the zone's first node: face values enter as differences from the cell's."""
+        fine = 1.0 + np.r_[0.0, np.cumsum(np.geomspace(1e-5, 1e-1, 12))]
+        axes = [np.r_[0.0, 0.5, fine], np.linspace(0.0, 1.0, 4), np.linspace(0, 1, 4)]
+        _, zone = _volume(kind, _grid(axes=axes))
+        zone["f"] = (1e5 + _dot(_centroids(zone), G)).reshape(zone.cell_shape)
+        grad = zone.gradient("f", method="green-gauss")
+        np.testing.assert_allclose(
+            _flat(grad), np.broadcast_to(G, (zone.num_elements, 3)), atol=1e-9
+        )
+
     def test_tetrahedra_match_direct_computation(self) -> None:
         """Inexact on tetrahedra, as the method is: compare with an oracle."""
         _, zone = _volume("FETETRAHEDRON", _grid(n=4, jitter=0.4, seed=3))
@@ -617,7 +634,7 @@ class TestProperties:
     def test_constant_is_zero(self, kind: str, method: str, cell: bool) -> None:
         _, zone = _volume(kind, _grid(jitter=0.4))
         count = zone.num_elements if cell else zone.num_nodes
-        grad = zone.gradient(np.full(count, 7.0), method=method)
+        grad = zone.gradient(np.full(count, 1e5), method=method)
         np.testing.assert_allclose(_flat(grad), 0.0, atol=1e-11)
 
     @pytest.mark.parametrize(("method", "cell"), ALL)
@@ -687,6 +704,41 @@ class TestProperties:
         far = np.linalg.norm(where - where[0], axis=1) > 0.6
         assert np.isfinite(grad[far]).all()
         assert np.isnan(grad).any(axis=1).sum() < len(grad) // 2
+
+    @pytest.mark.parametrize("shape", [(7, 6, 5), (1, 7, 5), (2, 6, 5), (3, 1, 6)])
+    def test_ordered_slabs_change_nothing(
+        self, shape: tuple[int, int, int], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Differences and centroids in slabs of a row equal those of one slab."""
+        import tecio._gradients as gradients
+
+        rng = np.random.default_rng(4)
+        axes = [np.cumsum(rng.uniform(0.5, 1.5, n)) for n in shape]
+        p = np.stack(np.meshgrid(*axes, indexing="ij"), -1)
+        p += 0.05 * rng.uniform(-1, 1, p.shape)
+        ds = Dataset()
+        zone = ds.create_ordered_zone(title="o", data=_xyz(p))
+        ds.set_grid(x="x", y="y", z="z")
+        nodal = rng.random(zone.shape)
+        cell = rng.random(zone.cell_shape)
+        cell_ok = all(n == 1 or n > 2 for n in shape)
+        whole = [_flat(zone.gradient(nodal)), _centroids(zone)]
+        if cell_ok:
+            whole.append(_flat(zone.gradient(cell)))
+        monkeypatch.setattr(gradients, "_CHUNK", 1)
+        sliced = [_flat(zone.gradient(nodal))]
+        sliced.append(
+            gradients._ordered_centroids(
+                zone.dimensions,
+                [np.asarray(zone[n], dtype=float).reshape(-1) for n in "xyz"],
+            )
+        )
+        if cell_ok:
+            sliced.append(_flat(zone.gradient(cell)))
+        np.testing.assert_array_equal(sliced[0], whole[0])
+        np.testing.assert_allclose(sliced[1], whole[1], rtol=1e-14, atol=1e-13)
+        if cell_ok:
+            np.testing.assert_allclose(sliced[2], whole[2], rtol=1e-12, atol=1e-12)
 
     def test_single_cell_has_no_cell_gradient(self) -> None:
         """A cell with no neighbor has no least-squares gradient: NaN."""

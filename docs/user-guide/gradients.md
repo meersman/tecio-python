@@ -53,7 +53,7 @@ zone type, except as noted.
 | `"differences"` | ORDERED zones | second-order differences along the grid lines ({func}`numpy.gradient`), with the grid metrics | yes; also a quadratic on a uniform grid |
 | `"element"` | nodal, cell | a linear fit to the corners of each cell, averaged over the cells around each node | nodal values; cell-centered values are averaged to the nodes first, which is not |
 | `"least-squares"` | nodal, cell | a linear fit about each point to its neighbors, weighted by `1/d²` | yes, also at boundaries |
-| `"green-gauss"` | cell | `(1/V) Σ φ_f A_f` over the faces of each cell | only where the line between neighbor centroids meets their face at its centroid |
+| `"green-gauss"` | cell | `(1/V) Σ φ_f A_f` over the faces of each cell | only with planar faces met at their centroids by the line between neighbor centroids |
 
 The default, `"auto"`, takes `"differences"` for ORDERED zones and, for other
 zones, `"element"` for nodal and `"least-squares"` for cell-centered values.
@@ -83,10 +83,11 @@ area vector, summed and divided by the cell's volume. The value on a face
 between two cells is interpolated between their centroids, weighted by their
 distances from the face along its normal; on a face with no cell behind it,
 the cell's value is extrapolated to the face with its least-squares gradient.
-On rectilinear grids, uniform or stretched, it is exact for a linear field. On
-tetrahedra and skewed cells, the line between two centroids misses the face's
-centroid and the gradient is not exact, even for a linear field; it does not
-converge as the cells shrink, which is why solvers often correct it for
+On rectilinear grids of bricks, uniform or stretched, it is exact for a linear
+field. On tetrahedra and skewed cells, the line between two centroids misses
+the face's centroid, and a warped face is not summed exactly by one value at
+one centroid: the gradient is not exact, even for a linear field. On
+tetrahedra the error does not shrink as the cells do, which is why solvers often correct it for
 skewness or prefer least squares. Compare it with the solver's own gradient
 before relying on it: a solver uses its boundary conditions on the boundary
 faces, which a solution file seldom holds.

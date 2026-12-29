@@ -30,9 +30,10 @@ Methods:
         divided by the cell's volume. The value at a face between two cells is
         interpolated between their centroids, by their distances from the face along
         its normal; at a face with no cell behind it, it is extrapolated from the
-        cell with its least-squares gradient. Exact for a linear field where the line
-        between the centroids of every two neighbors meets their face at its
-        centroid, as on rectilinear grids; not on skewed or irregular cells.
+        cell with its least-squares gradient. Exact for a linear field where the
+        faces are planar and the line between the centroids of every two neighbors
+        meets their face at its centroid, as on rectilinear grids of bricks; not on
+        skewed or irregular cells, nor on warped faces.
 
 A zone of lower dimension than its grid, a surface in 3-D, gives the gradient in its
 tangent plane, with no component along the normal: the fits solve for the least-norm
@@ -151,13 +152,15 @@ def gradient(
     """
     zone._require_connectivity()
     method = resolve_method(zone, location, method)
-    coords = [c - c[0] if c.size else c for c in positions(zone, dimension)]
+    coords = positions(zone, dimension)
+    if method != "differences":  # differences need no origin, and no copy
+        coords = [c - c[0] if c.size else c for c in coords]
     flat = [v.reshape(-1).astype(np.float64, copy=False) for v in values]
     cell = location is ValueLocation.CELL_CENTERED
     if method == "differences":
         if cell:
             cells = tuple(max(n - 1, 1) for n in zone.dimensions)
-            centers = _geometry(zone, coords).centroid
+            centers = _ordered_centroids(zone.dimensions, coords)
             return _ordered_gradient(
                 cells, [centers[:, d] for d in range(dimension)], flat
             )
@@ -191,37 +194,93 @@ def gradient(
 def _ordered_gradient(
     dims: tuple[int, ...], coords: list[Array], values: list[Array]
 ) -> list[list[Array]]:
-    """Return the gradients of *values* on the IJK grid *dims* of points *coords*."""
+    """Return the gradients of *values* on the IJK grid *dims* of points *coords*.
+
+    The grid is taken in slabs across its first axis of more than one point, with
+    a point more on each side, which bounds the memory and gives the differences of
+    the whole grid.
+    """
     axes = [axis for axis, n in enumerate(dims) if n > 1]
-    if not axes:
-        zeros = np.zeros(math.prod(dims))
-        return [[zeros.copy() for _ in coords] for _ in values]
-
-    def along(array: Array) -> list[Array]:
-        block = array.reshape(dims)
-        return [
-            np.asarray(
-                np.gradient(block, axis=a, edge_order=2 if dims[a] > 2 else 1)
-            ).reshape(-1)
-            for a in axes
-        ]
-
-    jac = [along(c) for c in coords]  # jac[d][a]
-    dvals = [along(v) for v in values]  # dvals[m][a]
     count = math.prod(dims)
+    if not axes:
+        zeros = np.zeros(count)
+        return [[zeros.copy() for _ in coords] for _ in values]
+    lead = axes[0]
+    rows = dims[lead]
+    plane = count // rows  # contiguous: the axes before *lead* have one point
+    step = max(1, _CHUNK // (4 * plane))
     out = [[np.empty(count) for _ in coords] for _ in values]
-    for start in range(0, count, _CHUNK):
-        part = slice(start, min(start + _CHUNK, count))
-        j = np.stack(
-            [np.stack([row[a][part] for a in range(len(axes))], -1) for row in jac], 1
-        )
+    for lo in range(0, rows, step):
+        hi = min(lo + step, rows)
+        # A point more on each side, three at least for the second-order ends
+        first, last = max(lo - 1, 0), min(hi + 1, rows)
+        if last - first < 3:
+            first, last = max(0, min(first, last - 3)), min(rows, max(last, first + 3))
+        sub = list(dims)
+        sub[lead] = last - first
+        take = slice(first * plane, last * plane)
+        keep = slice((lo - first) * plane, (hi - first) * plane)
+
+        def along(
+            array: Array, sub: list[int] = sub, take: slice = take, keep: slice = keep
+        ) -> list[Array]:
+            block = array[take].reshape(sub)
+            return [
+                np.asarray(
+                    np.gradient(block, axis=a, edge_order=2 if dims[a] > 2 else 1)
+                ).reshape(-1)[keep]
+                for a in axes
+            ]
+
+        jac = [along(c) for c in coords]  # jac[d][a]
         # j: (n, d, a); the gradient of f is J (JᵀJ)⁺ df
+        j = np.stack([np.stack(row, -1) for row in jac], 1)
         coef = j @ _pinv_symmetric(np.swapaxes(j, 1, 2) @ j)
-        for m, row in enumerate(dvals):
-            df = np.stack([row[a][part] for a in range(len(axes))], -1)
+        part = slice(lo * plane, hi * plane)
+        for m, v in enumerate(values):
+            df = np.stack(along(v), -1)
             g = np.einsum("nda,na->nd", coef, df)
             for d in range(len(coords)):
                 out[m][d][part] = g[:, d]
+    return out
+
+
+def _ordered_centroids(dims: tuple[int, ...], coords: list[Array]) -> Array:
+    """Return the centroids of the cells of an ORDERED zone, ``(n, 3)``, in slabs."""
+    from ._convert import _ordered_block
+    from ._integrals import _ORDERED_ORDER
+
+    cells = tuple(max(n - 1, 1) for n in dims)
+    count = math.prod(cells)
+    p = np.zeros((math.prod(dims), 3))
+    axes = [axis for axis, n in enumerate(dims) if n > 1]
+    if not axes:
+        for d, c in enumerate(coords[:3]):
+            p[:, d] = c
+        return p
+    lead = axes[0]
+    rows = cells[lead]
+    node_plane = math.prod(dims) // dims[lead]
+    cell_plane = count // rows
+    step = max(1, _CHUNK // (8 * cell_plane))
+    out = np.empty((count, 3))
+    order = _ORDERED_ORDER[len(axes)]
+    for lo in range(0, rows, step):
+        hi = min(lo + step, rows)
+        sub = list(dims)
+        sub[lead] = hi - lo + 1
+        nodes = slice(lo * node_plane, (hi + 1) * node_plane)
+        q = np.zeros((nodes.stop - nodes.start, 3))
+        for d, c in enumerate(coords[:3]):
+            q[:, d] = c[nodes]
+        _, corners = _ordered_block((sub[0], sub[1], sub[2]))
+        listed = [corners[i] for i in order]
+        size = listed[0].size
+        mean = np.mean([q[c] for c in listed], axis=0)
+        sides = [_corner_sides(0, listed)]
+        out[lo * cell_plane : hi * cell_plane] = _assemble(
+            sides, q, mean, size, faces=False
+        ).centroid
     return out
 
 
@@ -460,32 +519,32 @@ def _sides(zone: Zone) -> list[_Sides]:
         listed = [(first, [corners[i] for i in _CLASSIC[zone.zone_type]])]
     else:
         return [_poly_sides(zone, conn)]
-    out: list[_Sides] = []
-    for first, corners in listed:
-        width = len(corners)
-        count = corners[0].size
-        table = _FACES_BY_WIDTH[width]
-        span = max(len(face) for face in table)
-        cells = np.arange(first, first + count, dtype=np.int64)
-        loops = np.empty((len(table) * count, span), dtype=np.int64)
-        for f, face in enumerate(table):
-            rows = slice(f * count, (f + 1) * count)
-            for k in range(span):
-                loops[rows, k] = corners[face[min(k, len(face) - 1)]]
-        dimension = _DIMENSION_OF_WIDTH[width]
-        # A face collapsed to fewer nodes than a face has (the top of a tetrahedron
-        # given as a brick) is no face
-        real = (~_repeated(loops)).sum(axis=1) >= dimension
-        out.append(
-            _Sides(
-                cell=np.tile(cells, len(table))[real],
-                loop=loops[real],
-                sign=np.ones(int(real.sum())),
-                face=np.full(int(real.sum()), -1, dtype=np.int64),
-                dimension=dimension,
-            )
-        )
-    return out
+    return [_corner_sides(first, corners) for first, corners in listed]
+
+
+def _corner_sides(first: int, corners: list[IntArray]) -> _Sides:
+    """Return the sides of cells given as a brick, loop or segment of *corners*."""
+    width = len(corners)
+    count = corners[0].size
+    table = _FACES_BY_WIDTH[width]
+    span = max(len(face) for face in table)
+    cells = np.arange(first, first + count, dtype=np.int64)
+    loops = np.empty((len(table) * count, span), dtype=np.int64)
+    for f, face in enumerate(table):
+        rows = slice(f * count, (f + 1) * count)
+        for k in range(span):
+            loops[rows, k] = corners[face[min(k, len(face) - 1)]]
+    dimension = _DIMENSION_OF_WIDTH[width]
+    # A face collapsed to fewer nodes than a face has (the top of a tetrahedron
+    # given as a brick) is no face
+    real = (~_repeated(loops)).sum(axis=1) >= dimension
+    return _Sides(
+        cell=np.tile(cells, len(table))[real],
+        loop=loops[real],
+        sign=np.ones(int(real.sum())),
+        face=np.full(int(real.sum()), -1, dtype=np.int64),
+        dimension=dimension,
+    )
 
 
 def _repeated(loop: IntArray) -> npt.NDArray[np.bool_]:
@@ -526,27 +585,58 @@ def _poly_sides(zone: Zone, conn: Any) -> _Sides:
 
 def _geometry(zone: Zone, coords: list[Array], *, faces: bool = False) -> Geometry:
     """Return the measure and centroid of each cell, and with *faces* its sides."""
-    count = zone.num_elements
     p = np.zeros((zone.num_nodes, 3))
     for d, c in enumerate(coords[:3]):
         p[:, d] = c
-    cells, nodes = _pairs(zone)
-    pair = np.unique(cells.astype(np.int64) * max(zone.num_nodes, 1) + nodes)
-    cells, nodes = np.divmod(pair, max(zone.num_nodes, 1))
-    used = np.bincount(cells, minlength=count)
-    mean = (
-        np.column_stack([
-            np.bincount(cells, weights=p[nodes, d], minlength=count) for d in range(3)
-        ])
-        / np.maximum(used, 1)[:, None]
-    )
+    listed = _sides(zone)
+    geometry = _assemble(listed, p, _means(zone, p), zone.num_elements, faces=faces)
+    if faces:
+        geometry.other = _match(listed)
+    return geometry
+
+
+def _means(zone: Zone, p: Array) -> Array:
+    """Return the mean of the distinct nodes of each cell, ``(n, 3)``."""
+    count = zone.num_elements
+    blocks = _blocks(zone)
+    if blocks is None:
+        cells, nodes = _pairs(zone)
+        width = max(zone.num_nodes, 1)
+        cells, nodes = np.divmod(
+            np.unique(cells.astype(np.int64) * width + nodes), width
+        )
+        used = np.maximum(np.bincount(cells, minlength=count), 1)[:, None]
+        return (
+            np.column_stack([
+                np.bincount(cells, weights=p[nodes, d], minlength=count)
+                for d in range(3)
+            ])
+            / used
+        )
+    mean = np.empty((count, 3))
+    for first, corners in blocks:
+        size = corners[0].size
+        for start in range(0, size, max(1, _CHUNK // 8)):
+            stop = min(start + max(1, _CHUNK // 8), size)
+            loop = np.column_stack([c[start:stop] for c in corners])
+            keep = (~_repeated(loop)).astype(np.float64)
+            mean[first + start : first + stop] = (
+                np.einsum("ik,ikd->id", keep, p[loop]) / keep.sum(axis=1)[:, None]
+            )
+    return mean
+
+
+def _assemble(
+    listed: list[_Sides], p: Array, mean: Array, count: int, *, faces: bool
+) -> Geometry:
+    """Return the measure and centroid of *count* cells from their sides."""
     measure = np.zeros(count)
     moment = np.zeros((count, 3))
     sided: list[tuple[_Sides, Array, Array]] = []
-    for sides in _sides(zone):
+    for sides in listed:
         unit = _cell_normals(sides, p, mean, count) if sides.dimension == 2 else None
         total = len(sides.cell)
-        step = _CHUNK // 4
+        step = max(1, _CHUNK // 4)
         # Kept for the faces, else one chunk's worth reused
         kept = total if faces else min(total, step)
         area = np.empty((kept, 3))
@@ -590,16 +680,15 @@ def _geometry(zone: Zone, coords: list[Array], *, faces: bool = False) -> Geomet
     area = np.concatenate([a for _, a, _ in sided]) if sided else np.zeros((0, 3))
     centre = np.concatenate([c for _, _, c in sided]) if sided else np.zeros((0, 3))
     area[flipped[cell]] *= -1
-    other = _match(zone, [s for s, _, _ in sided])
-    return Geometry(measure, centroid, cell, area, centre, other)
+    return Geometry(measure, centroid, cell, area, centre)
 
 
 def _cell_normals(sides: _Sides, p: Array, mean: Array, count: int) -> Array:
     """Return the unit normal of each surface cell, from the triangles of its edges."""
     normal = np.zeros((count, 3))
     total = len(sides.cell)
-    for start in range(0, total, _CHUNK // 4):
-        part = slice(start, min(start + _CHUNK // 4, total))
+    for start in range(0, total, max(1, _CHUNK // 4)):
+        part = slice(start, min(start + max(1, _CHUNK // 4), total))
         held = sides.cell[part]
         loop = sides.loop[part]
         a, b = p[loop[:, 0]] - mean[held], p[loop[:, 1]] - mean[held]
@@ -684,7 +773,7 @@ def _side_pieces(
     return size, piece
 
 
-def _match(zone: Zone, sides: list[_Sides]) -> IntArray:
+def _match(sides: list[_Sides]) -> IntArray:
     """Return the side across the face of each side, ``-1`` if none.
 
     Poly faces name their cells. Other faces are matched by their distinct nodes; a
@@ -745,7 +834,8 @@ def _green_gauss(
     """Return the Green-Gauss gradient of the cell-centered *values*.
 
     *fitted* are the least-squares gradients, which extrapolate the values to the
-    faces with no cell behind them.
+    faces with no cell behind them. The sum is of the face values less the cell's,
+    equal for faces that close, so a large constant does not leak in.
     """
     assert geometry.cell is not None and geometry.area is not None
     assert geometry.centre is not None and geometry.other is not None
@@ -771,15 +861,13 @@ def _green_gauss(
     offset = centre - centroid[cell]
     out: list[list[Array]] = []
     for v, g in zip(values, fitted, strict=True):
-        extrapolated = v[cell] + sum(
-            g[d][cell] * offset[:, d] for d in range(dimension)
-        )
-        face = np.where(
-            inner, weight * v[cell] + (1 - weight) * v[across], extrapolated
-        )
+        # Face values as differences from the cell's value: the area vectors of a
+        # cell close only to rounding, which would leak a large constant
+        outer = sum(g[d][cell] * offset[:, d] for d in range(dimension))
+        jump = np.where(inner, (1 - weight) * (v[across] - v[cell]), outer)
         row = []
         for d in range(dimension):
-            total = np.bincount(cell, weights=face * area[:, d], minlength=count)
+            total = np.bincount(cell, weights=jump * area[:, d], minlength=count)
             row.append(
                 np.divide(
                     total,

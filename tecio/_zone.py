@@ -2089,8 +2089,9 @@ class Zone:
           cells takes the value interpolated between their centroids by their
           distances from the face along its normal; a face with no cell behind it,
           the cell's value extrapolated with its least-squares gradient. Exact for
-          a linear field when the line between two neighbors' centroids meets their
-          face at its centroid, as on rectilinear grids, not on skewed cells.
+          a linear field when the faces are planar and the line between two
+          neighbors' centroids meets their face at its centroid, as on rectilinear
+          grids of bricks; not on tetrahedra, skewed cells or warped faces.
         - ``"auto"``, the default: ``"differences"`` for ORDERED zones, unless their
           cell-centered values cannot be differenced; ``"element"`` for nodal and
           ``"least-squares"`` for cell-centered values of other zones.
