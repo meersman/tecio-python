@@ -30,7 +30,7 @@ representation in every format.
 | DAT (`.dat`) | Yes | No | Yes |
 
 Binary file support depends on the capabilities of the installed TecIO
-library. See {doc}`../installation` and {doc}`../api/writers` for details.
+library. See {doc}`installation` and {doc}`../api/writers` for details.
 
 Integer values must fit the stored representation. SZL supports specific
 integer types; DAT writes integers as text. In PLT, an integer stored as a

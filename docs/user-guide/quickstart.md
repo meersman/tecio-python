@@ -37,7 +37,7 @@ A dataset can also be created from an existing file:
 ds = tecio.Dataset("sine.szplt")
 ```
 
-See {doc}`user-guide/creating` to learn about other zone types.
+See {doc}`creating` to learn about other zone types.
 
 ## Open a file
 
@@ -57,15 +57,15 @@ with tecio.open("line.szplt", "w") as writer:
 ```
 
 The context manager closes the file when the block exits. See
-{doc}`api/readers` and {doc}`api/writers` for format-specific options.
+{doc}`../api/readers` and {doc}`../api/writers` for format-specific options.
 
 (qs-getting-help)=
 ## Next steps
 
-- {doc}`user-guide/data-model`: how zones, variables, and arrays fit together.
-- {doc}`user-guide/arrays`: work with values and NumPy.
-- {doc}`api/index`: signatures, attributes, and methods.
-- {doc}`api/writer-examples`: complete file-oriented examples.
+- {doc}`data-model`: how zones, variables, and arrays fit together.
+- {doc}`arrays`: work with values and NumPy.
+- {doc}`../api/index`: signatures, attributes, and methods.
+- {doc}`../api/writer-examples`: complete file-oriented examples.
 
 Python indices start at zero; see {ref}`qs-index-convention` for exceptions
 at the Tecplot C and MATLAB interfaces.
