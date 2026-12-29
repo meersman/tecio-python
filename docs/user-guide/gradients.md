@@ -126,7 +126,9 @@ edge is unfolded about the edge into the cell's plane for the correction, and
 each cell's gradient is taken in its own plane, so the two cells of an edge
 agree on its value however the surface bends. A curved surface is not exact:
 a linear field of space is not linear along it, and every method has
-discretization error there that shrinks as the cells do. Compare either with the solver's own gradient before relying on it:
+discretization error there. It need not shrink as the cells do: plain
+`"green-gauss"` on a cylinder of quadrilaterals keeps an error of fixed size
+as the cells get smaller. Compare either with the solver's own gradient before relying on it:
 a solver uses its boundary conditions on the boundary faces, which a solution
 file seldom holds.
 
@@ -180,23 +182,35 @@ up to an order of magnitude once the normal spacing `h` falls below about
 `s²/2R`, with `s` the spacing along a wall of radius `R`: the neighbors along
 the wall sit off the tangent plane by more than the neighbors across it are
 away. Weighting each squared residual by `1/d²`, as `"least-squares"` here
-does, recovers the derivative, except for cell-centered values on triangles
-and tetrahedra, whose neighbors are none of them close across the layer.
+does, recovers the derivative. The paper finds that weighting does not help
+cell-centered triangles, but its stencil there is the three cells that share a
+face, none of them close across the layer. The stencil here is every cell that
+shares a node, which on a layer of tetrahedra includes cells directly across
+it, a small fraction of the cell height away; that is why cell-centered
+`"least-squares"` holds on tetrahedra below.
 
-The figures compare the methods along one wall-normal profile: a structured
-block of nodes is written as an ORDERED zone, as bricks and as tetrahedra (six
-to a brick), each method's gradient of the same values is dotted with the wall
-normal at a station, and plotted against the wall-normal coordinate η, the
-distance from the wall along that normal. Nodal methods are on the grid line
-from the wall node, cell-centered methods (the values are the means of the
-cells' corners) in the cells beside it. Each figure shows (a) the body, the
-grid at the station and the profile in red, with a window close to the wall,
+The figures compare the methods along one profile: a structured block of
+nodes is written as an ORDERED zone, as bricks and as tetrahedra (six to a
+brick), and each method's gradient of the same values is dotted with the wall
+normal `n` at a station. The samples are not on one line: nodal methods are at
+the nodes of the grid line from the station's wall node, which leans away from
+the normal where the grid does, and cell-centered methods at the centroids of
+the cells of the column beside it. Each sample is plotted at the wall-normal
+coordinate η of its layer (the nodes' distance from the wall along `n`, a
+cell's the mean of its two layers), on a scale linear below the first layer
+and logarithmic above it, so that every sample, the wall and the first layer of
+cells included, is drawn. Each figure shows (a) the body, the grid at the
+station and the grid line sampled in red, with a window close to the wall,
 (b) the profile of the values, and (c) the estimated wall-normal gradients.
 {doc}`../examples/gradient-profiles` makes them.
 
 The first case has an exact gradient: a wall of radius 0.05 with grid lines
 that lean away from its normal, first cells `1e-5` thick and 250 times as
-wide, and `q = tanh(D/δ)(1 + 0.3 cos 4θ)` of the distance `D` from the wall.
+wide, and `φ = tanh(D/δ)(1 + 0.3 cos 4θ)` of the distance `D` from the wall.
+The exact derivative is drawn at the nodes of the grid line and, as dots, at
+the centroids of the cells, so each estimate is compared with the exact value
+where it is taken. The cell values are the field at the centroids, so the
+comparison is of the gradients alone.
 
 ```{figure} ../_static/gradients/gradients-synthetic-febrick.png
 :alt: Bricks: every method follows the exact wall-normal derivative.
@@ -206,21 +220,53 @@ differences of the ORDERED zone included.
 ```
 
 ```{figure} ../_static/gradients/gradients-synthetic-fetetrahedron.png
-:alt: Tetrahedra: nodal methods and cell least squares follow the exact derivative, Green-Gauss scatters.
+:alt: Tetrahedra: nodal methods and cell least squares follow the exact derivative, both Green-Gauss forms scatter widely next to the wall.
 
-The same nodes as tetrahedra. The nodal methods do not change, and cell
-least squares stays on the exact derivative, but the cell-centered Green-Gauss
-gradients scatter with the orientation of each tetrahedron, by a quarter
-near the wall, and the corrected form, whose correction is taken across the
-thin cells, more.
+The same nodes as tetrahedra. The nodal methods and cell least squares stay
+on the exact derivative. Both Green-Gauss forms scatter with the orientation
+of each tetrahedron, most in the first layer of cells.
 ```
+
+The largest relative error of each method against the exact derivative at
+its own point, at the wall node and in the first two layers of cells of the
+column (six tetrahedra a layer), with cell values the field at the centroids
+or, as a solution file often gives them, the mean of the corners
+(`--table` of the example prints it):
+
+| Cells | Method | Values | Wall node | First layer | Second layer |
+| --- | --- | --- | --- | --- | --- |
+| ORDERED | differences | nodes | 0.0% | — | — |
+| FEBRICK | element | nodes | 0.3% | — | — |
+| FEBRICK | least-squares | nodes | 0.6% | — | — |
+| FEBRICK | cell least-squares | centroid | — | 0.6% | 0.5% |
+| FEBRICK | cell green-gauss | centroid | — | 0.3% | 0.0% |
+| FEBRICK | cell green-gauss-corrected | centroid | — | 0.4% | 0.1% |
+| FEBRICK | cell least-squares | corner mean | — | 0.7% | 0.6% |
+| FEBRICK | cell green-gauss | corner mean | — | 0.4% | 0.1% |
+| FEBRICK | cell green-gauss-corrected | corner mean | — | 0.5% | 0.1% |
+| FETETRAHEDRON | element | nodes | 0.4% | — | — |
+| FETETRAHEDRON | least-squares | nodes | 0.8% | — | — |
+| FETETRAHEDRON | cell least-squares | centroid | — | 1.8% | 1.2% |
+| FETETRAHEDRON | cell green-gauss | centroid | — | 207.7% | 73.7% |
+| FETETRAHEDRON | cell green-gauss-corrected | centroid | — | 170.7% | 33.8% |
+| FETETRAHEDRON | cell least-squares | corner mean | — | 1.9% | 1.2% |
+| FETETRAHEDRON | cell green-gauss | corner mean | — | 151.5% | 25.4% |
+| FETETRAHEDRON | cell green-gauss-corrected | corner mean | — | 159.3% | 84.6% |
+
+On tetrahedra both Green-Gauss forms miss the derivative in the first layer
+by more than its own size, and which of them is worse depends on the layer
+and on how the cell values were found: converting nodal values to cells adds
+an error of its own, and the corrected form's correction, taken from the
+least-squares gradients across the thin cells, can add to or take from the
+plain form's. The figures do not rank the two; they show that neither is
+reliable on layers of tetrahedra.
 
 The second case is a solution of a CFD solver, the total velocity at one
 station of an ogive at Mach 7, on a mesh of bricks orthogonal to the wall with
 first cells `1e-6` thick. Its file is unstructured, but the bricks follow grid
-lines, so the block around the station is also an ORDERED zone and the
-structured differences are the reference: the values themselves do not
-change.
+lines, so the block around the station is also an ORDERED zone and its
+structured differences are the reference. Cell values are the means of the
+corners, the only ones the nodal solution gives.
 
 ```{figure} ../_static/gradients/gradients-ogive-febrick.png
 :alt: Ogive, bricks: every method agrees with the structured differences.
@@ -230,10 +276,11 @@ differences through the boundary layer, up to the shock.
 ```
 
 ```{figure} ../_static/gradients/gradients-ogive-fetetrahedron.png
-:alt: Ogive, tetrahedra: cell Green-Gauss gradients scatter widely in the boundary layer.
+:alt: Ogive, tetrahedra: cell Green-Gauss gradients scatter widely in the boundary layer, most in the first layer.
 
 The same nodes and values as tetrahedra: the nodal methods and cell least
-squares hold, the cell-centered Green-Gauss gradients do not.
+squares hold, the cell-centered Green-Gauss gradients do not, by several
+times the derivative in the first layer.
 ```
 
 So, across the thin cells of a boundary layer, prefer the nodal methods or
@@ -247,10 +294,12 @@ that runs through the nodes of a layer, as the grid lines of a prism or brick
 layer extruded from the wall, and compare with the gradient dotted with that
 line. A line through the cells instead, as from
 {meth}`Dataset.slice_lines <tecio.Dataset.slice_lines>` from the centers of
-wall cells, has values interpolated linearly in the cells: their differences
-are the `"element"` gradient again, not a check of it, and on a curved wall
-they carry the error of the straight edges between its nodes, which does not
-shrink with the thickness of the cells.
+wall cells, has values interpolated linearly in the cells. Its differences are
+not the `"element"` gradient (on unequal spacing they weigh the two sides
+differently), but both are made from the same nodal values and the same
+linear interpolation, so they share errors, and agreement between them proves
+little. On a curved wall such a line also carries the error of the straight
+edges between the wall's nodes.
 
 ## Zones, boundaries and missing values
 

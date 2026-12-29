@@ -4,10 +4,15 @@ A structured block of nodes ``p[i, j, k]``, ``i`` away from the wall, is written
 three ways, as an ORDERED zone, as bricks and as tetrahedra, and each method's
 gradient of a scalar is dotted with the wall normal at one station. Run it
 without arguments for the synthetic case of the guide, a curved wall with
-grid lines that lean, or as ``gradient_profiles.py block.npz TITLE STEM`` for a
-block saved with ``numpy.savez("block.npz", p=p, q=q)``, ``p`` the nodes
-``(ni, nj, nk, 3)`` with ``i`` away from the wall and ``k`` along it in the
-plane drawn, and ``q`` the values. The station is the middle of the block.
+grid lines that lean (``--table`` prints its errors), or as
+``gradient_profiles.py block.npz --name "Total velocity" --symbol "|U|"
+--label "x = 0.3" --stem profile`` for a block saved with
+``numpy.savez("block.npz", p=p, q=q)``, ``p`` the nodes ``(ni, nj, nk, 3)``
+with ``i`` away from the wall and ``k`` along it in the plane drawn, and ``q``
+the values. The station is the middle of the block. The block may also hold
+``surface`` and ``sheet``, grids of points of the body and of the grid at the
+station, and ``towards``, ``up``, ``distance``, ``zoom`` and ``ray`` for the
+view.
 """
 
 import warnings
@@ -70,45 +75,63 @@ def normal_derivative(zone: tecio.Zone, values, method: str, n) -> np.ndarray:
     return np.asarray(grad.dot(n)).ravel()
 
 
-def profiles(p, q, station, n, kind):
-    """Return each method's normal derivative as (points, values).
+def centroids(p: np.ndarray, cells: np.ndarray, kind: str) -> np.ndarray:
+    """Return the centroid of each cell: of its six tetrahedra for a brick."""
+    flat = p.reshape(-1, 3)
+    if kind == "FETETRAHEDRON":
+        return flat[cells].mean(axis=1)
+    tets = flat[cells[:, KUHN]]  # (cells, 6, 4, 3)
+    edges = tets[:, :, 1:] - tets[:, :, :1]
+    volume = np.linalg.det(edges) / 6
+    middle = tets.mean(axis=2)
+    return np.einsum("ct,ctd->cd", volume, middle) / volume.sum(axis=1)[:, None]
 
-    Nodal methods are on the station's grid line, cell-centered ones in the
-    cells beside it.
+
+def profiles(p, q, station, n, kind, field=None):
+    """Return each method's normal derivative along the station's grid line.
+
+    Nodal methods are at the nodes of the grid line from the wall node,
+    cell-centered ones in the cells of the column whose first corner is on it.
+    Each entry is ``(layer, values, points)``: the layer's wall-normal
+    coordinate, the derivatives dotted with *n*, and where they are. Cell
+    values are *field* at the centroids, or the mean of the corners without it.
     """
     ni, nj, nk = q.shape
     j, k = station
     line = np.ravel_multi_index((np.arange(ni), j, k), q.shape)
+    eta = (p[:, j, k] - p[0, j, k]) @ n
     out = {}
+    _ds, zone = zone_of(p, q, kind)
     if kind == "ORDERED":
-        _ds, zone = zone_of(p, q, kind)
         out["differences"] = (
-            p[:, j, k],
+            eta,
             normal_derivative(zone, "q", "differences", n)[line],
+            p[:, j, k],
         )
         return out
-    _ds, zone = zone_of(p, q, kind)
     for method in ("element", "least-squares"):
-        out[method] = (p[:, j, k], normal_derivative(zone, "q", method, n)[line])
-    # Cell values as the mean of their corners, the cells of the brick column
-    # whose first corner is the station
+        out[method] = (eta, normal_derivative(zone, "q", method, n)[line], p[:, j, k])
     cells = np.asarray(zone.node_map)
-    flat = p.reshape(-1, 3)
-    centre = flat[cells].mean(axis=1)
-    mean = q.ravel()[cells].mean(axis=1)
+    centre = centroids(p, cells, kind)
+    values = field(centre) if field is not None else q.ravel()[cells].mean(axis=1)
     column = np.ravel_multi_index((np.arange(ni - 1), j, k), (ni - 1, nj - 1, nk - 1))
     per = 1 if kind == "FEBRICK" else len(KUHN)
-    beside = (
-        np.arange(per)[:, None] * ((ni - 1) * (nj - 1) * (nk - 1)) + column
-    ).ravel()
+    count = (ni - 1) * (nj - 1) * (nk - 1)
+    beside = (np.arange(per)[:, None] * count + column).ravel()
+    layer = np.tile(0.5 * (eta[:-1] + eta[1:]), per)
     for method in ("least-squares", "green-gauss", "green-gauss-corrected"):
-        d = normal_derivative(zone, mean, method, n)
-        out[f"cell {method}"] = (centre[beside], d[beside])
+        d = normal_derivative(zone, values, method, n)
+        out[f"cell {method}"] = (layer, d[beside], centre[beside])
     return out
 
 
 STYLE = {
-    "exact": {"color": "black", "lw": 2.5, "label": "exact"},
+    "exact": {"color": "black", "lw": 2.5, "label": "exact, at the nodes"},
+    "exact cells": {
+        "color": "black",
+        "marker": ".",
+        "label": "exact, at the centroids",
+    },
     "differences": {"color": "black", "lw": 2.5, "label": "structured differences"},
     "structured": {
         "color": "0.4",
@@ -239,9 +262,11 @@ def draw_close(ax, camera, sheet, ray, kind) -> None:
 def figure(case, curves, reference, kind, path) -> None:
     """Draw the three panels of one comparison, each titled below it.
 
-    They are (a) the body, the grid at the station and the profile, with a
-    window close to the wall, (b) the profile of the values and (c) the
-    estimated wall-normal derivative of each method.
+    They are (a) the body, the grid at the station and the grid line sampled,
+    with a window close to the wall, (b) the profile of the values and (c) the
+    estimated wall-normal derivative of each method. Every sample is drawn,
+    at the wall-normal coordinate of its layer on a scale linear below the
+    first layer and logarithmic above it, so the wall and first cells show.
     """
     p, q, n, wall = case["p"], case["q"], case["n"], case["wall"]
     j, k = case["station"]
@@ -256,7 +281,8 @@ def figure(case, curves, reference, kind, path) -> None:
     # (a) the scene and a window at the wall
     a = ax[0]
     camera = case["camera"]
-    ray = wall + np.outer([0.0, case["ray"]], n)
+    # the grid line sampled, as far as the profile is drawn
+    ray = p[: int(np.searchsorted(eta, case["ray"])) + 1, j, k]
     draw_scene(a, camera, case["surface"], case["sheet"], ray, kind)
     seen = camera(quads(case["surface"]).reshape(-1, 3))
     lo, hi = seen.min(axis=0), seen.max(axis=0)
@@ -289,24 +315,25 @@ def figure(case, curves, reference, kind, path) -> None:
     )
 
     # (b) the profile
-    floor = eta[1] / 2
     b = ax[1]
-    b.semilogy(q[:, j, k], np.maximum(eta, floor), color="black", marker=".", ms=3)
+    b.plot(q[:, j, k], eta, color="black", marker=".", ms=3)
     b.set_xlabel(case["symbol"])
     b.text(0.5, -0.14, f"(b) {case['name']} profile", transform=b.transAxes, **below)
 
     # (c) the estimated wall-normal derivatives
     c = ax[2]
-    ry, rv = reference
-    c.semilogy(rv, np.maximum(ry, floor), **STYLE[case["reference"]])
-    for name, (points, values) in curves.items():
-        d = (points - wall) @ n
-        keep = d > 0
+    for name, (layer, values) in reference.items():
         style = dict(STYLE[name])
         if "marker" in style:
-            c.semilogy(values[keep], d[keep], ls="none", ms=4, mfc="none", **style)
+            c.plot(values, layer, ls="none", ms=3, **style)
         else:
-            c.semilogy(values[keep], d[keep], **style)
+            c.plot(values, layer, **style)
+    for name, (layer, values, _points) in curves.items():
+        style = dict(STYLE[name])
+        if "marker" in style:
+            c.plot(values, layer, ls="none", ms=4, mfc="none", **style)
+        else:
+            c.plot(values, layer, **style)
     c.set_xlabel(f"∂{case['symbol']}/∂n")
     c.legend(fontsize=8, loc="upper right")
     c.text(
@@ -318,20 +345,26 @@ def figure(case, curves, reference, kind, path) -> None:
     )
     for axis in (b, c):
         axis.set_ylabel("wall-normal coordinate, η")
-        axis.set_ylim(floor, eta[-1])
+        axis.set_yscale("symlog", linthresh=eta[1], linscale=0.5)
+        axis.set_ylim(0, eta[-1])
+        decades = 10.0 ** np.arange(np.ceil(np.log10(eta[1])), np.log10(eta[-1]) + 1)
+        axis.set_yticks([0.0, *decades[decades <= eta[-1]]])
+        axis.yaxis.set_minor_locator(plt.NullLocator())
         axis.grid(True, which="major", color="0.85")
     fig.savefig(path, dpi=110)
     plt.close(fig)
 
 
 def synthetic():
-    """Return the nodes, the values and their exact gradient of the synthetic case.
+    """Return the nodes, the values and the exact field of the synthetic case.
 
     A wall curved to a radius of 0.05 has grid lines that lean away from its
-    normal, and the boundary-layer profile also varies along the wall.
+    normal, and the boundary-layer profile ``φ = tanh(D/δ)(1 + 0.3 cos 4θ)`` of
+    the distance ``D`` from the wall also varies along it.
 
     Returns:
-        The nodes, the values and the exact gradient.
+        The nodes, the values at them, and functions of points that give the
+        field and its gradient anywhere.
     """
     radius, delta = 0.05, 0.004
     t = np.linspace(-0.6, 0.6, 25)
@@ -342,17 +375,67 @@ def synthetic():
     r = radius + yy
     theta = tt + 12 * yy  # grid lines lean, by a cell every 4 thousandths
     p = np.stack([r * np.cos(theta), r * np.sin(theta), zz], -1)
-    # q = g(D) (1 + 0.3 cos 4θ), D = r - radius, level along the wall at the
-    # station so the cells either side of the profile see the same profile
-    g = np.tanh(yy / delta)
-    wave = 1 + 0.3 * np.cos(4 * theta)
-    q = g * wave
-    radial = (1 - g**2) / delta * wave
-    tangential = -g * 0.3 * 4 * np.sin(4 * theta) / r
-    er = np.stack([np.cos(theta), np.sin(theta), 0 * r], -1)
-    et = np.stack([-np.sin(theta), np.cos(theta), 0 * r], -1)
-    grad = radial[..., None] * er + tangential[..., None] * et
-    return p, q, grad
+
+    def field(points: np.ndarray) -> np.ndarray:
+        r = np.hypot(points[..., 0], points[..., 1])
+        theta = np.arctan2(points[..., 1], points[..., 0])
+        return np.tanh((r - radius) / delta) * (1 + 0.3 * np.cos(4 * theta))
+
+    def gradient(points: np.ndarray) -> np.ndarray:
+        r = np.hypot(points[..., 0], points[..., 1])
+        theta = np.arctan2(points[..., 1], points[..., 0])
+        g = np.tanh((r - radius) / delta)
+        wave = 1 + 0.3 * np.cos(4 * theta)
+        radial = (1 - g**2) / delta * wave
+        tangential = -g * 0.3 * 4 * np.sin(4 * theta) / r
+        er = np.stack([np.cos(theta), np.sin(theta), 0 * r], -1)
+        et = np.stack([-np.sin(theta), np.cos(theta), 0 * r], -1)
+        return radial[..., None] * er + tangential[..., None] * et
+
+    return p, field(p), field, gradient
+
+
+def errors(case, field, gradient) -> str:
+    """Return a table of each method's largest relative error near the wall.
+
+    Each estimate is compared with the exact derivative at its own point: at
+    the wall node, and in the first and second layers of cells of the column,
+    with cell values the field at the centroids or the mean of the corners.
+    """
+    p, q, n = case["p"], case["q"], case["n"]
+    rows = []
+    for kind in ("FEBRICK", "FETETRAHEDRON"):
+        for source, f in (("centroid", field), ("corner mean", None)):
+            curves = profiles(p, q, case["station"], n, kind, f)
+            if source == "centroid":
+                curves = {
+                    **profiles(p, q, case["station"], n, "ORDERED"),
+                    **curves,
+                }
+            for name, (layer, values, points) in curves.items():
+                if source == "corner mean" and not name.startswith("cell"):
+                    continue
+                exact = gradient(points) @ n
+                error = np.abs(values - exact) / np.abs(exact)
+                layers = np.unique(layer)
+                if name.startswith("cell"):
+                    cells = [error[layer == layers[i]].max() for i in (0, 1)]
+                    cells = [f"{100 * e:.1f}%" for e in cells]
+                    wall = "—"
+                else:
+                    wall = f"{100 * error[0]:.1f}%"
+                    cells = ["—", "—"]
+                if name == "differences" and kind != "FEBRICK":
+                    continue
+                cells_of = "ORDERED" if name == "differences" else kind
+                inputs = source if name.startswith("cell") else "nodes"
+                rows.append(
+                    f"| {cells_of} | {name} | {inputs} | {wall} | "
+                    + " | ".join(cells)
+                    + " |"
+                )
+    head = "| Cells | Method | Values | Wall node | First layer | Second layer |"
+    return "\n".join([head, "| --- | --- | --- | --- | --- | --- |", *rows])
 
 
 def station_of(p: np.ndarray) -> dict:
@@ -384,10 +467,14 @@ def main() -> None:
     parser.add_argument("--symbol", default="φ", help="their symbol")
     parser.add_argument("--label", default="", help="the station, as x = 0.3")
     parser.add_argument("--stem", default="profile", help="start of the file names")
+    parser.add_argument(
+        "--table", action="store_true", help="print the errors of the synthetic case"
+    )
     args = parser.parse_args()
     if args.block:
         block = np.load(args.block)
-        p, q, grad = block["p"], block["q"], None
+        p, q = block["p"], block["q"]
+        field = gradient = None
         case = {"p": p, "q": q, **station_of(p)}
         # optional, the whole body and grid at the station, and the view
         case["surface"] = block["surface"] if "surface" in block else p[0]
@@ -402,7 +489,7 @@ def main() -> None:
         case["zoom"] = float(block["zoom"]) if "zoom" in block else 1e-3
         case["ray"] = float(block["ray"]) if "ray" in block else 5e-3
     else:
-        p, q, grad = synthetic()
+        p, q, field, gradient = synthetic()
         case = {"p": p, "q": q, **station_of(p)}
         j = case["station"][0]
         # a body around the wall, a cylinder with a round nose, and the whole
@@ -445,21 +532,24 @@ def main() -> None:
         distance = 0.75
     case["camera"] = Camera(case["wall"], towards, distance, up=up)
     j, k = case["station"]
-    n, wall = case["n"], case["wall"]
-    y = (p[:, j, k] - wall) @ n
+    n = case["n"]
     structured = profiles(p, q, case["station"], n, "ORDERED")["differences"]
-    if grad is not None:
-        reference = (y, grad[:, j, k] @ n)
-        case["reference"] = "exact"
-    else:
-        reference = (y, structured[1])
-        case["reference"] = "differences"
     for kind in ("FEBRICK", "FETETRAHEDRON"):
-        curves = profiles(p, q, case["station"], n, kind)
-        if grad is not None:
+        curves = profiles(p, q, case["station"], n, kind, field)
+        if gradient is None:
+            reference = {"differences": structured[:2]}
+        else:
+            # exact at the nodes of the grid line and at the cells' centroids
+            layer, _values, points = curves["cell least-squares"]
+            reference = {
+                "exact": (structured[0], gradient(structured[2]) @ n),
+                "exact cells": (layer, gradient(points) @ n),
+            }
             # with an exact reference, the structured differences are one more method
             curves = {"structured": structured, **curves}
         figure(case, curves, reference, kind, f"{case['stem']}-{kind.lower()}.png")
+    if gradient is not None and args.table:
+        print(errors(case, field, gradient))
 
 
 if __name__ == "__main__":

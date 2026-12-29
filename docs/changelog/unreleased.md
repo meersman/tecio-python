@@ -29,6 +29,7 @@
   ORDERED differences are taken between neighbors, exact for coordinates
   and values far from 0; nodes on top of each other get NaN. Green-Gauss
   gives the two cells of a folded surface edge one value there.
-  The user guide compares the methods along wall-normal profiles of curved,
-  stretched boundary layers, on bricks and tetrahedra, with a new example
-  script that draws them.
+  The user guide compares the methods along profiles through curved,
+  stretched boundary layers, on bricks and tetrahedra, against the exact
+  derivative at each method's own points and down to the first layer of
+  cells, with a new example script that draws them and tabulates the errors.

@@ -1671,4 +1671,22 @@ class TestCurvedBoundaryLayer:
         inner &= (c[:, 2] > 0.06) & (c[:, 2] < 0.13)
         assert inner.any()
         grad = _flat(zone.gradient(values, method="least-squares"))
+        # Cells near the analytical wall, by distance: chords put the first
+        # layers' centroids inside it, so this is the first twenty or so layers
         np.testing.assert_allclose(self._ratio(grad[inner], c[inner]), 1.0, atol=0.02)
+        # The first layer itself, from the connectivity: cells whose nodes are
+        # all on the wall or the first nodes off it
+        layer = np.unravel_index(np.arange(flat.shape[0]), p.shape[:3])[1]
+        if kind == "prisms":
+            sections = zone.node_maps
+            assert sections is not None
+            top = np.concatenate([layer[np.asarray(m)].max(axis=1) for m in sections])
+        else:
+            top = layer[np.asarray(zone.node_map)].max(axis=1)
+        first_cells = top == 1
+        first_cells &= (theta > 0.4) & (theta < 1.2)
+        first_cells &= (c[:, 2] > 0.06) & (c[:, 2] < 0.13)
+        assert first_cells.any()
+        np.testing.assert_allclose(
+            self._ratio(grad[first_cells], c[first_cells]), 1.0, atol=0.02
+        )
