@@ -72,6 +72,7 @@
       ~Zone.copy
       ~Zone.get_array
       ~Zone.get_face_connections
+      ~Zone.gradient
       ~Zone.initialize
       ~Zone.isel
       ~Zone.normals

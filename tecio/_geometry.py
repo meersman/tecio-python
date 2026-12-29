@@ -1,23 +1,8 @@
-"""Gradients and surface normals of the data of one zone.
+"""Surface normals of the data of one zone, and the coordinates gradients use.
 
-Used by ``Zone._gradient`` (not public yet) and :meth:`Zone.normals
-<tecio.Zone.normals>`. Arrays are the stored arrays of one zone, flattened in C order,
-and a cell is a list of the nodes at its corners, see :mod:`tecio._convert`.
-
-Gradients
-    Nodal values of an ORDERED zone are differentiated along the grid lines, second
-    order inside and at the ends, and turned into derivatives in space with the grid
-    metrics at each node: with ``J`` the derivatives of the coordinates along the grid
-    lines, the gradient is ``J (JᵀJ)⁻¹`` times the derivatives of the values. Every
-    other case fits a linear function to the corners of each cell (least squares
-    about the corner mean, exact for a linear field) and, for nodal values of an
-    unstructured zone, averages the gradients of the cells around each node.
-    Cell-centered values of an ORDERED zone are differentiated in the same way on the
-    grid of cell centers when every grid direction has at least two cells; otherwise,
-    and in unstructured zones, they are averaged to the nodes first, which is first
-    order at the boundary. A zone of lower dimension
-    than its grid, a surface in 3-D, gives the gradient in its tangent plane (the
-    least-norm solution), with no component along the normal.
+Used by :meth:`Zone.normals <tecio.Zone.normals>` and :mod:`tecio._gradients`. Arrays
+are the stored arrays of one zone, flattened in C order, and a cell is a list of the
+nodes at its corners, see :mod:`tecio._convert`.
 
 Normals
     The area vector of a triangle is ``(p1 - p0) x (p2 - p0) / 2``, of a quadrilateral
@@ -35,14 +20,13 @@ Normals
 
 from __future__ import annotations
 
-import math
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import numpy.typing as npt
 
 from ._constants import FeCellShape, ValueLocation, ZoneType
-from ._convert import _blocks, _poly_pairs, cell_to_nodal, nodal_to_cell
+from ._convert import _blocks
 
 if TYPE_CHECKING:
     from ._dataset import Dataset
@@ -121,154 +105,6 @@ def _pinv_symmetric(m: Array) -> Array:
     keep = np.abs(w) > 1e-10 * top
     inv = np.divide(1.0, w, out=np.zeros_like(w), where=keep)
     return (v * inv[..., None, :]) @ np.swapaxes(v, -1, -2)
-
-
-# --------------------------------------------------------------------------------------
-# Gradients
-# --------------------------------------------------------------------------------------
-
-
-def gradient(
-    zone: Zone, values: list[Array], location: ValueLocation, dimension: int
-) -> list[list[Array]]:
-    """Return the gradient of each array of *values*, at *location*.
-
-    Args:
-        zone: The zone that holds the values.
-        values: The stored arrays, all at *location*.
-        location: Where the values are, and the gradient is given.
-        dimension: Number of space directions, at least that of the grid.
-
-    Returns:
-        ``out[m][d]``, the derivative of value *m* along axis *d*, flat ``float64``.
-
-    Raises:
-        ValueError: If there is no grid, or a zone without connectivity.
-    """
-    zone._require_connectivity()
-    coords = positions(zone, dimension)
-    flat = [v.reshape(-1).astype(np.float64, copy=False) for v in values]
-    ordered = zone.zone_type is ZoneType.ORDERED
-    if location is ValueLocation.CELL_CENTERED:
-        dims = zone.dimensions if ordered else ()
-        if ordered and all(n == 1 or n > 2 for n in dims):
-            # Differences on the grid of cell centers
-            cells = tuple(max(n - 1, 1) for n in dims)
-            centers = [nodal_to_cell(zone, c).reshape(-1) for c in coords]
-            return _ordered_gradient(cells, centers, flat)
-        flat = [cell_to_nodal(zone, v, "average").reshape(-1) for v in flat]
-        return _cell_gradient(zone, coords, flat)
-    if ordered:
-        return _ordered_gradient(zone.dimensions, coords, flat)
-    per_cell = _cell_gradient(zone, coords, flat)
-    return [
-        [cell_to_nodal(zone, g, "average").reshape(-1) for g in row] for row in per_cell
-    ]
-
-
-def _ordered_gradient(
-    dims: tuple[int, ...], coords: list[Array], values: list[Array]
-) -> list[list[Array]]:
-    """Return the gradients of *values* on the IJK grid *dims* of points *coords*."""
-    axes = [axis for axis, n in enumerate(dims) if n > 1]
-    if not axes:
-        zeros = np.zeros(math.prod(dims))
-        return [[zeros.copy() for _ in coords] for _ in values]
-
-    def along(array: Array) -> list[Array]:
-        block = array.reshape(dims)
-        return [
-            np.asarray(
-                np.gradient(block, axis=a, edge_order=2 if dims[a] > 2 else 1)
-            ).reshape(-1)
-            for a in axes
-        ]
-
-    jac = [along(c) for c in coords]  # jac[d][a]
-    dvals = [along(v) for v in values]  # dvals[m][a]
-    count = math.prod(dims)
-    out = [[np.empty(count) for _ in coords] for _ in values]
-    for start in range(0, count, _CHUNK):
-        part = slice(start, min(start + _CHUNK, count))
-        j = np.stack(
-            [np.stack([row[a][part] for a in range(len(axes))], -1) for row in jac], 1
-        )
-        # j: (n, d, a); the gradient of f is J (JᵀJ)⁺ df
-        coef = j @ _pinv_symmetric(np.swapaxes(j, 1, 2) @ j)
-        for m, row in enumerate(dvals):
-            df = np.stack([row[a][part] for a in range(len(axes))], -1)
-            g = np.einsum("nda,na->nd", coef, df)
-            for d in range(len(coords)):
-                out[m][d][part] = g[:, d]
-    return out
-
-
-def _cell_gradient(
-    zone: Zone, coords: list[Array], values: list[Array]
-) -> list[list[Array]]:
-    """Return the gradient in each cell of the linear fit to the nodal *values*."""
-    count = zone.num_elements
-    dim = len(coords)
-    out = [[np.empty(count) for _ in range(dim)] for _ in values]
-    blocks = _blocks(zone)
-    if blocks is None:
-        cells, nodes = _poly_pairs(zone)
-        _fit_pairs(cells, nodes, count, coords, values, out)
-        return out
-    for first, corners in blocks:
-        size = corners[0].size
-        for start in range(0, size, _CHUNK):
-            stop = min(start + _CHUNK, size)
-            rows = [corner[start:stop] for corner in corners]
-            p = np.stack([np.stack([c[r] for c in coords], -1) for r in rows], 1)
-            f = np.stack([np.stack([v[r] for v in values], -1) for r in rows], 1)
-            p -= p.mean(axis=1, keepdims=True)
-            f -= f.mean(axis=1, keepdims=True)
-            pt = np.swapaxes(p, 1, 2)
-            g = _pinv_symmetric(pt @ p) @ (pt @ f)  # (n, d, m)
-            for m in range(len(values)):
-                for d in range(dim):
-                    out[m][d][first + start : first + stop] = g[:, d, m]
-    return out
-
-
-def _fit_pairs(
-    cells: Array,
-    nodes: Array,
-    count: int,
-    coords: list[Array],
-    values: list[Array],
-    out: list[list[Array]],
-) -> None:
-    """Fill *out* with the cell gradients of a poly zone from its (cell, node) pairs."""
-    used = np.bincount(cells, minlength=count).astype(np.float64)
-    used[used == 0] = 1.0
-
-    def centered(array: Array) -> Array:
-        mean = np.bincount(cells, weights=array[nodes], minlength=count) / used
-        return array[nodes] - mean[cells]
-
-    dp = [centered(c) for c in coords]
-    df = [centered(v) for v in values]
-    dim = len(coords)
-    m = np.empty((count, dim, dim))
-    for a in range(dim):
-        for b in range(a, dim):
-            m[:, a, b] = m[:, b, a] = np.bincount(
-                cells, weights=dp[a] * dp[b], minlength=count
-            )
-    inv = _pinv_symmetric(m)
-    for k, f in enumerate(df):
-        rhs = np.stack(
-            [
-                np.bincount(cells, weights=dp[a] * f, minlength=count)
-                for a in range(dim)
-            ],
-            -1,
-        )
-        g = np.einsum("nab,nb->na", inv, rhs)
-        for d in range(dim):
-            out[k][d][:] = g[:, d]
 
 
 # --------------------------------------------------------------------------------------

@@ -59,6 +59,7 @@
       ~Dataset.from_dict
       ~Dataset.get_var_auxdata
       ~Dataset.get_zone_auxdata
+      ~Dataset.gradient
       ~Dataset.guess_grid
       ~Dataset.guess_tensors
       ~Dataset.guess_vectors

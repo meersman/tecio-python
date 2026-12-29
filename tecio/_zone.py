@@ -2046,35 +2046,86 @@ class Zone:
         tensor = value if isinstance(value, Tensor) else Tensor(value)
         self._set_group("tensor", name, tensor.labels, tensor.components, location)
 
-    def _gradient(
+    def gradient(
         self,
         source: str | Vector | npt.ArrayLike,
         *,
+        method: str = "auto",
         location: ValueLocation | str | None = None,
     ) -> Vector | Tensor:
         """Return the gradient of a scalar or a vector in this zone.
 
-        Not public yet: the methods for unstructured zones, cell-centered values
-        especially, are still to be settled.
-
         The gradient of a scalar is a :class:`~tecio.Vector`, of a vector a
         :class:`~tecio.Tensor` with ``T[i, j]`` the derivative of component *i*
-        along axis *j*: ``T["XY"]`` is ``∂v_x/∂y``. A vector and the grid of
-        different dimensions are padded to the larger with zeros, so the gradient of
-        a 3-D vector on a 2-D grid has no ``∂/∂z``, and a 1-D grid gives 2-D
-        results. The result is at the location of
-        the values, ``float64``.
+        along axis *j*: ``T["XY"]`` is ``∂v_x/∂y``, the order of VTK and PyVista. A
+        vector and the grid of different dimensions are padded to the larger with
+        zeros, so the gradient of a 3-D vector on a 2-D grid has no ``∂/∂z``, and a
+        1-D grid gives 2-D results. The result is at the location of the values,
+        ``float64``. A directional derivative is the gradient dotted with the
+        direction, ``grad.dot((1, 0, 0))`` or ``grad.dot(zone.vector("n"))``.
 
-        ORDERED zones with nodal values use second-order differences along the grid
-        lines and the grid metrics. Other zones fit a linear function to the corners
-        of each cell, and average the cells around each node for nodal values.
-        Cell-centered values are averaged to the nodes first. A surface gives the
-        gradient in its tangent plane.
+        The methods are these.
+
+        - ``"differences"``, ORDERED zones: second-order differences along the grid
+          lines (:func:`numpy.gradient`) turned into space with the grid metrics.
+          Exact for a quadratic on a uniform grid. At an end where the grid
+          clusters so much that the second-order metric turns back (as ``x = i²``)
+          that direction is differenced to first order. Cell-centered values are
+          differenced on the grid of the cell centroids, which needs at least two
+          cells along every grid direction.
+        - ``"element"``: a linear fit to the distinct corners of each cell, and for
+          nodal values the plain average of the cells around each node, each cell
+          once. Exact for a
+          linear field. On triangles and tetrahedra this is the result of
+          ``vtkGradientFilter`` (ParaView's Gradient filter); on other cells VTK
+          differentiates the cell's interpolation at each corner instead, which
+          differs where the cells are not parallelograms or parallelepipeds.
+          Cell-centered values are averaged to the nodes first, which is not
+          exact for a linear field.
+        - ``"least-squares"``: a linear fit about each point to its neighbors,
+          weighted by the inverse square of their distance: the nodes sharing a
+          cell with a node, the cells sharing a node with a cell, at their
+          centroids. Exact for a linear field, also at the boundary.
+        - ``"green-gauss"``, cell-centered values: the face values times the
+          outward area vectors summed over the cell's faces, divided by its volume,
+          the gradient of a cell-centered finite-volume solver. A face between two
+          cells takes the value interpolated between their centroids by their
+          distances from the face along its normal; a face with no cell behind it,
+          the cell's value extrapolated with its least-squares gradient. Exact for
+          a linear field when the faces are planar and the line between two
+          neighbors' centroids meets their face at its centroid, as on rectilinear
+          grids of bricks; not on tetrahedra, skewed cells or warped faces.
+        - ``"green-gauss-corrected"``, cell-centered values: ``"green-gauss"`` with
+          each interpolated face value moved to the face's centroid with the two
+          cells' least-squares gradients, interpolated alike (skewness
+          correction), and warped faces summed over their triangles with that
+          gradient. Exact for a linear field on volume cells of any shape
+          (tetrahedra, skewed cells and warped faces included) and on planar
+          surfaces, where every cell has neighbors along each direction; on a
+          curved surface it has discretization error, as every method does.
+        - ``"auto"``, the default: ``"differences"`` for ORDERED zones, unless their
+          cell-centered values cannot be differenced; ``"element"`` for nodal and
+          ``"least-squares"`` for cell-centered values of other zones.
+
+        Cell-centered values are taken at the centroids of the cells, where a
+        finite-volume solver's cell averages are exact for a linear field. Faces are
+        matched within the zone: a face between two zones is a boundary face. A
+        value that is not finite, as in a blanked cell, makes its gradient and the
+        gradients that use it NaN. A surface gives the gradient in its tangent
+        plane, a curve along its tangent: a cell's own, a node's from the cells
+        around it.
+
+        Every fit is solved by singular value decomposition, so cells stretched a
+        million to one keep the derivative across them. A point whose neighbors
+        span fewer directions than its cells, as a cell one layer thick, gets a
+        NaN gradient and a warning, not a zero derivative.
 
         Args:
             source: A vector of :attr:`Dataset.vectors <tecio.Dataset.vectors>` or a
                 variable, by name (a vector first), or the values: a
                 :class:`~tecio.Vector` or an array of one value per node or cell.
+            method: ``"auto"``, ``"differences"``, ``"element"``,
+                ``"least-squares"``, ``"green-gauss"`` or ``"green-gauss-corrected"``.
             location: ``"nodal"`` or ``"cell"``, where values that are not a located
                 array of this zone are. Found from their size by default.
 
@@ -2084,16 +2135,19 @@ class Zone:
 
         Raises:
             ValueError: If the dataset has no grid, a grid variable is not nodal in
-                this zone, the values are passive, or their size fits neither the
-                nodes nor the cells.
+                this zone, the values are passive, their size fits neither the
+                nodes nor the cells, or *method* is unknown or does not fit the
+                zone or the location.
 
         Example:
-            >>> grad = zone._gradient("Velocity")
+            >>> grad = zone.gradient("Velocity")
             >>> zone["vorticity_z"] = grad["YX"] - grad["XY"]
             >>> zone["divergence"] = grad.trace()
-            >>> zone.set_vector("grad_p", zone._gradient("p"))
+            >>> zone.set_vector("grad_p", zone.gradient("p", method="green-gauss"))
+            >>> zone["dp_dn"] = zone.gradient("p").dot(zone.vector("n"))
         """
-        from ._geometry import gradient, grid_names
+        from ._geometry import grid_names
+        from ._gradients import gradient
 
         dataset = self.dataset
         if (
@@ -2121,7 +2175,7 @@ class Zone:
         if isinstance(source, Vector):
             zero = np.zeros_like(arrays[0])
             arrays += [zero] * (dimension - len(arrays))
-        grads = gradient(self, arrays, loc, dimension)
+        grads = gradient(self, arrays, loc, dimension, method)
         shape = self.shape if loc is ValueLocation.NODAL else self.cell_shape
         rows = [
             [Located.wrap(g.reshape(shape), loc, self) for g in row] for row in grads
