@@ -2068,11 +2068,14 @@ class Zone:
 
         - ``"differences"``, ORDERED zones: second-order differences along the grid
           lines (:func:`numpy.gradient`) turned into space with the grid metrics.
-          Exact for a quadratic on a uniform grid. Cell-centered values are
+          Exact for a quadratic on a uniform grid. At an end where the grid
+          clusters so much that the second-order metric turns back (as ``x = i²``)
+          that direction is differenced to first order. Cell-centered values are
           differenced on the grid of the cell centroids, which needs at least two
           cells along every grid direction.
-        - ``"element"``: a linear fit to the corners of each cell, and for nodal
-          values the plain average of the cells around each node. Exact for a
+        - ``"element"``: a linear fit to the distinct corners of each cell, and for
+          nodal values the plain average of the cells around each node, each cell
+          once. Exact for a
           linear field. On triangles and tetrahedra this is the result of
           ``vtkGradientFilter`` (ParaView's Gradient filter); on other cells VTK
           differentiates the cell's interpolation at each corner instead, which
@@ -2092,6 +2095,11 @@ class Zone:
           a linear field when the faces are planar and the line between two
           neighbors' centroids meets their face at its centroid, as on rectilinear
           grids of bricks; not on tetrahedra, skewed cells or warped faces.
+        - ``"green-gauss-corrected"``, cell-centered values: ``"green-gauss"`` with
+          each interpolated face value moved to the face's centroid with the two
+          cells' least-squares gradients, interpolated alike (skewness
+          correction). Exact for a linear field on cells of planar faces,
+          tetrahedra and skewed cells included.
         - ``"auto"``, the default: ``"differences"`` for ORDERED zones, unless their
           cell-centered values cannot be differenced; ``"element"`` for nodal and
           ``"least-squares"`` for cell-centered values of other zones.
@@ -2099,16 +2107,22 @@ class Zone:
         Cell-centered values are taken at the centroids of the cells, where a
         finite-volume solver's cell averages are exact for a linear field. Faces are
         matched within the zone: a face between two zones is a boundary face. A
-        value that is not finite, as in a blanked cell, makes the gradients that use
-        it NaN. A surface gives the gradient in its tangent plane, a curve along
-        its tangent.
+        value that is not finite, as in a blanked cell, makes its gradient and the
+        gradients that use it NaN. A surface gives the gradient in its tangent
+        plane, a curve along its tangent: a cell's own, a node's from the cells
+        around it.
+
+        Every fit is solved by singular value decomposition, so cells stretched a
+        million to one keep the derivative across them. A point whose neighbors
+        span fewer directions than its cells, as a cell one layer thick, gets a
+        NaN gradient and a warning, not a zero derivative.
 
         Args:
             source: A vector of :attr:`Dataset.vectors <tecio.Dataset.vectors>` or a
                 variable, by name (a vector first), or the values: a
                 :class:`~tecio.Vector` or an array of one value per node or cell.
             method: ``"auto"``, ``"differences"``, ``"element"``,
-                ``"least-squares"`` or ``"green-gauss"``.
+                ``"least-squares"``, ``"green-gauss"`` or ``"green-gauss-corrected"``.
             location: ``"nodal"`` or ``"cell"``, where values that are not a located
                 array of this zone are. Found from their size by default.
 

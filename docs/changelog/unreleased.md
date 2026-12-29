@@ -19,5 +19,9 @@
   `"differences"` along the grid lines of ordered zones, `"element"` (ParaView's
   Gradient filter on simplices), `"least-squares"` over the neighbors, exact
   for linear fields at nodes and cell centroids, and `"green-gauss"` from face
-  values, the gradient of a cell-centered finite-volume solver. Surfaces give
-  the tangential gradient.
+  values, the gradient of a cell-centered finite-volume solver, plain or
+  `"green-gauss-corrected"` for skewness, exact on tetrahedra. Surfaces and
+  curves give the tangential gradient. Fits are solved by SVD, exact on cells
+  stretched a million to one; a point whose neighbors miss a direction is NaN,
+  with a warning. `Dataset.gradient` replaces a result only with
+  `overwrite=True`, and never the grid or another vector's components.

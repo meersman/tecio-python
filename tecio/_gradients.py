@@ -2,23 +2,25 @@
 
 Used by :meth:`Zone.gradient <tecio.Zone.gradient>`. Arrays are the stored arrays of
 one zone, flattened in C order, and a cell is a list of the nodes at its corners, see
-:mod:`tecio._convert`. Coordinates are taken relative to the zone's first node, in
-``float64``, so coordinates far from the origin keep their differences.
+:mod:`tecio._convert`.
 
 Methods:
     ``"differences"``
         ORDERED zones. Values are differentiated along the grid lines, second order
         inside and at the ends (:func:`numpy.gradient`), and turned into derivatives
         in space with the grid metrics at each point: with ``J`` the derivatives of
-        the coordinates along the grid lines, the gradient is ``J (JᵀJ)⁺`` times the
-        derivatives of the values. Cell-centered values use the grid of the cell
-        centroids, when every grid direction has at least two cells.
+        the coordinates along the grid lines, ``Jᵀ g`` is the derivatives of the
+        values, solved for the gradient ``g`` in the span of ``J``. At an end where
+        the second-order metric is less than half the step to the next point along
+        it (a grid clustered toward the end, as ``x = i²``), that direction is
+        differenced to first order instead. Cell-centered values use the grid of
+        the cell centroids, when every grid direction has at least two cells.
     ``"element"``
-        A linear function is fitted to the corners of each cell (least squares about
-        the corner mean, exact for a linear field), and for nodal values the cells
-        around each node are averaged: on simplices the result of
-        ``vtkGradientFilter``. Cell-centered values are averaged to the nodes first,
-        which is not exact for a linear field.
+        A linear function is fitted to the distinct corners of each cell (least
+        squares about their mean, exact for a linear field), and for nodal values
+        the cells around each node are averaged, each counted once: on simplices
+        the result of ``vtkGradientFilter``. Cell-centered values are averaged to the
+        nodes first, which is not exact for a linear field.
     ``"least-squares"``
         A linear function is fitted about each point to its neighbors, weighted by
         the inverse square of their distance: for nodal values the nodes that share a
@@ -32,12 +34,35 @@ Methods:
         its normal; at a face with no cell behind it, it is extrapolated from the
         cell with its least-squares gradient. Exact for a linear field where the
         faces are planar and the line between the centroids of every two neighbors
-        meets their face at its centroid, as on rectilinear grids of bricks; not on
-        skewed or irregular cells, nor on warped faces.
+        meets their face at its centroid, as on rectilinear grids of bricks.
+    ``"green-gauss-corrected"``
+        As ``"green-gauss"``, with each interpolated face value corrected from the
+        point between the centroids to the face's centroid with the least-squares
+        gradients of the two cells, interpolated alike: exact for a linear field
+        on cells of planar faces, tetrahedra and skewed cells included.
 
-A zone of lower dimension than its grid, a surface in 3-D, gives the gradient in its
-tangent plane, with no component along the normal: the fits solve for the least-norm
-gradient, and the area vectors of the edges of a surface cell lie in its plane.
+Solving
+    Every fit is solved by the singular value decomposition of its weighted design
+    matrix, not by normal equations, so a resolved direction keeps its precision on
+    cells stretched a million to one. A point whose neighbors span fewer directions
+    than its cells (a cell one layer thick, a singular axis of a grid) has, beyond
+    a ratio of ``1e-9`` between the singular values, a NaN gradient and a warning,
+    not a zero derivative in the direction it lacks.
+
+    A zone of lower dimension than its grid, a surface in 3-D or a curve, is solved
+    in the tangent plane or line of each point: a cell's own, a node's from the
+    cells around it (the leading directions of their tangent projectors, weighted by
+    their measures). The gradient has no component along the normal.
+
+Precision
+    Cell geometry is taken relative to a node of each cell, and the displacement
+    between two cells as the difference of their nodes plus that of their local
+    centroids, so coordinates far from the origin and the order of the nodes do not
+    change the gradient.
+
+Missing values
+    A value that is not finite counts as NaN; its gradient is NaN, and so are the
+    gradients that use it.
 
 Cell geometry
     Every face of a cell is split into triangles about the mean of its distinct
@@ -56,6 +81,7 @@ boundary, or between two zones, has no cell behind it.
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -63,8 +89,8 @@ import numpy as np
 import numpy.typing as npt
 
 from ._constants import ValueLocation, ZoneType
-from ._convert import _blocks, _pairs, cell_to_nodal
-from ._geometry import _pinv_symmetric, positions
+from ._convert import _blocks, _pairs
+from ._geometry import positions
 
 if TYPE_CHECKING:
     from ._zone import Zone
@@ -72,13 +98,24 @@ if TYPE_CHECKING:
 Array = npt.NDArray[Any]
 IntArray = npt.NDArray[np.int64]
 
-METHODS = ("auto", "differences", "element", "least-squares", "green-gauss")
+METHODS = (
+    "auto",
+    "differences",
+    "element",
+    "least-squares",
+    "green-gauss",
+    "green-gauss-corrected",
+)
+_GREEN_GAUSS = ("green-gauss", "green-gauss-corrected")
 
 # Cells or nodes solved at once, bounds the temporary memory
 _CHUNK = 1 << 20
 
 # Neighbor pairs formed at once by the least-squares fit
 _PAIR_CHUNK = 1 << 20
+
+# Smallest ratio of the singular values of a fit that counts a direction as resolved
+_RANK = 1e-9
 
 
 # --------------------------------------------------------------------------------------
@@ -114,9 +151,9 @@ def resolve_method(zone: Zone, location: ValueLocation, method: str) -> str:
             f"along every grid direction; zone {zone.title!r} has dimensions "
             f"{zone.dimensions}. Use method='least-squares'."
         )
-    if method == "green-gauss" and not cell:
+    if method in _GREEN_GAUSS and not cell:
         raise ValueError(
-            "method='green-gauss' differentiates cell-centered values; for nodal "
+            f"method={method!r} differentiates cell-centered values; for nodal "
             "values use 'element' or 'least-squares'."
         )
     return method
@@ -125,6 +162,41 @@ def resolve_method(zone: Zone, location: ValueLocation, method: str) -> str:
 def _cell_differences(zone: Zone) -> bool:
     """Return whether the cell centers of an ORDERED zone can be differenced."""
     return all(n == 1 or n > 2 for n in zone.dimensions)
+
+
+@dataclass
+class _Space:
+    """The coordinates of a zone and the dimensions of its space and its cells.
+
+    Attributes:
+        p: ``(n, 3)`` nodal coordinates, ``float64``, zero beyond the space.
+        space: The number of coordinates of the gradient, 2 or 3.
+        intrinsic: The dimension of the zone's cells.
+    """
+
+    p: Array
+    space: int
+    intrinsic: int
+
+    @property
+    def embedded(self) -> bool:
+        """Whether the cells are of lower dimension than the space."""
+        return 0 < self.intrinsic < self.space
+
+
+def _space(zone: Zone, coords: list[Array]) -> _Space:
+    """Return the coordinates *coords* of *zone* as a :class:`_Space`."""
+    p = np.zeros((zone.num_nodes, 3))
+    for d, c in enumerate(coords[:3]):
+        p[:, d] = c
+    return _Space(p, len(coords), zone.cell_dimension)
+
+
+def centroids(zone: Zone, *, faces: bool = False) -> tuple[Array, Geometry]:
+    """Return the centroid of each cell of *zone*, ``(n, 3)``, and its geometry."""
+    space = _space(zone, positions(zone, 3))
+    geometry = _geometry(zone, space, faces=faces)
+    return space.p[geometry.ref] + geometry.local, geometry
 
 
 def gradient(
@@ -153,37 +225,147 @@ def gradient(
     zone._require_connectivity()
     method = resolve_method(zone, location, method)
     coords = positions(zone, dimension)
-    if method != "differences":  # differences need no origin, and no copy
-        coords = [c - c[0] if c.size else c for c in coords]
-    flat = [v.reshape(-1).astype(np.float64, copy=False) for v in values]
+    space = _space(zone, coords)
+    flat = [
+        np.where(np.isfinite(v), v, np.nan).reshape(-1).astype(np.float64)
+        for v in values
+    ]
     cell = location is ValueLocation.CELL_CENTERED
     if method == "differences":
         if cell:
             cells = tuple(max(n - 1, 1) for n in zone.dimensions)
             centers = _ordered_centroids(zone.dimensions, coords)
-            return _ordered_gradient(
+            out, lost = _ordered_gradient(
                 cells, [centers[:, d] for d in range(dimension)], flat
             )
-        return _ordered_gradient(zone.dimensions, coords, flat)
-    if method == "element":
+        else:
+            out, lost = _ordered_gradient(zone.dimensions, coords, flat)
+    elif method == "element":
+        out, lost = _element(zone, space, flat, cell)
+    elif method == "least-squares":
         if cell:
-            flat = [cell_to_nodal(zone, v, "average").reshape(-1) for v in flat]
-            return _cell_gradient(zone, coords, flat)
-        per_cell = _cell_gradient(zone, coords, flat)
-        return [
-            [cell_to_nodal(zone, g, "average").reshape(-1) for g in row]
-            for row in per_cell
-        ]
-    if method == "least-squares":
-        if cell:
-            centers = _geometry(zone, coords).centroid
-            points = [centers[:, d] for d in range(dimension)]
-            return _least_squares(_incidence(zone), points, flat)
-        return _least_squares(_incidence(zone).T.tocsr(), coords, flat)
-    geometry = _geometry(zone, coords, faces=True)
-    points = [geometry.centroid[:, d] for d in range(dimension)]
-    fitted = _least_squares(_incidence(zone), points, flat)
-    return _green_gauss(geometry, flat, fitted, dimension)
+            geometry = _geometry(zone, space)
+            frames = _cell_frames(zone, space, geometry)
+            out, ok = _least_squares(
+                _incidence(zone), space, geometry.ref, geometry.local, frames, flat
+            )
+        else:
+            frames = _node_frames(zone, space)
+            out, ok = _least_squares(
+                _incidence(zone).T.tocsr(), space, None, None, frames, flat
+            )
+        lost = int((~ok).sum())
+    else:
+        geometry = _geometry(zone, space, faces=True)
+        frames = _cell_frames(zone, space, geometry)
+        fitted, ok = _least_squares(
+            _incidence(zone), space, geometry.ref, geometry.local, frames, flat
+        )
+        out = _green_gauss(
+            geometry, space, flat, fitted, ok, method == "green-gauss-corrected"
+        )
+        lost = int((geometry.measure <= 0).sum())
+    for v, row in zip(flat, out, strict=True):
+        bad = np.isnan(v)
+        if bad.any():
+            for g in row:
+                g[bad] = np.nan
+    if lost:
+        kind = "cells" if cell else "nodes"
+        warnings.warn(
+            f"{lost} {kind} of zone {zone.title!r} have neighbors along fewer "
+            f"directions than the zone's {space.intrinsic}-D cells, or no measure: "
+            "their gradients are NaN.",
+            stacklevel=3,
+        )
+    return out
+
+
+# --------------------------------------------------------------------------------------
+# Solving fits
+# --------------------------------------------------------------------------------------
+
+
+def _solve(a: Array, b: Array) -> tuple[Array, npt.NDArray[np.bool_]]:
+    """Return the least-squares solutions of the stacked systems ``a x = b``.
+
+    Args:
+        a: ``(n, r, k)`` design matrices, zero rows for padding.
+        b: ``(n, r, m)`` right-hand sides.
+
+    Returns:
+        ``(n, k, m)`` solutions by singular value decomposition, NaN where the
+        singular values are farther apart than :data:`_RANK`, and where they are
+        not.
+    """
+    n, rows, k = a.shape
+    if rows < k:
+        a = np.concatenate([a, np.zeros((n, k - rows, k))], axis=1)
+        b = np.concatenate([b, np.zeros((n, k - rows, b.shape[2]))], axis=1)
+    if n == 0:
+        return np.zeros((0, k, b.shape[2])), np.zeros(0, dtype=bool)
+    u, s, vt = np.linalg.svd(a, full_matrices=False)
+    top = s[:, :1]
+    ok = (s[:, -1] > _RANK * top[:, 0]) & (top[:, 0] > 0)
+    inverse = np.divide(1.0, s, out=np.zeros_like(s), where=s > _RANK * top)
+    # In two steps: one einsum of four operands is many times slower
+    ub = np.einsum("nrj,nrm->njm", u, b) * inverse[:, :, None]
+    x = np.einsum("nji,njm->nim", vt, ub)
+    x[~ok] = np.nan
+    return x, ok
+
+
+def _basis(normal: Array) -> Array:
+    """Return two unit vectors across each unit *normal*, ``(n, 3, 2)``."""
+    axis = np.argmin(np.abs(normal), axis=1)
+    e = np.zeros_like(normal)
+    e[np.arange(len(normal)), axis] = 1.0
+    t1 = e - np.einsum("ij,ij->i", e, normal)[:, None] * normal
+    t1 /= np.linalg.norm(t1, axis=1, keepdims=True)
+    t2 = np.cross(normal, t1)
+    return np.stack([t1, t2], -1)
+
+
+def _cell_frames(zone: Zone, space: _Space, geometry: Geometry) -> Array | None:
+    """Return the tangent basis of each cell, ``(n, space, k)``, ``None`` if full."""
+    if not space.embedded:
+        return None
+    if space.intrinsic == 2:
+        assert geometry.normal is not None
+        return _basis(geometry.normal)[:, : space.space]
+    blocks = _blocks(zone)
+    assert blocks is not None  # narrowed: curves are not poly zones
+    tangent = np.empty((zone.num_elements, 3))
+    for first, corners in blocks:
+        t = space.p[corners[-1]] - space.p[corners[0]]
+        tangent[first : first + len(t)] = t
+    tangent /= np.maximum(np.linalg.norm(tangent, axis=1, keepdims=True), 1e-300)
+    return tangent[:, : space.space, None]
+
+
+def _node_frames(zone: Zone, space: _Space) -> Array | None:
+    """Return the tangent basis of each node, ``(n, space, k)``, ``None`` if full.
+
+    The leading eigenvectors of the sum of the tangent projectors of the cells
+    around the node, weighted by their measures.
+    """
+    if not space.embedded:
+        return None
+    geometry = _geometry(zone, space)
+    frames = _cell_frames(zone, space, geometry)
+    assert frames is not None
+    cells, nodes = _distinct_pairs(zone)
+    weight = geometry.measure[cells]
+    d = space.space
+    m = np.empty((zone.num_nodes, d, d))
+    for i in range(d):
+        for j in range(i, d):
+            share = np.einsum("nk,nk->n", frames[:, i], frames[:, j])
+            m[:, i, j] = m[:, j, i] = np.bincount(
+                nodes, weights=weight * share[cells], minlength=zone.num_nodes
+            )
+    _, vectors = np.linalg.eigh(m)
+    return vectors[:, :, d - space.intrinsic :]
 
 
 # --------------------------------------------------------------------------------------
@@ -193,23 +375,27 @@ def gradient(
 
 def _ordered_gradient(
     dims: tuple[int, ...], coords: list[Array], values: list[Array]
-) -> list[list[Array]]:
+) -> tuple[list[list[Array]], int]:
     """Return the gradients of *values* on the IJK grid *dims* of points *coords*.
 
     The grid is taken in slabs across its first axis of more than one point, with
     a point more on each side, which bounds the memory and gives the differences of
     the whole grid.
+
+    Returns:
+        The gradients, and the number of points whose metrics are singular.
     """
     axes = [axis for axis, n in enumerate(dims) if n > 1]
     count = math.prod(dims)
     if not axes:
         zeros = np.zeros(count)
-        return [[zeros.copy() for _ in coords] for _ in values]
+        return [[zeros.copy() for _ in coords] for _ in values], 0
     lead = axes[0]
     rows = dims[lead]
     plane = count // rows  # contiguous: the axes before *lead* have one point
     step = max(1, _CHUNK // (4 * plane))
     out = [[np.empty(count) for _ in coords] for _ in values]
+    lost = 0
     for lo in range(0, rows, step):
         hi = min(lo + step, rows)
         # A point more on each side, three at least for the second-order ends
@@ -220,44 +406,90 @@ def _ordered_gradient(
         sub[lead] = last - first
         take = slice(first * plane, last * plane)
         keep = slice((lo - first) * plane, (hi - first) * plane)
-
-        def along(
-            array: Array, sub: list[int] = sub, take: slice = take, keep: slice = keep
-        ) -> list[Array]:
-            block = array[take].reshape(sub)
-            return [
-                np.asarray(
-                    np.gradient(block, axis=a, edge_order=2 if dims[a] > 2 else 1)
-                ).reshape(-1)[keep]
-                for a in axes
+        blocks_c = [c[take].reshape(sub) for c in coords]
+        blocks_v = [v[take].reshape(sub) for v in values]
+        # [a][d] and [a][m]: the derivatives along each axis
+        jac: list[list[Array]] = []
+        dval: list[list[Array]] = []
+        for a in axes:
+            order = 2 if dims[a] > 2 else 1
+            gc = [
+                np.asarray(np.gradient(b, axis=a, edge_order=order)) for b in blocks_c
             ]
-
-        jac = [along(c) for c in coords]  # jac[d][a]
-        # j: (n, d, a); the gradient of f is J (JᵀJ)⁺ df
-        j = np.stack([np.stack(row, -1) for row in jac], 1)
-        coef = j @ _pinv_symmetric(np.swapaxes(j, 1, 2) @ j)
+            gv = [
+                np.asarray(np.gradient(b, axis=a, edge_order=order)) for b in blocks_v
+            ]
+            if order == 2:
+                ends = (a != lead or first == 0, a != lead or last == rows)
+                _first_order_ends(blocks_c, blocks_v, gc, gv, a, ends)
+            jac.append([g.reshape(-1)[keep] for g in gc])
+            dval.append([g.reshape(-1)[keep] for g in gv])
+        # j: (n, d, a); the gradient g solves Jᵀ g = df in the span of J
+        j = np.stack([np.stack(column, -1) for column in jac], -1)
+        u, s, vt = np.linalg.svd(j, full_matrices=False)
+        top = s[:, :1]
+        ok = s[:, -1] > _RANK * top[:, 0]
+        inverse = np.divide(1.0, s, out=np.zeros_like(s), where=s > _RANK * top)
         part = slice(lo * plane, hi * plane)
-        for m, v in enumerate(values):
-            df = np.stack(along(v), -1)
-            g = np.einsum("nda,na->nd", coef, df)
+        lost += int((~ok).sum())
+        for m in range(len(values)):
+            df = np.stack([dval[k][m] for k in range(len(axes))], -1)
+            g = np.einsum("ndj,nj->nd", u, inverse * np.einsum("nja,na->nj", vt, df))
+            g[~ok] = np.nan
             for d in range(len(coords)):
                 out[m][d][part] = g[:, d]
-    return out
+    return out, lost
+
+
+def _first_order_ends(
+    coords: list[Array],
+    values: list[Array],
+    gc: list[Array],
+    gv: list[Array],
+    axis: int,
+    ends: tuple[bool, bool],
+) -> None:
+    """Difference the ends of *axis* to first order where second order fails.
+
+    At an end where the second-order derivative of the coordinates along the axis
+    is less than half the first-order step, along it, the grid is clustered toward
+    the end so much that the one-sided quadratic turns back; there the coordinates
+    and the values are both differenced to first order.
+    """
+    for at, end in enumerate(ends):
+        if not end:
+            continue
+        near, next_ = (0, 1) if at == 0 else (-1, -2)
+        sign = 1.0 if at == 0 else -1.0
+        step = [
+            sign * (np.moveaxis(c, axis, 0)[next_] - np.moveaxis(c, axis, 0)[near])
+            for c in coords
+        ]
+        second = [np.moveaxis(g, axis, 0)[near] for g in gc]
+        along = sum(s * t for s, t in zip(second, step, strict=True))
+        length = sum(t * t for t in step)
+        bad = along < 0.5 * length
+        if not np.any(bad):
+            continue
+        for g, t in zip(gc, step, strict=True):
+            np.moveaxis(g, axis, 0)[near][bad] = t[bad]
+        for g, v in zip(gv, values, strict=True):
+            moved = np.moveaxis(v, axis, 0)
+            first = sign * (moved[next_] - moved[near])
+            np.moveaxis(g, axis, 0)[near][bad] = first[bad]
 
 
 def _ordered_centroids(dims: tuple[int, ...], coords: list[Array]) -> Array:
-    """Return the centroids of the cells of an ORDERED zone, ``(n, 3)``, in slabs."""
+    """Return the cell centroids of an ORDERED zone from its first node, in slabs."""
     from ._convert import _ordered_block
     from ._integrals import _ORDERED_ORDER
 
     cells = tuple(max(n - 1, 1) for n in dims)
     count = math.prod(cells)
-    p = np.zeros((math.prod(dims), 3))
+    origin = np.array([c[0] for c in coords[:3]] + [0.0] * (3 - len(coords[:3])))
     axes = [axis for axis, n in enumerate(dims) if n > 1]
     if not axes:
-        for d, c in enumerate(coords[:3]):
-            p[:, d] = c
-        return p
+        return np.zeros((count, 3))
     lead = axes[0]
     rows = cells[lead]
     node_plane = math.prod(dims) // dims[lead]
@@ -275,12 +507,10 @@ def _ordered_centroids(dims: tuple[int, ...], coords: list[Array]) -> Array:
             q[:, d] = c[nodes]
         _, corners = _ordered_block((sub[0], sub[1], sub[2]))
         listed = [corners[i] for i in order]
-        size = listed[0].size
-        mean = np.mean([q[c] for c in listed], axis=0)
-        sides = [_corner_sides(0, listed)]
-        out[lo * cell_plane : hi * cell_plane] = _assemble(
-            sides, q, mean, size, faces=False
-        ).centroid
+        ref = listed[0].astype(np.int64)
+        mean = np.mean([q[c] - q[ref] for c in listed], axis=0)
+        geometry = _assemble([_corner_sides(0, listed)], q, ref, mean, ref.size)
+        out[lo * cell_plane : hi * cell_plane] = (q[ref] - origin) + geometry.local
     return out
 
 
@@ -289,72 +519,131 @@ def _ordered_centroids(dims: tuple[int, ...], coords: list[Array]) -> Array:
 # --------------------------------------------------------------------------------------
 
 
-def _cell_gradient(
-    zone: Zone, coords: list[Array], values: list[Array]
-) -> list[list[Array]]:
+def _element(
+    zone: Zone, space: _Space, values: list[Array], cell: bool
+) -> tuple[list[list[Array]], int]:
+    """Return the element gradients: cell fits, averaged to the nodes for nodes."""
+    cells, nodes = _distinct_pairs(zone)
+    frames = None
+    if space.embedded:
+        frames = _cell_frames(zone, space, _geometry(zone, space))
+    if cell:
+        values = [_to_nodes(zone, cells, nodes, v) for v in values]
+    per_cell, ok = _cell_fits(zone, space, values, frames)
+    if cell:
+        return per_cell, int((~ok).sum())
+    weight = ok[cells].astype(np.float64)
+    used = np.bincount(nodes, weights=weight, minlength=zone.num_nodes)
+    out = []
+    for row in per_cell:
+        out.append([
+            np.divide(
+                np.bincount(
+                    nodes, weights=np.where(ok, g, 0.0)[cells], minlength=zone.num_nodes
+                ),
+                used,
+                out=np.full(zone.num_nodes, np.nan),
+                where=used > 0,
+            )
+            for g in row
+        ])
+    node_frames = _node_frames(zone, space)
+    if node_frames is not None:
+        for row in out:
+            g = np.stack(row, -1)
+            g = np.einsum("ndk,nek,ne->nd", node_frames, node_frames, g)
+            for d in range(len(row)):
+                row[d][:] = g[:, d]
+    return out, int((used == 0).sum())
+
+
+def _to_nodes(zone: Zone, cells: IntArray, nodes: IntArray, values: Array) -> Array:
+    """Return cell *values* averaged to the nodes, each cell once at each node."""
+    used = np.bincount(nodes, minlength=zone.num_nodes)
+    total = np.bincount(nodes, weights=values[cells], minlength=zone.num_nodes)
+    return np.divide(total, used, out=np.full(zone.num_nodes, np.nan), where=used > 0)
+
+
+def _cell_loops(zone: Zone) -> list[tuple[int, IntArray, npt.NDArray[np.bool_]]]:
+    """Return the corners of the cells: first cell, ``(n, w)`` nodes, distinct mask.
+
+    Repeated corners are masked; a poly cell's nodes are padded with its first.
+    """
+    blocks = _blocks(zone)
+    if blocks is not None:
+        out = []
+        for first, corners in blocks:
+            size = corners[0].size
+            step = max(1, _CHUNK // (4 * len(corners)))
+            for start in range(0, size, step):
+                stop = min(start + step, size)
+                loop = np.column_stack([c[start:stop] for c in corners]).astype(
+                    np.int64
+                )
+                out.append((first + start, loop, ~_repeated(loop)))
+        return out
+    cells, nodes = _distinct_pairs(zone)
+    count = zone.num_elements
+    used = np.bincount(cells, minlength=count)
+    width = int(used.max()) if used.size else 1
+    starts = np.zeros(count + 1, dtype=np.int64)
+    np.cumsum(used, out=starts[1:])
+    position = np.arange(cells.size) - starts[cells]
+    loop = np.empty((count, max(width, 1)), dtype=np.int64)
+    loop[:] = nodes[np.minimum(starts[:-1], max(cells.size - 1, 0))][:, None]
+    loop[cells, position] = nodes
+    mask = np.zeros(loop.shape, dtype=bool)
+    mask[cells, position] = True
+    return [(0, loop, mask)]
+
+
+def _cell_fits(
+    zone: Zone, space: _Space, values: list[Array], frames: Array | None
+) -> tuple[list[list[Array]], npt.NDArray[np.bool_]]:
     """Return the gradient in each cell of the linear fit to the nodal *values*."""
     count = zone.num_elements
-    dim = len(coords)
-    out = [[np.empty(count) for _ in range(dim)] for _ in values]
+    d = space.space
+    out = [[np.empty(count) for _ in range(d)] for _ in values]
+    ok = np.zeros(count, dtype=bool)
+    for first, loop, keep in _cell_loops(zone):
+        rows = slice(first, first + len(loop))
+        weight = keep.astype(np.float64)
+        used = weight.sum(axis=1, keepdims=True)
+        ref = loop[:, :1]
+        q = (space.p[loop] - space.p[ref])[..., :d]
+        q -= np.einsum("nw,nwd->nd", weight, q)[:, None] / used[..., None]
+        q *= weight[..., None]
+        f = np.stack([v[loop] - v[ref] for v in values], -1)
+        f -= np.einsum("nw,nwm->nm", weight, f)[:, None] / used[..., None]
+        f *= weight[..., None]
+        if frames is not None:
+            q = np.einsum("nwd,ndk->nwk", q, frames[rows])
+        x, fitted = _solve(q, f)
+        if frames is not None:
+            x = np.einsum("ndk,nkm->ndm", frames[rows], x)
+        ok[rows] = fitted
+        for m in range(len(values)):
+            for a in range(d):
+                out[m][a][rows] = x[:, a, m]
+    return out, ok
+
+
+def _distinct_pairs(zone: Zone) -> tuple[IntArray, IntArray]:
+    """Return ``(cells, nodes)``, each node of each cell once."""
     blocks = _blocks(zone)
     if blocks is None:
         cells, nodes = _pairs(zone)
-        _fit_pairs(cells, nodes, count, coords, values, out)
-        return out
+        return cells.astype(np.int64), nodes.astype(np.int64)
+    parts_c, parts_n = [], []
     for first, corners in blocks:
-        size = corners[0].size
-        for start in range(0, size, _CHUNK):
-            stop = min(start + _CHUNK, size)
-            rows = [corner[start:stop] for corner in corners]
-            p = np.stack([np.stack([c[r] for c in coords], -1) for r in rows], 1)
-            f = np.stack([np.stack([v[r] for v in values], -1) for r in rows], 1)
-            p -= p.mean(axis=1, keepdims=True)
-            f -= f.mean(axis=1, keepdims=True)
-            pt = np.swapaxes(p, 1, 2)
-            g = _pinv_symmetric(pt @ p) @ (pt @ f)  # (n, d, m)
-            for m in range(len(values)):
-                for d in range(dim):
-                    out[m][d][first + start : first + stop] = g[:, d, m]
-    return out
-
-
-def _fit_pairs(
-    cells: Array,
-    nodes: Array,
-    count: int,
-    coords: list[Array],
-    values: list[Array],
-    out: list[list[Array]],
-) -> None:
-    """Fill *out* with the cell gradients of a poly zone from its (cell, node) pairs."""
-    used = np.bincount(cells, minlength=count).astype(np.float64)
-    used[used == 0] = 1.0
-
-    def centered(array: Array) -> Array:
-        mean = np.bincount(cells, weights=array[nodes], minlength=count) / used
-        return array[nodes] - mean[cells]
-
-    dp = [centered(c) for c in coords]
-    df = [centered(v) for v in values]
-    dim = len(coords)
-    m = np.empty((count, dim, dim))
-    for a in range(dim):
-        for b in range(a, dim):
-            m[:, a, b] = m[:, b, a] = np.bincount(
-                cells, weights=dp[a] * dp[b], minlength=count
-            )
-    inv = _pinv_symmetric(m)
-    for k, f in enumerate(df):
-        rhs = np.stack(
-            [
-                np.bincount(cells, weights=dp[a] * f, minlength=count)
-                for a in range(dim)
-            ],
-            -1,
+        loop = np.column_stack(corners).astype(np.int64)
+        keep = ~_repeated(loop)
+        rows = np.broadcast_to(
+            np.arange(first, first + len(loop), dtype=np.int64)[:, None], loop.shape
         )
-        g = np.einsum("nab,nb->na", inv, rhs)
-        for d in range(dim):
-            out[k][d][:] = g[:, d]
+        parts_c.append(rows[keep])
+        parts_n.append(loop[keep])
+    return np.concatenate(parts_c), np.concatenate(parts_n)
 
 
 # --------------------------------------------------------------------------------------
@@ -377,19 +666,29 @@ def _incidence(zone: Zone) -> Any:
 
 
 def _least_squares(
-    incidence: Any, points: list[Array], values: list[Array]
-) -> list[list[Array]]:
+    incidence: Any,
+    space: _Space,
+    ref: IntArray | None,
+    local: Array | None,
+    frames: Array | None,
+    values: list[Array],
+) -> tuple[list[list[Array]], npt.NDArray[np.bool_]]:
     """Return the weighted least-squares gradient of *values* at each row's point.
 
     The neighbors of a row are the other rows of *incidence* that share a column with
     it: the cells that share a node with a cell, the nodes that share a cell with a
-    node. Each is weighted by the inverse square of its distance. A point with no
-    neighbor at a distance has a NaN gradient, a direction no neighbor lies along a
-    zero derivative.
+    node. Each is weighted by the inverse square of its distance. A row's point is
+    the node *ref* plus the offset *local*, or the node of the row itself.
+
+    Returns:
+        The gradients, NaN where the neighbors leave a direction unresolved, and
+        where they resolve every direction.
     """
     count = incidence.shape[0]
-    dim = len(points)
-    out = [[np.empty(count) for _ in range(dim)] for _ in values]
+    d = space.space
+    k = d if frames is None else frames.shape[2]
+    out = [[np.empty(count) for _ in range(d)] for _ in values]
+    ok = np.zeros(count, dtype=bool)
     across = incidence.T.tocsr()
     per_row = np.diff(incidence.indptr)
     # Rows whose neighbor pairs fit in one chunk, estimated from their columns
@@ -402,34 +701,49 @@ def _least_squares(
         col = block.col.astype(np.int64)
         apart = row + start != col
         row, col = row[apart], col[apart]
-        size = stop - start
+        order = np.argsort(row, kind="stable")
+        row, col = row[order], col[order]
         here = row + start
-        d = [p[col] - p[here] for p in points]
-        r2 = sum(x * x for x in d)
-        weight = np.divide(1.0, r2, out=np.zeros_like(r2), where=r2 > 0)
-        m = np.empty((size, dim, dim))
-        for a in range(dim):
-            for b in range(a, dim):
-                m[:, a, b] = m[:, b, a] = np.bincount(
-                    row, weights=weight * d[a] * d[b], minlength=size
-                )
-        inv = _pinv_symmetric(m)
-        lost = ~np.any(m.reshape(size, -1) != 0, axis=1)
-        for k, v in enumerate(values):
-            df = (v[col] - v[here]) * weight
-            rhs = np.stack(
-                [
-                    np.bincount(row, weights=df * d[a], minlength=size)
-                    for a in range(dim)
-                ],
-                -1,
-            )
-            g = np.einsum("nab,nb->na", inv, rhs)
-            g[lost] = np.nan
-            g[~np.isfinite(v[start:stop])] = np.nan
-            for a in range(dim):
-                out[k][a][start:stop] = g[:, a]
-    return out
+        if ref is None:
+            delta = space.p[col] - space.p[here]
+        else:
+            assert local is not None
+            delta = space.p[ref[col]] - space.p[ref[here]] + (local[col] - local[here])
+        delta = delta[:, :d]
+        distance = np.linalg.norm(delta, axis=1)
+        weight = np.divide(
+            1.0, distance, out=np.zeros_like(distance), where=distance > 0
+        )
+        if frames is not None:
+            delta = np.einsum("nd,ndk->nk", delta, frames[here])
+        design = delta * weight[:, None]
+        rhs = np.stack([(v[col] - v[here]) * weight for v in values], -1)
+        size = stop - start
+        counts = np.bincount(row, minlength=size)
+        first = np.zeros(size + 1, dtype=np.int64)
+        np.cumsum(counts, out=first[1:])
+        position = np.arange(row.size) - first[row]
+        # Rows of a similar number of neighbors solved together, padded to the most
+        bucket = np.ceil(np.log2(np.maximum(counts, 1))).astype(np.int64)
+        for b in np.unique(bucket):
+            members = np.flatnonzero(bucket == b)
+            slot = np.full(size, -1, dtype=np.int64)
+            slot[members] = np.arange(members.size)
+            width = int(counts[members].max()) if members.size else 1
+            chosen = slot[row] >= 0
+            a = np.zeros((members.size, max(width, 1), k))
+            f = np.zeros((members.size, max(width, 1), len(values)))
+            a[slot[row[chosen]], position[chosen]] = design[chosen]
+            f[slot[row[chosen]], position[chosen]] = rhs[chosen]
+            x, fitted = _solve(a, f)
+            points = members + start
+            if frames is not None:
+                x = np.einsum("ndk,nkm->ndm", frames[points], x)
+            ok[points] = fitted
+            for m in range(len(values)):
+                for axis in range(d):
+                    out[m][axis][points] = x[:, axis, m]
+    return out, ok
 
 
 # --------------------------------------------------------------------------------------
@@ -478,17 +792,23 @@ class _Sides:
 class Geometry:
     """The measure and centroid of each cell, and optionally its sides.
 
+    Positions are relative to a node of each cell, its reference node.
+
     Attributes:
         measure: Length, area or volume of each cell.
-        centroid: ``(n, 3)`` centroid of each cell.
+        ref: The reference node of each cell.
+        local: ``(n, 3)`` centroid of each cell from its reference node.
+        normal: ``(n, 3)`` unit normal of each surface cell, else ``None``.
         cell: The cell of each side, for faces.
         area: ``(s, 3)`` outward area vector of each side.
-        centre: ``(s, 3)`` centroid of each side's face.
+        centre: ``(s, 3)`` centroid of each side's face from its cell's reference.
         other: The side across the face, ``-1`` at a face with no cell behind it.
     """
 
     measure: Array
-    centroid: Array
+    ref: IntArray
+    local: Array
+    normal: Array | None = None
     cell: IntArray | None = None
     area: Array | None = None
     centre: Array | None = None
@@ -522,7 +842,7 @@ def _sides(zone: Zone) -> list[_Sides]:
     return [_corner_sides(first, corners) for first, corners in listed]
 
 
-def _corner_sides(first: int, corners: list[IntArray]) -> _Sides:
+def _corner_sides(first: int, corners: list[Array]) -> _Sides:
     """Return the sides of cells given as a brick, loop or segment of *corners*."""
     width = len(corners)
     count = corners[0].size
@@ -583,58 +903,75 @@ def _poly_sides(zone: Zone, conn: Any) -> _Sides:
     )
 
 
-def _geometry(zone: Zone, coords: list[Array], *, faces: bool = False) -> Geometry:
+def _geometry(zone: Zone, space: _Space, *, faces: bool = False) -> Geometry:
     """Return the measure and centroid of each cell, and with *faces* its sides."""
-    p = np.zeros((zone.num_nodes, 3))
-    for d, c in enumerate(coords[:3]):
-        p[:, d] = c
+    p = space.p
+    ref, mean = _means(zone, p)
     listed = _sides(zone)
-    geometry = _assemble(listed, p, _means(zone, p), zone.num_elements, faces=faces)
+    geometry = _assemble(listed, p, ref, mean, zone.num_elements, faces=faces)
     if faces:
         geometry.other = _match(listed)
     return geometry
 
 
-def _means(zone: Zone, p: Array) -> Array:
-    """Return the mean of the distinct nodes of each cell, ``(n, 3)``."""
+def _means(zone: Zone, p: Array) -> tuple[IntArray, Array]:
+    """Return a reference node of each cell, and the mean of its distinct nodes.
+
+    The mean is from the reference node, ``(n, 3)``.
+    """
     count = zone.num_elements
-    blocks = _blocks(zone)
-    if blocks is None:
-        cells, nodes = _pairs(zone)
-        width = max(zone.num_nodes, 1)
-        cells, nodes = np.divmod(
-            np.unique(cells.astype(np.int64) * width + nodes), width
-        )
+    ref = np.zeros(count, dtype=np.int64)
+    mean = np.zeros((count, 3))
+    if _blocks(zone) is None:
+        cells, nodes = _distinct_pairs(zone)
+        cells_first, at = np.unique(cells, return_index=True)
+        ref[cells_first] = nodes[at]
         used = np.maximum(np.bincount(cells, minlength=count), 1)[:, None]
-        return (
+        offset = p[nodes] - p[ref[cells]]
+        mean[:] = (
             np.column_stack([
-                np.bincount(cells, weights=p[nodes, d], minlength=count)
+                np.bincount(cells, weights=offset[:, d], minlength=count)
                 for d in range(3)
             ])
             / used
         )
-    mean = np.empty((count, 3))
-    for first, corners in blocks:
-        size = corners[0].size
-        for start in range(0, size, max(1, _CHUNK // 8)):
-            stop = min(start + max(1, _CHUNK // 8), size)
-            loop = np.column_stack([c[start:stop] for c in corners])
-            keep = (~_repeated(loop)).astype(np.float64)
-            mean[first + start : first + stop] = (
-                np.einsum("ik,ikd->id", keep, p[loop]) / keep.sum(axis=1)[:, None]
-            )
-    return mean
+        return ref, mean
+    for first, loop, keep in _cell_loops(zone):
+        rows = slice(first, first + len(loop))
+        ref[rows] = loop[:, 0]
+        weight = keep.astype(np.float64)
+        q = p[loop] - p[loop[:, :1]]
+        mean[rows] = np.einsum("nw,nwd->nd", weight, q) / weight.sum(axis=1)[:, None]
+    return ref, mean
+
+
+def _add(total: Array, cells: IntArray, weights: Array) -> None:
+    """Add *weights* into *total* at *cells*, over the range of cells touched."""
+    if not cells.size:
+        return
+    lo, hi = int(cells.min()), int(cells.max()) + 1
+    total[lo:hi] += np.bincount(cells - lo, weights=weights, minlength=hi - lo)
 
 
 def _assemble(
-    listed: list[_Sides], p: Array, mean: Array, count: int, *, faces: bool
+    listed: list[_Sides],
+    p: Array,
+    ref: IntArray,
+    mean: Array,
+    count: int,
+    *,
+    faces: bool = False,
 ) -> Geometry:
     """Return the measure and centroid of *count* cells from their sides."""
     measure = np.zeros(count)
     moment = np.zeros((count, 3))
+    normal: Array | None = None
     sided: list[tuple[_Sides, Array, Array]] = []
     for sides in listed:
-        unit = _cell_normals(sides, p, mean, count) if sides.dimension == 2 else None
+        unit = None
+        if sides.dimension == 2:
+            unit = _cell_normals(sides, p, ref, mean, count)
+            normal = unit
         total = len(sides.cell)
         step = max(1, _CHUNK // 4)
         # Kept for the faces, else one chunk's worth reused
@@ -647,31 +984,29 @@ def _assemble(
             held = sides.cell[part]
             into = part if faces else slice(0, part.stop - part.start)
             size, middle = _side_pieces(
+                p[sides.loop[part]] - p[ref[held]][:, None],
                 sides.loop[part],
                 sides.sign[part],
                 sides.dimension,
-                p,
                 mean[held],
                 None if unit is None else unit[held],
                 area[into],
                 centre[into],
             )
-            measure += np.bincount(held, weights=size, minlength=count)
+            _add(measure, held, size)
             for d in range(3):
-                moment[:, d] += np.bincount(
-                    held, weights=size * middle[:, d], minlength=count
-                )
+                _add(moment[:, d], held, size * middle[:, d])
         sided.append((sides, area, centre))
     flipped = measure < 0
     measure = np.abs(measure)
-    centroid = np.divide(
+    local = np.divide(
         moment,
         np.where(flipped, -measure, measure)[:, None],
         out=mean.copy(),
         where=measure[:, None] > 0,
     )
     if not faces:
-        return Geometry(measure, centroid)
+        return Geometry(measure, ref, local, normal)
     cell = (
         np.concatenate([s.cell for s, _, _ in sided])
         if sided
@@ -680,30 +1015,34 @@ def _assemble(
     area = np.concatenate([a for _, a, _ in sided]) if sided else np.zeros((0, 3))
     centre = np.concatenate([c for _, _, c in sided]) if sided else np.zeros((0, 3))
     area[flipped[cell]] *= -1
-    return Geometry(measure, centroid, cell, area, centre)
+    return Geometry(measure, ref, local, normal, cell, area, centre)
 
 
-def _cell_normals(sides: _Sides, p: Array, mean: Array, count: int) -> Array:
+def _cell_normals(
+    sides: _Sides, p: Array, ref: IntArray, mean: Array, count: int
+) -> Array:
     """Return the unit normal of each surface cell, from the triangles of its edges."""
     normal = np.zeros((count, 3))
     total = len(sides.cell)
-    for start in range(0, total, max(1, _CHUNK // 4)):
-        part = slice(start, min(start + max(1, _CHUNK // 4), total))
+    step = max(1, _CHUNK // 4)
+    for start in range(0, total, step):
+        part = slice(start, min(start + step, total))
         held = sides.cell[part]
         loop = sides.loop[part]
-        a, b = p[loop[:, 0]] - mean[held], p[loop[:, 1]] - mean[held]
+        origin = p[ref[held]] + mean[held]
+        a, b = p[loop[:, 0]] - origin, p[loop[:, 1]] - origin
         twice = np.cross(a, b) * sides.sign[part, None]
         for d in range(3):
-            normal[:, d] += np.bincount(held, weights=twice[:, d], minlength=count)
+            _add(normal[:, d], held, twice[:, d])
     size = np.linalg.norm(normal, axis=1, keepdims=True)
     return np.divide(normal, size, out=np.zeros_like(normal), where=size > 0)
 
 
 def _side_pieces(
+    q: Array,
     loop: IntArray,
     sign: Array,
     dimension: int,
-    p: Array,
     base: Array,
     unit: Array | None,
     area: Array,
@@ -712,21 +1051,21 @@ def _side_pieces(
     """Fill the outward *area* vector and *centre* of each side's face.
 
     Args:
-        loop: The nodes of each side's face.
+        q: ``(n, w, 3)`` the nodes of each side's face, from its cell's reference.
+        loop: ``(n, w)`` the numbers of those nodes.
         sign: ``+1`` where the loop runs around the outward normal, else ``-1``.
         dimension: The dimension of the cells.
-        p: ``(n, 3)`` nodal coordinates.
-        base: The mean of the nodes of each side's cell.
+        base: The mean of the nodes of each side's cell, from its reference.
         unit: The unit normal of each side's surface cell, for 2-D cells.
         area: Filled with the area vectors.
-        centre: Filled with the centroids of the faces.
+        centre: Filled with the centroids of the faces, from the reference.
 
     Returns:
         The signed measure and the centroid of the piece of the cell from *base*
         through each side: half a segment, a triangle, or tetrahedra.
     """
     if dimension == 1:
-        centre[:] = p[loop[:, 0]]
+        centre[:] = q[:, 0]
         out = centre - base
         length = np.linalg.norm(out, axis=1, keepdims=True)
         np.divide(out, length, out=area, where=length > 0)
@@ -734,23 +1073,23 @@ def _side_pieces(
         return np.einsum("ij,ij->i", area, out), base + 0.5 * out
     if dimension == 2:
         assert unit is not None
-        a, b = p[loop[:, 0]], p[loop[:, 1]]
+        a, b = q[:, 0], q[:, 1]
         area[:] = np.cross(b - a, unit) * sign[:, None]
         centre[:] = 0.5 * (a + b)
         # area · (centre - base) / 2 is the triangle's area, with the outward edge
         return 0.5 * np.einsum("ij,ij->i", area, centre - base), (base + a + b) / 3
     # A face: triangles from the mean of its distinct nodes to each edge, and the
     # tetrahedra from them to the cell's mean
-    width = loop.shape[1]
+    width = q.shape[1]
     keep = ~_repeated(loop)
-    middle = np.einsum("ik,ikd->id", keep.astype(np.float64), p[loop])
+    middle = np.einsum("ik,ikd->id", keep.astype(np.float64), q)
     middle /= keep.sum(axis=1)[:, None]
     area[:] = 0.0
-    size = np.zeros(len(loop))
+    size = np.zeros(len(q))
     moment = np.zeros_like(middle)
     triangles: list[tuple[Array, Array]] = []
     for k in range(width):
-        a, b = p[loop[:, k]], p[loop[:, (k + 1) % width]]
+        a, b = q[:, k], q[:, (k + 1) % width]
         t = 0.5 * np.cross(a - middle, b - middle) * sign[:, None]
         c = (middle + a + b) / 3
         area += t
@@ -762,7 +1101,7 @@ def _side_pieces(
     norm = np.linalg.norm(area, axis=1, keepdims=True)
     face_unit = np.divide(area, norm, out=np.zeros_like(area), where=norm > 0)
     weighted = np.zeros_like(middle)
-    shares = np.zeros(len(loop))
+    shares = np.zeros(len(q))
     for t, c in triangles:
         share = np.einsum("ij,ij->i", t, face_unit)
         weighted += share[:, None] * c
@@ -829,13 +1168,20 @@ def _match(sides: list[_Sides]) -> IntArray:
 
 
 def _green_gauss(
-    geometry: Geometry, values: list[Array], fitted: list[list[Array]], dimension: int
+    geometry: Geometry,
+    space: _Space,
+    values: list[Array],
+    fitted: list[list[Array]],
+    resolved: npt.NDArray[np.bool_],
+    corrected: bool,
 ) -> list[list[Array]]:
     """Return the Green-Gauss gradient of the cell-centered *values*.
 
     *fitted* are the least-squares gradients, which extrapolate the values to the
-    faces with no cell behind them. The sum is of the face values less the cell's,
-    equal for faces that close, so a large constant does not leak in.
+    faces with no cell behind them and, *corrected*, move the interpolated value of
+    a face to its centroid; a cell whose fit is not *resolved* takes its own value
+    there. The sum is of the face values less the cell's, equal for faces that
+    close, so a large constant does not leak in.
     """
     assert geometry.cell is not None and geometry.area is not None
     assert geometry.centre is not None and geometry.other is not None
@@ -845,30 +1191,40 @@ def _green_gauss(
         geometry.centre,
         geometry.other,
     )
+    d = space.space
     count = geometry.measure.size
-    centroid = geometry.centroid
+    local, ref, p = geometry.local, geometry.ref, space.p
     inner = other >= 0
     across = cell[np.where(inner, other, 0)]
+    to_face = centre - local[cell]  # from the cell's centroid to the face's
+    # From the cell's centroid to the one across, node difference plus offsets
+    to_next = p[ref[across]] - p[ref[cell]] + (local[across] - local[cell])
     size = np.linalg.norm(area, axis=1)
     unit = np.divide(
         area, size[:, None], out=np.zeros_like(area), where=size[:, None] > 0
     )
-    near = np.abs(np.einsum("ij,ij->i", centre - centroid[cell], unit))
-    far = np.abs(np.einsum("ij,ij->i", centroid[across] - centre, unit))
-    weight = np.divide(
-        far, near + far, out=np.full(near.size, 0.5), where=near + far > 0
-    )
-    offset = centre - centroid[cell]
+    near = np.abs(np.einsum("ij,ij->i", to_face, unit))
+    far = np.abs(np.einsum("ij,ij->i", to_next - to_face, unit))
+    # The fraction of the way to the cell across at which the line meets the face
+    t = np.divide(near, near + far, out=np.full(near.size, 0.5), where=near + far > 0)
+    # From that point to the face's centroid
+    skew = (to_face - t[:, None] * to_next)[:, :d]
+    to_face = to_face[:, :d]
     out: list[list[Array]] = []
-    for v, g in zip(values, fitted, strict=True):
+    for v, row in zip(values, fitted, strict=True):
+        g = np.where(resolved[:, None], np.stack(row, -1), 0.0)
+        outer = np.einsum("ij,ij->i", g[cell], to_face)
+        jump = t * (v[across] - v[cell])
+        if corrected:
+            mixed = (1 - t)[:, None] * g[cell] + t[:, None] * g[across]
+            jump += np.einsum("ij,ij->i", mixed, skew)
         # Face values as differences from the cell's value: the area vectors of a
         # cell close only to rounding, which would leak a large constant
-        outer = sum(g[d][cell] * offset[:, d] for d in range(dimension))
-        jump = np.where(inner, (1 - weight) * (v[across] - v[cell]), outer)
-        row = []
-        for d in range(dimension):
-            total = np.bincount(cell, weights=jump * area[:, d], minlength=count)
-            row.append(
+        jump = np.where(inner, jump, outer)
+        result = []
+        for axis in range(d):
+            total = np.bincount(cell, weights=jump * area[:, axis], minlength=count)
+            result.append(
                 np.divide(
                     total,
                     geometry.measure,
@@ -876,5 +1232,5 @@ def _green_gauss(
                     where=geometry.measure > 0,
                 )
             )
-        out.append(row)
+        out.append(result)
     return out

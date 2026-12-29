@@ -5471,6 +5471,7 @@ class Dataset:
         zones: ZoneKeys = None,
         name: str | None = None,
         method: str = "auto",
+        overwrite: bool = False,
     ) -> str:
         """Add the gradient of a variable or a vector to zones, as a vector or tensor.
 
@@ -5479,26 +5480,33 @@ class Dataset:
         along y; each zone's is :meth:`Zone.gradient <tecio.Zone.gradient>`, at the
         location of the values, see there for the methods. Zones where the variable
         is passive are skipped, and the result is passive in them. Every zone is
-        computed before any is changed. Divergence, vorticity, the Q-criterion and
-        directional derivatives follow from the result, see the user guide.
+        computed, and every name checked, before any is changed. Divergence,
+        vorticity, the Q-criterion and directional derivatives follow from the
+        result, see the user guide.
 
         Args:
             variable: A vector of :attr:`vectors`, by name (a vector first), or a
-                variable, by name or 0-based index.
+                variable, by name or 0-based index; an index is always a variable.
             zones: The zones, 0-based indices or titles; all by default.
             name: Name of the result, ``"grad_<variable>"`` by default; its
                 components are ``<name>_X``, ``<name>_Y`` (``<name>_XY`` for a
-                tensor), new variables unless the vector or tensor exists.
+                tensor), or those of the vector or tensor of that name.
             method: ``"auto"``, ``"differences"``, ``"element"``,
-                ``"least-squares"`` or ``"green-gauss"``, see :meth:`Zone.gradient
+                ``"least-squares"``, ``"green-gauss"`` or
+                ``"green-gauss-corrected"``, see :meth:`Zone.gradient
                 <tecio.Zone.gradient>`.
+            overwrite: Replace the result if it, or a variable of a component's
+                name, exists. The grid, the variable itself and the components of
+                other vectors and tensors are never replaced.
 
         Returns:
             The name of the vector or tensor.
 
         Raises:
             ValueError: If the variable is passive in every zone chosen, the dataset
-                has no grid, or *method* does not fit a zone or the values.
+                has no grid, *method* does not fit a zone or the values, the result
+                exists and *overwrite* is false, or it would replace the grid, the
+                variable, or a component of another vector or tensor.
             KeyError: If the variable is not in the dataset.
 
         Example:
@@ -5509,27 +5517,64 @@ class Dataset:
             >>> div = ds.zones[0].tensor("dU").trace()
         """
         zones = self._zone_indices(zones)
-        if isinstance(variable, str) and variable in self.vectors:
-            source = variable
-            parts = self.vectors[variable]
+        vector = isinstance(variable, str) and variable in self.vectors
+        if vector:
+            assert isinstance(variable, str)
+            source, parts = variable, self.vectors[variable]
         else:
             source = self._scalar_name(variable)
             parts = (source,)
         result = name if name is not None else f"grad_{source}"
         found: dict[int, Vector | Tensor] = {}
+        skipped: list[int] = []
         for index in zones:
             zone = self._zones[index]
             if any(zone.variables[part]._values is None for part in parts):
+                skipped.append(index)
                 continue
-            found[index] = zone.gradient(source, method=method)
+            # A scalar by its values, so a vector of its name is not taken instead
+            given = zone.vector(source) if vector else zone[source]
+            found[index] = zone.gradient(given, method=method)
         if not found:
             raise ValueError(f"{source!r} is passive in every zone chosen.")
+        kind, other = ("tensor", "vector") if vector else ("vector", "tensor")
+        same = self.tensors if vector else self.vectors
+        if result in (self.vectors if vector else self.tensors):
+            raise ValueError(
+                f"{result!r} is a {other}, the gradient of {source!r} is a {kind}."
+            )
+        existing = same.get(result)
+        labels = next(iter(found.values())).labels
+        outputs = existing or tuple(f"{result}_{label}" for label in labels)
+        kept = (set(self.grid) | set(parts)) & set(outputs)
+        if kept:
+            raise ValueError(
+                f"The {kind} {result!r} would replace {sorted(kept)}, the grid or "
+                f"{source!r} itself; choose another name."
+            )
+        for group, members in (*self.vectors.items(), *self.tensors.items()):
+            taken = set(members) & set(outputs)
+            if taken and not (group == result and members == existing):
+                raise ValueError(
+                    f"The {kind} {result!r} would replace {sorted(taken)} of "
+                    f"{group!r}; choose another name."
+                )
+        present = [n for n in outputs if n in self._var_pos]
+        if (existing is not None or present) and not overwrite:
+            raise ValueError(
+                f"{result!r} exists ({', '.join(present) or result}); pass "
+                "overwrite=True to replace it, or choose another name."
+            )
         for index, value in found.items():
             zone = self._zones[index]
             if isinstance(value, Tensor):
                 zone.set_tensor(result, value)
             else:
                 zone.set_vector(result, value)
+        # A result from before stays in no zone where the variable is passive now
+        stale = [n for n in (same.get(result) or ()) if n in self._var_pos]
+        if skipped and stale:
+            self.set_passive(stale, zones=skipped)
         return result
 
     def _scalar_name(self, variable: int | str) -> str:

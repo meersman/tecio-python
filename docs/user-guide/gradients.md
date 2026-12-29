@@ -12,6 +12,7 @@ dataset, like PyVista's `compute_derivative` adds arrays to a mesh:
 ds.gradient("p")  # the vector "grad_p"
 ds.gradient("Velocity", name="grad_U")  # a tensor, grad_U_XX ... grad_U_ZZ
 grad = ds.zones[0].tensor("grad_U")
+ds.gradient("p", overwrite=True)  # replace "grad_p" after the data changed
 
 grad = zone.gradient("Velocity")  # or zone by zone, without storing it
 zone.set_vector("grad_p", zone.gradient("p", method="green-gauss"))
@@ -54,6 +55,7 @@ zone type, except as noted.
 | `"element"` | nodal, cell | a linear fit to the corners of each cell, averaged over the cells around each node | nodal values; cell-centered values are averaged to the nodes first, which is not |
 | `"least-squares"` | nodal, cell | a linear fit about each point to its neighbors, weighted by `1/d²` | yes, also at boundaries |
 | `"green-gauss"` | cell | `(1/V) Σ φ_f A_f` over the faces of each cell | only with planar faces met at their centroids by the line between neighbor centroids |
+| `"green-gauss-corrected"` | cell | as `"green-gauss"`, each face value corrected to the face's centroid | yes, with planar faces |
 
 The default, `"auto"`, takes `"differences"` for ORDERED zones and, for other
 zones, `"element"` for nodal and `"least-squares"` for cell-centered values.
@@ -61,7 +63,9 @@ Cell-centered values of an ORDERED zone with fewer than two cells along a grid
 direction cannot be differenced and use `"least-squares"`.
 
 **Differences** are the gradient of structured solvers and post-processors:
-second order inside the grid and at its ends.
+second order inside the grid and at its ends. Where a grid clusters so much
+toward an end that the one-sided second-order metric turns back, as `x = i²`,
+that end is differenced to first order.
 
 **Element** is the gradient of most visualization tools. On triangles and
 tetrahedra it is exactly ParaView's Gradient filter (`vtkGradientFilter`); on
@@ -87,10 +91,23 @@ On rectilinear grids of bricks, uniform or stretched, it is exact for a linear
 field. On tetrahedra and skewed cells, the line between two centroids misses
 the face's centroid, and a warped face is not summed exactly by one value at
 one centroid: the gradient is not exact, even for a linear field. On
-tetrahedra the error does not shrink as the cells do, which is why solvers often correct it for
-skewness or prefer least squares. Compare it with the solver's own gradient
-before relying on it: a solver uses its boundary conditions on the boundary
-faces, which a solution file seldom holds.
+tetrahedra the error does not shrink as the cells do, which is why solvers
+often correct it for skewness or prefer least squares.
+
+**Corrected Green-Gauss** is that skewness correction. The line between the
+centroids of two neighbors meets their face at a point `x_i = (1−t) x_P + t x_N`;
+the value interpolated there is moved to the face's centroid `x_f` with the
+two cells' least-squares gradients, interpolated alike:
+
+```text
+φ_f = (1−t) φ_P + t φ_N + [(1−t) ∇φ_P + t ∇φ_N] · (x_f − x_i)
+```
+
+It is exact for a linear field on any cells of planar faces, tetrahedra
+included, and equals `"green-gauss"` where the line meets the face at its
+centroid. Compare either with the solver's own gradient before relying on it:
+a solver uses its boundary conditions on the boundary faces, which a solution
+file seldom holds.
 
 ## Where the values are
 
@@ -103,16 +120,36 @@ in the mirrored node order are handled.
 
 A surface, such as a wall in 3-D, gives the gradient in its tangent plane: the
 derivative along the normal is not in the data. A curve gives it along its
-tangent. A grid of two coordinates gives 2-D gradients, along them.
+tangent. Each cell uses its own plane or line; each node the plane or line of
+the cells around it, weighted by their areas or lengths, so on a curved surface
+the result has no component along the normal at any point. A grid of two
+coordinates gives 2-D gradients, along them.
+
+## Stretched cells and missing directions
+
+Every fit is solved by singular value decomposition of its weighted
+displacements, not by normal equations, so the derivative across cells a
+million times thinner than they are long keeps its precision. A point whose
+neighbors span fewer directions than its cells (a volume one cell thick, a
+cell with no neighbor) cannot have its gradient found: it is NaN, with a
+warning that counts such points, never a zero derivative in the missing
+direction.
 
 ## Zones, boundaries and missing values
 
 Each zone is differentiated on its own: a face between two zones is a boundary
 face, and the gradients of the cells or nodes along it use only their own
-zone. A value that is not finite, as in a blanked cell, makes the gradients
-that use it NaN, those of its neighbors included. Transient zones are each
-differentiated at their own time.
+zone. A value that is not finite (NaN or infinite, as in a blanked cell) makes
+its own gradient and the gradients that use it NaN, those of its neighbors
+included. Transient zones are each differentiated at their own time.
 
-The result is always `float64`. Coordinates are taken relative to the first
-node of the zone, so single-precision grids far from the origin keep their
-spacing.
+{meth}`Dataset.gradient <tecio.Dataset.gradient>` checks every zone and name
+before it changes anything. It replaces an existing result only with
+`overwrite=True`, and never the grid, the variable itself or a component of
+another vector or tensor. Zones where the variable is passive get no result,
+and a result from before is made passive there.
+
+The result is always `float64`. The geometry of each cell is taken relative to
+one of its nodes, and the distance between two cells as the difference of
+those nodes plus the cells' own offsets, so grids far from the origin keep
+their spacing and the numbering of the nodes does not change the result.

@@ -239,10 +239,9 @@ def _points(zone: Zone) -> np.ndarray:
 
 
 def _centroids(zone: Zone) -> np.ndarray:
-    from tecio._geometry import positions
-    from tecio._gradients import _geometry
+    from tecio._gradients import centroids
 
-    return _geometry(zone, positions(zone, 3)).centroid
+    return centroids(zone)[0]
 
 
 def _flat(vector: Vector | Tensor) -> np.ndarray:
@@ -265,11 +264,10 @@ class TestGeometry:
     @pytest.mark.parametrize("kind", VOLUMES)
     def test_measures_match_cell_measures(self, kind: str) -> None:
         """Volumes from the faces agree with the integrals' own cell measures."""
-        from tecio._geometry import positions
-        from tecio._gradients import _geometry
+        from tecio._gradients import centroids
 
         _, zone = _volume(kind, _grid(jitter=0.4) + 50.0)
-        measure = _geometry(zone, positions(zone, 3)).measure
+        measure = centroids(zone)[1].measure
         np.testing.assert_allclose(
             measure, np.asarray(zone.cell_measures()).reshape(-1), rtol=1e-12
         )
@@ -303,11 +301,10 @@ class TestGeometry:
     @pytest.mark.parametrize("warped", [False, True])
     def test_faces_close_and_divergence(self, kind: str, warped: bool) -> None:
         """Per cell the area vectors sum to 0 and ``sum x ⊗ S`` is ``V I``."""
-        from tecio._geometry import positions
-        from tecio._gradients import _geometry
+        from tecio._gradients import centroids
 
         _, zone = _volume(kind, _grid(affine=AFFINE, jitter=0.4 if warped else 0.0))
-        geometry = _geometry(zone, positions(zone, 3), faces=True)
+        geometry = centroids(zone, faces=True)[1]
         assert geometry.cell is not None and geometry.area is not None
         assert geometry.centre is not None
         count = zone.num_elements
@@ -736,7 +733,8 @@ class TestProperties:
         if cell_ok:
             sliced.append(_flat(zone.gradient(cell)))
         np.testing.assert_array_equal(sliced[0], whole[0])
-        np.testing.assert_allclose(sliced[1], whole[1], rtol=1e-14, atol=1e-13)
+        origin = _points(zone)[0]  # the slabs give centroids from the first node
+        np.testing.assert_allclose(sliced[1] + origin, whole[1], rtol=1e-14, atol=1e-13)
         if cell_ok:
             np.testing.assert_allclose(sliced[2], whole[2], rtol=1e-12, atol=1e-12)
 
@@ -750,9 +748,9 @@ class TestProperties:
             data=_xyz(np.r_[np.zeros((1, 3)), np.eye(3)]),
         )
         ds.set_grid(x="x", y="y", z="z")
-        assert np.isnan(
-            _flat(zone.gradient(np.array([1.0]), method="least-squares"))
-        ).all()
+        with pytest.warns(UserWarning, match="fewer directions"):
+            grad = zone.gradient(np.array([1.0]), method="least-squares")
+        assert np.isnan(_flat(grad)).all()
         nodal = _flat(zone.gradient(np.array([0.0, 1.0, 2.0, 3.0])))
         np.testing.assert_allclose(nodal, np.broadcast_to([1.0, 2.0, 3.0], (4, 3)))
 
@@ -787,7 +785,11 @@ class TestErrors:
         values = np.arange(zone.num_elements, dtype=float)
         with pytest.raises(ValueError, match="least-squares"):
             zone.gradient(values, method="differences")
-        assert zone.gradient(values)["X"].shape == zone.cell_shape
+        # One layer of cells: no neighbor across it, NaN rather than a zero there
+        with pytest.warns(UserWarning, match="4 cells"):
+            grad = zone.gradient(values)
+        assert grad["X"].shape == zone.cell_shape
+        assert np.isnan(_flat(grad)).all()
 
 
 # --------------------------------------------------------------------------------------
@@ -890,3 +892,320 @@ class TestDatasetGradient:
         q = 0.5 * (spin.double_dot(spin) - strain.double_dot(strain))
         s, w = (A + A.T) / 2, (A - A.T) / 2
         np.testing.assert_allclose(q, 0.5 * (np.sum(w * w) - np.sum(s * s)), atol=1e-10)
+
+
+# --------------------------------------------------------------------------------------
+# Review: stretched, curved, clustered, degenerate, offset, names, missing values
+# --------------------------------------------------------------------------------------
+
+
+def _stretched(shear: float) -> np.ndarray:
+    """A 4 x 4 x 4 grid a million times thinner along y, ``x = i + shear * j``."""
+    i, j, k = np.meshgrid(*[np.arange(4.0)] * 3, indexing="ij")
+    return np.stack([i + shear * j, j * 2.0**-20, k], -1)
+
+
+class TestStretched:
+    """Cells of aspect ratio 2**20 keep the derivative across them."""
+
+    @pytest.mark.parametrize("shear", [0.0, 0.25])
+    @pytest.mark.parametrize(
+        ("kind", "method"),
+        [("ORDERED", "differences"), ("FEBRICK", "element")]
+        + [("FEPOLYHEDRON", "element"), ("FETETRAHEDRON", "least-squares")],
+    )
+    def test_nodal(self, shear: float, kind: str, method: str) -> None:
+        _, zone = _volume(kind, _stretched(shear))
+        zone["f"] = _points(zone)[:, 1].reshape(zone.shape)
+        grad = _flat(zone.gradient("f", method=method))
+        np.testing.assert_allclose(
+            grad, np.broadcast_to([0, 1, 0], grad.shape), atol=1e-6
+        )
+
+    @pytest.mark.parametrize("shear", [0.0, 0.25])
+    @pytest.mark.parametrize("kind", ["ORDERED", "FEBRICK", "FEPOLYHEDRON"])
+    @pytest.mark.parametrize(
+        "method", ["least-squares", "green-gauss", "green-gauss-corrected"]
+    )
+    def test_cell(self, shear: float, kind: str, method: str) -> None:
+        _, zone = _volume(kind, _stretched(shear))
+        zone["f"] = _centroids(zone)[:, 1].reshape(zone.cell_shape)
+        grad = _flat(zone.gradient("f", method=method))
+        np.testing.assert_allclose(
+            grad, np.broadcast_to([0, 1, 0], grad.shape), atol=1e-6
+        )
+
+
+def _cylinder(kind: str, count: int = 7) -> tuple[Dataset, Zone]:
+    """Part of a cylinder of radius 1 about z, symmetric about theta = 0."""
+    theta = np.linspace(-0.6, 0.6, count)
+    t, z = np.meshgrid(theta, np.linspace(0.0, 1.0, 5), indexing="ij")
+    p = np.stack([np.cos(t), np.sin(t), z], -1)
+    return _surface(kind, p)
+
+
+def _radial(where: np.ndarray) -> np.ndarray:
+    radial = where * [1.0, 1.0, 0.0]
+    return radial / np.linalg.norm(radial, axis=1, keepdims=True)
+
+
+class TestCurved:
+    """Curved surfaces and curves give gradients in their tangent planes or lines."""
+
+    @pytest.mark.parametrize("kind", ["ORDERED", "FEQUADRILATERAL", "FEPOLYGON"])
+    @pytest.mark.parametrize("method", ["auto", "element", "least-squares"])
+    def test_cylinder_nodes(self, kind: str, method: str) -> None:
+        """Inside the edges a node's tangent plane is the cylinder's, by symmetry."""
+        _, zone = _cylinder(kind)
+        p = _points(zone)
+        zone["f"] = p[:, 0].reshape(zone.shape)
+        grad = _flat(zone.gradient("f", method=method))
+        inside = np.abs(np.arctan2(p[:, 1], p[:, 0])) < 0.5
+        normal = np.einsum("ij,ij->i", grad, _radial(p))
+        np.testing.assert_allclose(normal[inside], 0.0, atol=1e-12)
+        # The reviewer's case: x has no tangential derivative at theta = 0, away
+        # from the edges in z where a one-sided stencil sees the curvature
+        middle = (np.abs(p[:, 1]) < 1e-12) & (p[:, 2] > 0.1) & (p[:, 2] < 0.9)
+        np.testing.assert_allclose(grad[middle], 0.0, atol=1e-12)
+
+    @pytest.mark.parametrize("kind", SURFACES)
+    @pytest.mark.parametrize(
+        "method", ["element", "least-squares", "green-gauss", "green-gauss-corrected"]
+    )
+    def test_cylinder_cells(self, kind: str, method: str) -> None:
+        """Every cell's gradient lies in the cell's plane."""
+        from tecio._gradients import centroids
+
+        _, zone = _cylinder(kind)
+        c, geometry = centroids(zone)
+        zone["f"] = c[:, 0].reshape(zone.cell_shape)
+        grad = _flat(zone.gradient("f", method=method))
+        assert geometry.normal is not None
+        normal = np.einsum("ij,ij->i", grad, geometry.normal)
+        np.testing.assert_allclose(normal, 0.0, atol=1e-12)
+
+    @pytest.mark.parametrize("kind", ["ORDERED", "FEQUADRILATERAL", "FEPOLYGON"])
+    @pytest.mark.parametrize("method", ["auto", "least-squares", "green-gauss"])
+    def test_cylinder_middle_cell(self, kind: str, method: str) -> None:
+        """At the cells centered on theta = 0 the tangential gradient of x is 0."""
+        _, zone = _cylinder(kind, count=8)
+        c = _centroids(zone)
+        zone["f"] = c[:, 0].reshape(zone.cell_shape)
+        grad = _flat(zone.gradient("f", method=method))
+        middle = (np.abs(c[:, 1]) < 1e-12) & (c[:, 2] > 0.3) & (c[:, 2] < 0.7)
+        assert middle.any()
+        np.testing.assert_allclose(grad[middle], 0.0, atol=1e-12)
+
+    @pytest.mark.parametrize(
+        "method", ["auto", "element", "least-squares", "green-gauss"]
+    )
+    def test_arc_tangential(self, method: str) -> None:
+        """Inside its ends an arc's gradient runs along it."""
+        theta = np.linspace(0.0, 1.6, 9)
+        p = np.column_stack([np.cos(theta), np.sin(theta), np.zeros(9)])
+        ds = Dataset()
+        ordered = ds.create_ordered_zone(title="o", data=_xyz(p))
+        segs = np.column_stack([np.arange(8), np.arange(1, 9)])
+        fe = ds.create_fe_zone(
+            title="s", zone_type="FELINESEG", node_map=segs, data=_xyz(p)
+        )
+        ds.set_grid(x="x", y="y", z="z")
+        for zone in (ordered, fe):
+            cell = method == "green-gauss"
+            where = _centroids(zone) if cell else _points(zone)
+            zone["f"] = where[:, 0]
+            grad = _flat(zone.gradient("f", method=method))
+            normal = np.einsum("ij,ij->i", grad, _radial(where))
+            angle = np.arctan2(where[:, 1], where[:, 0])
+            inside = (angle > 0.1) & (angle < 1.5) if not cell else slice(None)
+            np.testing.assert_allclose(normal[inside], 0.0, atol=1e-12)
+
+
+class TestClustered:
+    def test_quadratic_spacing_line(self) -> None:
+        """``x = i²`` stalls the second-order metric at the first point."""
+        x = np.arange(5.0) ** 2
+        ds = Dataset()
+        zone = ds.create_ordered_zone(title="l", data={"x": x, "f": x})
+        ds.set_grid(x="x")
+        np.testing.assert_allclose(zone.gradient("f")["X"], 1.0, atol=1e-14)
+
+    @pytest.mark.parametrize("power", [2.0, 3.0])
+    def test_clustered_volume(self, power: float) -> None:
+        """Clustered toward both ends of every direction: linear fields exact."""
+        s = np.linspace(-1.0, 1.0, 6)
+        line = np.sign(s) * np.abs(s) ** power
+        p = np.stack(np.meshgrid(line, 2 * line, 3 * line, indexing="ij"), -1)
+        p = p @ AFFINE.T
+        _, zone = _volume("ORDERED", p)
+        zone["f"] = _dot(_points(zone), G).reshape(zone.shape)
+        grad = _flat(zone.gradient("f"))
+        np.testing.assert_allclose(grad, np.broadcast_to(G, grad.shape), atol=1e-12)
+
+
+class TestDistinctCorners:
+    def test_tetrahedra_as_bricks(self) -> None:
+        """Repeated corners count once in each cell's fit and nodal average."""
+        points = np.array(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            + [[0.0, 0.0, -1.0]]
+        )
+        tets = np.array([[0, 1, 2, 3], [0, 2, 1, 4]])
+        results = []
+        for zone_type, cells in (
+            ("FETETRAHEDRON", tets),
+            ("FEBRICK", tets[:, [0, 1, 2, 2, 3, 3, 3, 3]]),
+        ):
+            ds = Dataset()
+            zone = ds.create_fe_zone(
+                title="t", zone_type=zone_type, node_map=cells, data=_xyz(points)
+            )
+            ds.set_grid(x="x", y="y", z="z")
+            zone["f"] = points[:, 2] ** 2
+            results.append(_flat(zone.gradient("f", method="element")))
+        np.testing.assert_allclose(results[1], results[0], atol=1e-15)
+        np.testing.assert_allclose(results[0][:3, 2], 0.0, atol=1e-15)
+
+
+class TestOffsets:
+    def test_line_far_from_origin(self) -> None:
+        """Cells of 65 * 2**-32 at 2**20: the centroids keep their spacing."""
+        d = 65 * 2.0**-32
+        x = 2.0**20 + np.arange(5) * d
+        ds = Dataset()
+        zone = ds.create_ordered_zone(title="l", data={"x": x})
+        ds.set_grid(x="x")
+        values = (np.arange(4) + 0.5) * d
+        for method in ("auto", "least-squares", "green-gauss"):
+            grad = zone.gradient(values, method=method)
+            np.testing.assert_allclose(grad["X"], 1.0, rtol=1e-9)
+
+    @pytest.mark.parametrize("method", ["least-squares", "green-gauss"])
+    def test_node_numbering(self, method: str) -> None:
+        """Renumbering the nodes of a zone far from the origin changes nothing."""
+        p = _grid(n=5, jitter=0.3) * 1e-3 + 2.0**20
+        _, zone = _volume("FEBRICK", p)
+        values = np.sin(1e3 * (_centroids(zone) - 2.0**20)) @ G
+        zone["f"] = values
+        expected = _flat(zone.gradient("f", method=method))
+        order = np.random.default_rng(7).permutation(zone.num_nodes)
+        new = np.empty_like(order)
+        new[order] = np.arange(order.size)
+        ds = Dataset()
+        renumbered = ds.create_fe_zone(
+            title="r",
+            zone_type="FEBRICK",
+            node_map=new[zone.node_map],
+            data=_xyz(_points(zone)[order]),
+        )
+        ds.set_grid(x="x", y="y", z="z")
+        renumbered["f"] = values
+        np.testing.assert_allclose(
+            _flat(renumbered.gradient("f", method=method)),
+            expected,
+            rtol=1e-8,
+            atol=1e-6,
+        )
+
+
+class TestNonFinite:
+    @pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+    @pytest.mark.parametrize("method", ["auto", "element", "least-squares"])
+    def test_ordered_line(self, bad: float, method: str) -> None:
+        x = np.arange(7.0)
+        ds = Dataset()
+        zone = ds.create_ordered_zone(title="l", data={"x": x})
+        ds.set_grid(x="x")
+        values = x.copy()
+        values[3] = bad
+        grad = np.asarray(zone.gradient(values, method=method)["X"])
+        assert np.isnan(grad[2:5]).all()
+        np.testing.assert_allclose(grad[[0, 1, 5, 6]], 1.0)
+
+
+class TestCorrectedGreenGauss:
+    @pytest.mark.parametrize("kind", ["FETETRAHEDRON", "degenerate", "FEMIXED"])
+    def test_skewed_tetrahedra_exact(self, kind: str) -> None:
+        _, zone = _volume(kind, _grid(jitter=0.4))
+        zone["f"] = _dot(_centroids(zone), G) + 3.0
+        grad = _flat(zone.gradient("f", method="green-gauss-corrected"))
+        if kind == "FEMIXED":  # its prisms and bricks have warped faces
+            tets = slice(0, len(zone.node_maps[0]))
+            grad = grad[tets]
+        np.testing.assert_allclose(grad, np.broadcast_to(G, grad.shape), atol=1e-11)
+
+    @pytest.mark.parametrize("kind", VOLUMES)
+    def test_affine_exact(self, kind: str) -> None:
+        _, zone = _volume(kind, _grid(affine=AFFINE))
+        zone["f"] = _dot(_centroids(zone), G).reshape(zone.cell_shape)
+        grad = _flat(zone.gradient("f", method="green-gauss-corrected"))
+        np.testing.assert_allclose(grad, np.broadcast_to(G, grad.shape), atol=1e-11)
+
+    def test_plain_unchanged_on_rectilinear(self) -> None:
+        axes = [np.r_[0.0, np.cumsum(np.geomspace(0.1, 0.4, 5))]] * 3
+        _, zone = _volume("FEBRICK", _grid(axes=axes))
+        zone["f"] = np.sin(_centroids(zone)) @ G
+        plain = _flat(zone.gradient("f", method="green-gauss"))
+        corrected = _flat(zone.gradient("f", method="green-gauss-corrected"))
+        # The centroid line meets each face at its centroid: no correction inside
+        assert np.abs(corrected - plain).max() < 0.5 * np.abs(plain).max()
+
+
+class TestDatasetNames:
+    def _dataset(self) -> Dataset:
+        ds, zone = _volume("FEBRICK", _grid(n=4))
+        zone["p"] = _dot(_points(zone), G)
+        return ds
+
+    def test_unrelated_variable_kept(self) -> None:
+        ds = self._dataset()
+        ds.zones[0]["grad_p_X"] = np.full(ds.zones[0].num_nodes, 5.0)
+        with pytest.raises(ValueError, match="overwrite=True"):
+            ds.gradient("p")
+        np.testing.assert_array_equal(ds.zones[0]["grad_p_X"], 5.0)
+        ds.gradient("p", overwrite=True)
+        np.testing.assert_allclose(ds.zones[0]["grad_p_X"], G[0])
+
+    def test_grid_never_replaced(self) -> None:
+        ds = self._dataset()
+        ds.set_vector("grad_p", ["x", "y", "z"])
+        x = np.asarray(ds.zones[0]["x"]).copy()
+        for overwrite in (False, True):
+            with pytest.raises(ValueError, match="the grid"):
+                ds.gradient("p", overwrite=overwrite)
+        np.testing.assert_array_equal(ds.zones[0]["x"], x)
+
+    def test_component_of_another_group(self) -> None:
+        ds = self._dataset()
+        zone = ds.zones[0]
+        for name in ("a", "b", "grad_p_Z"):
+            zone[name] = np.zeros(zone.num_nodes)
+        ds.set_vector("other", ["a", "b", "grad_p_Z"])
+        with pytest.raises(ValueError, match="'other'"):
+            ds.gradient("p", overwrite=True)
+
+    def test_recompute_clears_passive_zones(self) -> None:
+        ds = self._dataset()
+        ds.add_zone(ds.zones[0].copy())
+        ds.gradient("p")
+        ds.set_passive("p", zones=[1])
+        with pytest.raises(ValueError, match="overwrite"):
+            ds.gradient("p")
+        ds.gradient("p", overwrite=True)
+        assert ds.zones[1].variables["grad_p_X"].is_passive()
+        assert not ds.zones[0].variables["grad_p_X"].is_passive()
+
+    def test_index_means_the_scalar(self) -> None:
+        """A vector of the variable's name is not taken for the variable."""
+        ds = self._dataset()
+        zone = ds.zones[0]
+        for name in "uvw":
+            zone[name] = np.zeros(zone.num_nodes)
+        ds.set_vector("p", ["u", "v", "w"])
+        name = ds.gradient(ds.variable_names.index("p"), name="dp")
+        assert name in ds.vectors
+        np.testing.assert_allclose(
+            _flat(zone.vector("dp")),
+            np.broadcast_to(G, (zone.num_nodes, 3)),
+            atol=1e-12,
+        )
