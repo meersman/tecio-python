@@ -2,6 +2,13 @@
 
 ### Added
 
+- **Ordered zones from finite-element ones.** `Zone.to_ordered` and
+  `Dataset.to_ordered` turn FELINESEG, FEQUADRILATERAL and FEBRICK zones whose
+  cells make one structured block, as solvers that write structured grids cell
+  by cell do, back into ordered zones, the inverse of `to_fe`. Only the
+  connectivity is read; poles, seams, O-grids, several blocks and cells
+  oriented differently are refused with the reason, or kept with
+  `errors="keep"`.
 - **Integrals, fluxes, averages and loads.** `Dataset.integrate`,
   `Dataset.average`, `Dataset.flux`, `Dataset.force` and `Dataset.moment`
   integrate over lines, surfaces and volumes of every zone type, polyhedra

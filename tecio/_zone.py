@@ -93,7 +93,7 @@ from ._reference import (
     coerce_value,
     parse_value,
 )
-from ._subset import Condition, ordered_to_fe, where_zone
+from ._subset import Condition, fe_to_ordered, ordered_to_fe, where_zone
 from ._utils import public_dir
 from ._validate import check_format, check_precision, file_precision, finish
 from ._variable import (
@@ -3807,6 +3807,35 @@ class Zone:
             >>> fast = fe.where(tecio.var("Mach") > 1.0, drop=True)
         """
         return ordered_to_fe(self, {})
+
+    def to_ordered(self) -> Zone:
+        """Return this finite-element zone as an ordered zone, if it is one block.
+
+        A FELINESEG, FEQUADRILATERAL or FEBRICK zone whose cells make one
+        structured block, as a CFD grid written cell by cell, becomes an ordered
+        zone: I, J and K follow the first, second and third axes of the cells (in
+        Tecplot's node order, corner 0 to corners 1, 3 and 4). The test is of the
+        connectivity alone, so the cells may be of any shape, stretched, skewed or
+        curved, but every cell must be oriented alike, as :meth:`to_fe` makes them,
+        and the block must not wrap around, meet itself at a seam or collapse to
+        a pole. ``zone.to_fe().to_ordered()`` gives back the ordered zone.
+
+        Returns:
+            A new zone that belongs to no dataset, with permuted copies of the
+            arrays. Title, solution time, strand, auxiliary data and passive
+            variables are kept; face-neighbor connections are left out, with a
+            warning, and references to the cells from other zones no longer hold.
+
+        Raises:
+            TypeError: If the zone is not FELINESEG, FEQUADRILATERAL or FEBRICK.
+            ValueError: If its cells do not make one structured block, with the
+                reason.
+
+        Example:
+            >>> block = ds.zones["fluid"].to_ordered()
+            >>> wall = block["P"][0]  # the I = 0 plane, the wall if I starts there
+        """
+        return fe_to_ordered(self, {})
 
     # -- Copying -----------------------------------------------------------------------
 

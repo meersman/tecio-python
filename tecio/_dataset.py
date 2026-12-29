@@ -116,7 +116,7 @@ from ._reference import (
     read_rules,
     warn_incompressible,
 )
-from ._subset import Condition, ordered_to_fe, where_zone
+from ._subset import Condition, fe_to_ordered, ordered_to_fe, where_zone
 from ._szl_write import TecplotSzlWriter
 from ._utils import public_dir
 from ._validate import check_format, check_precision, file_precision, finish
@@ -4768,6 +4768,50 @@ class Dataset:
         for index, zone in enumerate(list(out._zones)):
             if zone.zone_type is ZoneType.ORDERED:
                 out._replace_zone(index, ordered_to_fe(zone, memo))
+        return out
+
+    def to_ordered(self, zones: ZoneKeys = None, *, errors: str = "raise") -> Dataset:
+        """Return a dataset with the selected finite-element zones as ordered zones.
+
+        Each FELINESEG, FEQUADRILATERAL and FEBRICK zone is converted as by
+        :meth:`Zone.to_ordered`. Zones that share an array share the converted
+        array, and zones of the same connectivity are walked once. Other zones of
+        the selection are kept as they are.
+
+        Args:
+            zones: Zones to take, 0-based indices or titles. Defaults to all.
+            errors: ``"raise"``, the default, raises for the zones whose cells do
+                not make one structured block, all named at once; ``"keep"``
+                keeps them as they are.
+
+        Returns:
+            The new dataset.
+
+        Raises:
+            ValueError: If *errors* is ``"raise"`` and a zone is not one
+                structured block, or *errors* is neither value.
+
+        Example:
+            >>> blocks = ds.to_ordered(errors="keep")
+        """
+        if errors not in ("raise", "keep"):
+            raise ValueError(f'errors must be "raise" or "keep", got {errors!r}.')
+        out = self.select(zones)
+        memo: dict[Any, Any] = {}
+        failed: list[str] = []
+        convertible = (ZoneType.FELINESEG, ZoneType.FEQUADRILATERAL, ZoneType.FEBRICK)
+        for index, zone in enumerate(list(out._zones)):
+            if zone.zone_type not in convertible:
+                continue
+            try:
+                out._replace_zone(index, fe_to_ordered(zone, memo))
+            except ValueError as error:
+                failed.append(str(error))
+        if failed and errors == "raise":
+            raise ValueError(
+                "These zones are not one structured block each:\n  "
+                + "\n  ".join(failed)
+            )
         return out
 
     def _transient(self, zones: ZoneKeys) -> list[Zone]:
