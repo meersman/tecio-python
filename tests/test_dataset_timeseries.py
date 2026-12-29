@@ -28,6 +28,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from create_test_data import create_femixed_surface, create_poly_bconn_fine
+from helpers import assert_same_snapshot, snapshot_dataset
 
 import tecio
 from tecio import Dataset, ValueLocation, ZoneType
@@ -412,6 +413,52 @@ class TestCompatibility:
         )
         times, x = ds.time_series("x")
         np.testing.assert_allclose(x[0, 0, :], [0.0, 0.1, 0.2])
+
+    @pytest.mark.parametrize("fault", ["connectivity", "location"])
+    def test_last_step_refused_without_change(self, fault: str) -> None:
+        """Only the last step breaks the series; nothing changes until it is fixed.
+
+        The coordinates move at every step, which a series allows. The final step
+        alone gets other cells, or its cell array becomes nodal. Both methods refuse
+        it, leave the dataset and the working directory as they were, and accept the
+        series once the step is put right (NV-40).
+        """
+        ds = _fe("FEQUADRILATERAL", [[0, 1, 4, 3], [1, 2, 5, 4]], times=(0.0, 1.0, 2.0))
+        for n, zone in enumerate(ds.zones):
+            zone["x"] = np.asarray(zone["x"]) + 0.25 * n
+        last = ds.zones[-1]
+        good = {"node_map": np.array(last.node_map), "e": np.asarray(last["e"]).copy()}
+        if fault == "connectivity":
+            last.node_map = [[1, 2, 5, 4], [0, 1, 4, 3]]
+            match = "other connectivity"
+        else:
+            last.variables["e"].set_values(np.full(6, 2.0), value_location="nodal")
+            assert last.variables["e"].value_location is ValueLocation.NODAL
+            match = "location"
+        before = snapshot_dataset(ds)
+        files = sorted(Path.cwd().iterdir())
+        refused = [lambda: ds.stack_time(), lambda: ds.time_series("e", group="all")]
+        if fault == "connectivity":
+            refused.append(lambda: ds.time_series("q"))
+        else:
+            # The control: q keeps its location, so its series is unaffected
+            np.testing.assert_array_equal(ds.time_series("q")[1][0], [0.0, 1.0, 2.0])
+        for call in refused:
+            with pytest.raises(ValueError, match=match):
+                call()
+            assert_same_snapshot(before, snapshot_dataset(ds))
+            assert sorted(Path.cwd().iterdir()) == files
+
+        if fault == "connectivity":
+            last.node_map = good["node_map"]
+        else:
+            last.variables["e"].set_values(good["e"], value_location="cell_centered")
+        out = ds.stack_time()
+        # One layer of six nodes per time, each moved by 0.25 per step
+        np.testing.assert_allclose(np.asarray(out.zones[0]["x"])[::6], [0, 0.25, 0.5])
+        times, e = ds.time_series("e")
+        np.testing.assert_array_equal(times, [0.0, 1.0, 2.0])
+        np.testing.assert_array_equal(e, [[0.0, 1.0, 2.0], [0.0, 1.0, 2.0]])
 
     def test_cells_reordered(self) -> None:
         """The same cells in another order are no series, for either method.

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
 from typing import Any
 
 import numpy as np
 import pytest
+from helpers import assert_same_snapshot, snapshot_dataset
 
 from tecio import Dataset, Tensor, ValueLocation, Vector, Zone
 
@@ -1198,6 +1201,70 @@ class TestCorrectedGreenGauss:
         assert np.abs(corrected - plain).max() < 0.5 * np.abs(plain).max()
 
 
+def _box(zones: int = 1) -> Dataset:
+    """The box 0≤x≤4, 0≤y≤3, 0≤z≤2 with q = x + 2y + 3z and velocity (x, y, z)."""
+    x, y, z = np.indices((5, 4, 3), dtype=float)
+    ds = Dataset()
+    for i in range(zones):
+        ds.create_ordered_zone(
+            title=f"b{i}",
+            data={
+                "x": x.copy(),
+                "y": y.copy(),
+                "z": z.copy(),
+                "q": x + 2 * y + 3 * z,
+                "u": x.copy(),
+                "v": y.copy(),
+                "w": z.copy(),
+            },
+        )
+    ds.set_grid("x", "y", "z")
+    ds.set_vector("vel", ["u", "v", "w"])
+    return ds
+
+
+class TestWallStencil:
+    """The one-sided stencils at a wall, on q = x − c·x² with unit spacing (NV-34).
+
+    The structured differences give the exact wall slope 1 for a quadratic; the
+    element and least-squares estimates at a wall node give 1 − c, the slope halfway
+    to the first interior node. At the first interior node all give 1 − 2c. These
+    check the stencils as specified; they do not oblige a future scheme to keep the
+    error. q = x (c = 0) is the control where all agree.
+    """
+
+    @pytest.mark.parametrize("kind", ["ORDERED", "FEBRICK", "FETETRAHEDRON"])
+    @pytest.mark.parametrize("curvature", [0.0, 0.15])
+    def test_wall_and_first_interior_slopes(self, kind: str, curvature: float) -> None:
+        ds = _box()
+        zone = ds.zones[0]
+        x = np.asarray(zone["x"])
+        zone["q"] = x - curvature * x * x
+        if kind != "ORDERED":
+            ds = ds.to_fe()
+            if kind == "FETETRAHEDRON":
+                brick = ds.zones[0]
+                cells = np.asarray(brick.node_map)[:, KUHN].reshape(-1, 4)
+                ds = Dataset()
+                ds.create_fe_zone(
+                    zone_type=kind,
+                    node_map=cells,
+                    data={k: np.asarray(brick[k]) for k in "xyzq"},
+                )
+                ds.set_grid("x", "y", "z")
+        methods = ["differences"] if kind == "ORDERED" else ["element", "least-squares"]
+        zone = ds.zones[0]
+        for method in methods:
+            slope = np.asarray(zone.gradient("q", method=method).dot([1.0, 0.0, 0.0]))
+            for i in (0, 1):
+                mask = (zone["x"] == i) & (zone["y"] == 2) & (zone["z"] == 1)
+                assert mask.sum() == 1
+                expected = 1 - 2 * curvature * i
+                if i == 0 and kind != "ORDERED":
+                    expected = 1 - curvature
+                np.testing.assert_allclose(slope[mask], expected, atol=1e-12, rtol=0.0)
+
+
 class TestDatasetNames:
     def _dataset(self) -> Dataset:
         ds, zone = _volume("FEBRICK", _grid(n=4))
@@ -1262,6 +1329,115 @@ class TestDatasetNames:
         ds.gradient("p", overwrite=True)
         assert ds.zones[1].variables["grad_p_X"].is_passive()
         assert not ds.zones[0].variables["grad_p_X"].is_passive()
+
+    def test_overwrite_on_live_dataset(self) -> None:
+        """Updating a result changes its values, not the schema, and frees old arrays.
+
+        Demonstrates (NV-26):
+        - q is changed and the named result overwritten, again and again
+        - A replaced array may be reused in place or dropped, never kept elsewhere
+        """
+        ds = _box()
+        name = ds.gradient("q")
+        components = ds.vectors[name]
+        zone = ds.zones[0]
+        schema = tuple(ds.variable_names)
+        groups = (dict(ds.vectors), dict(ds.tensors))
+        x, y, z = (np.asarray(zone[n]) for n in "xyz")
+        for factor in (2.0, -3.0, 1.0):
+            old = [weakref.ref(zone.variables[c]._values) for c in components]
+            zone["q"] = factor * (x + 2 * y + 3 * z)
+            assert ds.gradient("q", overwrite=True) == name
+            gc.collect()
+            assert tuple(ds.variable_names) == schema
+            assert (dict(ds.vectors), dict(ds.tensors)) == groups
+            for ref, component in zip(old, components, strict=True):
+                assert ref() is None or ref() is zone.variables[component]._values
+            for component, scale in zip(components, (1, 2, 3), strict=True):
+                np.testing.assert_allclose(zone[component], factor * scale)
+
+    def test_overwrite_tensor_on_live_dataset(self) -> None:
+        """The gradient of a vector is overwritten the same way, as a tensor."""
+        ds = _box()
+        name = ds.gradient("vel")
+        zone = ds.zones[0]
+        schema = tuple(ds.variable_names)
+        components = ds.tensors[name]
+        for factor in (2.0, -0.5):
+            for n, c in zip("uvw", "xyz", strict=True):
+                zone[n] = factor * np.asarray(zone[c])
+            assert ds.gradient("vel", overwrite=True) == name
+            assert tuple(ds.variable_names) == schema
+            got = np.array([np.asarray(zone[c]) for c in components]).reshape(3, 3, -1)
+            np.testing.assert_allclose(
+                got, factor * np.eye(3)[..., None] * np.ones(got.shape[-1]), atol=1e-12
+            )
+
+    def test_gradient_conflict_is_atomic(self) -> None:
+        """A refused gradient changes nothing in the dataset."""
+        ds = _box()
+        name = ds.gradient("q")
+        ds.zones[0]["q"] = 2.0 * np.asarray(ds.zones[0]["q"])
+        before = snapshot_dataset(ds)
+        with pytest.raises(ValueError, match="overwrite"):
+            ds.gradient("q", name=name)
+        assert_same_snapshot(before, snapshot_dataset(ds))
+        ds.validate()
+
+    def test_collision_in_a_later_zone_is_atomic(self) -> None:
+        """A result name taken only in a later zone is refused before any zone changes.
+
+        Demonstrates:
+        - The first zone gets no components, the second keeps its own array
+        - With overwrite the name is replaced in both
+        """
+        ds = _box(zones=2)
+        ds.zones[1]["grad_q_Y"] = np.full((5, 4, 3), 7.0)
+        before = snapshot_dataset(ds)
+        with pytest.raises(ValueError, match="overwrite"):
+            ds.gradient("q")
+        assert_same_snapshot(before, snapshot_dataset(ds))
+        ds.gradient("q", overwrite=True)
+        for zone in ds.zones:
+            np.testing.assert_allclose(zone["grad_q_Y"], 2.0)
+
+    def test_unselected_zones_unchanged(self) -> None:
+        """Overwriting in some zones leaves the others, values and all, as they were."""
+        ds = _box(zones=2)
+        ds.gradient("q")
+        for zone, factor in zip(ds.zones, (2.0, 3.0), strict=True):
+            zone["q"] = factor * np.asarray(zone["q"])
+        other = snapshot_dataset(ds.select(zones=[1]))
+        ds.gradient("q", zones=[0], overwrite=True)
+        assert_same_snapshot(other, snapshot_dataset(ds.select(zones=[1])))
+        np.testing.assert_allclose(ds.zones[0]["grad_q_X"], 2.0)
+        np.testing.assert_allclose(ds.zones[1]["grad_q_X"], 1.0)
+
+    @pytest.mark.parametrize("bad", [np.nan, np.inf])
+    @pytest.mark.parametrize("kind", ["ORDERED", "FEBRICK"])
+    def test_nonfinite_value_stays_local(self, kind: str, bad: float) -> None:
+        """A NaN or inf spoils the gradient only near it.
+
+        Points more than three index steps from the bad node keep the exact gradient
+        of the linear field. The bad node itself gives a non-finite gradient.
+        """
+        ds = _box()
+        zone = ds.zones[0]
+        x, y, z = (np.asarray(zone[n]) for n in "xyz")
+        bad_node = (x == 2) & (y == 1) & (z == 1)
+        zone["q"] = np.where(bad_node, bad, x + 2 * y + 3 * z)
+        if kind == "FEBRICK":
+            ds = ds.to_fe()
+            zone = ds.zones[0]
+            x, y, z = (np.asarray(zone[n]) for n in "xyz")
+            bad_node = (x == 2) & (y == 1) & (z == 1)
+        name = ds.gradient("q")
+        far = np.abs(x - 2) + np.abs(y - 1) + np.abs(z - 1) > 3
+        assert far.sum() > 0
+        for component, slope in zip(ds.vectors[name], (1.0, 2.0, 3.0), strict=True):
+            values = np.asarray(zone[component])
+            np.testing.assert_allclose(values[far], slope, rtol=0, atol=1e-12)
+            assert not np.isfinite(values[bad_node]).all()
 
     def test_index_means_the_scalar(self) -> None:
         """A vector of the variable's name is not taken for the variable."""

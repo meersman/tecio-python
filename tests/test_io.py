@@ -566,6 +566,55 @@ class TestAppendReadWrite:
 
 
 # ===========================================================================
+# Dataset reads release their readers
+# ===========================================================================
+
+
+@pytest.fixture
+def szl_readers(monkeypatch: pytest.MonkeyPatch):
+    """Record every SZPLT reader opened; close any still open after the test."""
+    cls = tecio.TecplotSzlReader
+    original = cls.__init__
+    owners: list[tecio.TecplotSzlReader] = []
+
+    def remember(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        original(self, *args, **kwargs)
+        owners.append(self)
+
+    monkeypatch.setattr(cls, "__init__", remember)
+    try:
+        yield owners
+    finally:
+        for reader in owners:
+            if reader._handle is not None:
+                reader.close()
+
+
+@pytest.mark.parametrize("ext", ["plt", "dat", "szplt"])
+def test_dataset_io_releases_readers(
+    tmp_path: Path, szl_readers: list, ext: str
+) -> None:
+    """``Dataset(path)`` closes its reader before returning, write after write.
+
+    The box 0≤x≤4, 0≤y≤3, 0≤z≤2 with q = x + 2y + 3z integrates to 192, so the data
+    read back is checked as well as the handles.
+    """
+    path = tmp_path / f"block.{ext}"
+    x, y, z = np.indices((5, 4, 3), dtype=float)
+    for _ in range(3):
+        ds = tecio.Dataset()
+        ds.create_ordered_zone(data={"x": x, "y": y, "z": z, "q": x + 2 * y + 3 * z})
+        ds.set_grid("x", "y", "z")
+        ds.write(path)
+        back = tecio.Dataset(path)
+        if ext == "szplt":
+            assert szl_readers
+            assert all(reader._handle is None for reader in szl_readers)
+        assert back.integrate("q", zones=[0]) == pytest.approx(192.0)
+    assert list(tmp_path.iterdir()) == [path]
+
+
+# ===========================================================================
 # Mode errors
 # ===========================================================================
 
