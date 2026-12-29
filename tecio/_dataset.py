@@ -5473,7 +5473,11 @@ class Dataset:
         method: str = "auto",
         overwrite: bool = False,
     ) -> str:
-        """Add the gradient of a variable or a vector to zones, as a vector or tensor.
+        """Add an estimate of the gradient of a variable or a vector to zones.
+
+        The result is a vector or a tensor, estimated from the stored values and
+        the grid; it is not the solver's own gradient, see :meth:`Zone.gradient
+        <tecio.Zone.gradient>`.
 
         The gradient of a scalar variable is a vector of the dataset, of a vector of
         :attr:`vectors` a tensor, ``T["XY"]`` the derivative of the X component

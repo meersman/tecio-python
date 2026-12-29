@@ -1,4 +1,4 @@
-"""Gradients of the data of one zone.
+"""Gradients of the data of one zone, estimated from the stored values.
 
 Used by :meth:`Zone.gradient <tecio.Zone.gradient>`. Arrays are the stored arrays of
 one zone, flattened in C order, and a cell is a list of the nodes at its corners, see
