@@ -254,6 +254,10 @@ def test_writer_released_when_aux_flush_fails(
         w.add_auxdataset_dict({"note": "flushed at close"})
     monkeypatch.undo()
     assert open_descriptors(directory) == before
+    # SZPLT holds a TecIO handle rather than a descriptor: it must be released too.
+    assert getattr(w, "handle", None) is None
+    assert getattr(w, "_fp", None) is None
+    assert not getattr(w, "_opened", False)
 
     path = directory / f"retry{ext}"
     with tecio.open(str(path), "w", variables=["x", "c"]) as w:
