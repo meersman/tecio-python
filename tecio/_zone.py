@@ -3817,8 +3817,10 @@ class Zone:
         Tecplot's node order, corner 0 to corners 1, 3 and 4). The test is of the
         connectivity alone, so the cells may be of any shape, stretched, skewed or
         curved, but every cell must be oriented alike, as :meth:`to_fe` makes them,
-        and the block must not wrap around, meet itself at a seam or collapse to
-        a pole. ``zone.to_fe().to_ordered()`` gives back the ordered zone.
+        its corners wound the same way and starting at the same corner of the
+        block, and the block must not wrap around, meet itself at a seam or
+        collapse to a pole. ``zone.to_fe().to_ordered()`` gives back the ordered
+        zone, with index dimensions of one node dropped.
 
         Returns:
             A new zone that belongs to no dataset, with permuted copies of the

@@ -492,15 +492,22 @@ def fe_to_ordered(zone: Zone, memo: dict[Any, Any]) -> Zone:
     conn = zone._conn
     if not isinstance(conn, NodeMap):
         raise ValueError(f"Zone {zone.title!r} has no connectivity yet.")
-    key = ("lattice", id(conn.node_map))
+    # The block depends on the node map, the number of nodes and the cells'
+    # dimension; the node map is kept in the entry so that its id is not reused
+    key = ("lattice", id(conn.node_map), conn.num_nodes, dim[zone.zone_type])
     found = memo.get(key)
     if found is None:
         try:
-            found = memo[key] = structured_block(
+            found = structured_block(
                 np.asarray(conn.node_map), conn.num_nodes, dim[zone.zone_type]
             )
         except ValueError as error:
-            raise ValueError(f"Zone {zone.title!r}: {error}") from None
+            found = str(error)  # refused once, for every zone that shares it
+        memo[key] = (conn.node_map, found)
+    else:
+        found = found[1]
+    if isinstance(found, str):
+        raise ValueError(f"Zone {zone.title!r}: {found}")
     cells, nodes = found
     given = conn.given_neighbors
     if given is not None and given.size:
@@ -520,12 +527,16 @@ def fe_to_ordered(zone: Zone, memo: dict[Any, Any]) -> Zone:
         values = var._values
         if values is None:
             continue
-        out = memo.get(id(values))
-        if out is None:
-            index = cells if var._location is ValueLocation.CELL_CENTERED else nodes
+        # Shared only where both the array and its permutation are shared
+        index = cells if var._location is ValueLocation.CELL_CENTERED else nodes
+        array_key = ("array", id(values), id(index))
+        found_array = memo.get(array_key)
+        if found_array is None:
             out = np.asarray(values)[index]
             carry_state(values, out)
-            memo[id(values)] = out
+            memo[array_key] = (values, out)
+        else:
+            out = found_array[1]
         var._values = out
     return new
 

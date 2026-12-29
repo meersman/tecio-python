@@ -505,6 +505,109 @@ class TestToOrdered:
         with pytest.raises(ValueError, match="errors must be"):
             ds.to_ordered(errors="ignore")
 
+    @pytest.mark.parametrize("order", [["a", "b"], ["b", "a"]])
+    def test_shared_arrays_numbered_differently(self, order: list[str]) -> None:
+        """Arrays shared by zones numbered differently are permuted for each.
+
+        Demonstrates:
+        - Converting zones together gives what converting each alone does, in
+          either order, nodal and cell-centered arrays alike
+        """
+        ds = Dataset()
+        first = ds.create_fe_zone(
+            title="a",
+            zone_type="FELINESEG",
+            node_map=[[0, 1], [1, 2]],
+            data={"x": np.array([0.0, 1.0, 2.0]), "p": np.array([10.0, 20.0])},
+            locations={"p": "CELL_CENTERED"},
+        )
+        ds.create_fe_zone(
+            title="b",
+            zone_type="FELINESEG",
+            node_map=[[2, 1], [1, 0]],
+            data={"x": first.variables["x"], "p": first.variables["p"]},
+            locations={"p": "CELL_CENTERED"},
+        )
+        alone = {z.title: z.to_ordered() for z in ds.zones}
+        together = ds.to_ordered(zones=order)
+        for zone in together.zones:
+            for name in ("x", "p"):
+                np.testing.assert_array_equal(zone[name], alone[zone.title][name])
+        np.testing.assert_array_equal(alone["b"]["x"], [2.0, 1.0, 0.0])
+        np.testing.assert_array_equal(alone["b"]["p"], [10.0, 20.0])
+
+    @pytest.mark.parametrize("errors", ["raise", "keep"])
+    @pytest.mark.parametrize("order", [["three", "four"], ["four", "three"]])
+    def test_shared_node_map_other_node_count(
+        self, order: list[str], errors: str
+    ) -> None:
+        """A node map shared by zones of different node counts is checked for each.
+
+        Demonstrates:
+        - A node in no cell is refused whichever zone is converted first
+        """
+        ds = Dataset()
+        three = ds.create_fe_zone(
+            title="three",
+            zone_type="FELINESEG",
+            node_map=[[0, 1], [1, 2]],
+            data={"x": np.arange(3.0)},
+        )
+        ds.create_fe_zone(
+            title="four",
+            zone_type="FELINESEG",
+            node_map=three.node_map,
+            num_nodes=4,
+            data={"x": np.arange(4.0)},
+        )
+        if errors == "raise":
+            with pytest.raises(ValueError, match="'four'.*in no cell"):
+                ds.to_ordered(zones=order)
+        else:
+            kept = ds.to_ordered(zones=order, errors="keep")
+            types = {z.title: z.zone_type for z in kept.zones}
+            assert types == {"three": ZoneType.ORDERED, "four": ZoneType.FELINESEG}
+            assert kept.zones["four"].num_nodes == 4
+
+    def test_refusal_is_found_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Zones sharing a node map that is refused are refused from one attempt.
+
+        Demonstrates:
+        - Each zone is named in the error
+        """
+        from tecio import _subset
+
+        calls = []
+        real = _subset.structured_block
+
+        def counted(*args: object) -> object:
+            calls.append(1)
+            return real(*args)
+
+        monkeypatch.setattr(_subset, "structured_block", counted)
+        ds = Dataset()
+        ring = [[0, 1], [1, 2], [2, 3], [3, 0]]
+        first = ds.create_fe_zone(
+            title="t0",
+            zone_type="FELINESEG",
+            node_map=ring,
+            data={"x": np.arange(4.0)},
+            locations={"x": "NODAL"},
+        )
+        for i in range(1, 5):
+            ds.create_fe_zone(
+                title=f"t{i}",
+                zone_type="FELINESEG",
+                node_map=first.node_map,
+                data={"x": np.arange(4.0)},
+                locations={"x": "NODAL"},
+            )
+        ds.share_connectivity("t0")
+        assert all(z.shared_connectivity == 0 for z in list(ds.zones)[1:])
+        with pytest.raises(ValueError, match="(?s)t0.*t4"):
+            ds.to_ordered()
+        assert len(calls) == 1
+
 
 # ======================================================================================
 # Filtering

@@ -119,12 +119,16 @@ blocks = ds.to_ordered(errors="keep")  # every zone that is one block
 
 Only the connectivity is read, so the cells may be stretched, skewed or curved,
 and the numbering of nodes and cells does not matter. Every cell must be
-oriented alike, as `to_fe` makes them and most grid generators write them. A
+oriented alike, as `to_fe` makes them and most grid generators write them:
+the same winding is not enough, each cell must also start its corners at the
+same corner of the block, so that its first edge runs along the same grid
+direction as every other cell's. A
 zone that collapses to a pole, meets itself at a seam, wraps around as an
 O-grid, holds several blocks or has cells oriented differently is refused with
 the reason; {meth}`Dataset.to_ordered <tecio.Dataset.to_ordered>` raises for
 all such zones at once, or keeps them as they are with `errors="keep"`.
-`zone.to_fe().to_ordered()` gives back the ordered zone. Face-neighbor
+`zone.to_fe().to_ordered()` gives back the ordered zone, except that index
+dimensions of one node are dropped: an I by 1 by K zone comes back as I by K. Face-neighbor
 connections, which an ordered zone does not hold, are left out with a warning.
 
 ## Combining
