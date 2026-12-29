@@ -168,6 +168,88 @@ line, where a first-order difference does not cross the step, keep theirs.
 Differences along the grid lines are taken between neighbors first, so neither
 large coordinates nor large values lose precision at the ends.
 
+(gradients-wall-normal)=
+## Wall-normal profiles
+
+Near a wall the cells of a boundary layer are thin, stretched along the wall,
+and follow its curvature, and that is where the methods part. Mavriplis
+(*Revisiting the Least-squares Procedure for Gradient Reconstruction on
+Unstructured Meshes*, NASA/CR-2003-212683, 2003) shows that a least-squares fit
+that weights every neighbor alike underestimates the wall-normal derivative by
+up to an order of magnitude once the normal spacing `h` falls below about
+`s²/2R`, with `s` the spacing along a wall of radius `R`: the neighbors along
+the wall sit off the tangent plane by more than the neighbors across it are
+away. Weighting each squared residual by `1/d²`, as `"least-squares"` here
+does, recovers the derivative, except for cell-centered values on triangles
+and tetrahedra, whose neighbors are none of them close across the layer.
+
+The figures compare the methods along one wall-normal profile: a structured
+block of nodes is written as an ORDERED zone, as bricks and as tetrahedra (six
+to a brick), each method's gradient of the same values is dotted with the wall
+normal at a station, and plotted against the distance from the wall. Nodal
+methods are on the grid line from the wall node, cell-centered methods (the
+values are the means of the cells' corners) in the cells beside it. Each figure
+shows (a) the cells around the station and the profile, (b) the values, and
+(c) the derivatives. {doc}`../examples/gradient-profiles` makes them.
+
+The first case has an exact gradient: a wall of radius 0.05 with grid lines
+that lean away from its normal, first cells `1e-5` thick and 250 times as
+wide, and `q = tanh(D/δ)(1 + 0.3 cos 4θ)` of the distance `D` from the wall.
+
+```{figure} ../_static/gradients/gradients-synthetic-febrick.png
+:alt: Bricks: every method follows the exact wall-normal derivative.
+
+On bricks, every method follows the exact derivative, the structured
+differences of the ORDERED zone included.
+```
+
+```{figure} ../_static/gradients/gradients-synthetic-fetetrahedron.png
+:alt: Tetrahedra: nodal methods and cell least squares follow the exact derivative, Green-Gauss scatters.
+
+The same nodes as tetrahedra. The nodal methods do not change, and cell
+least squares stays on the exact derivative, but the cell-centered Green-Gauss
+gradients scatter with the orientation of each tetrahedron, by a quarter
+near the wall, and the corrected form, whose correction is taken across the
+thin cells, more.
+```
+
+The second case is a solution of a CFD solver, the total velocity at one
+station of an ogive at Mach 7, on a mesh of bricks orthogonal to the wall with
+first cells `1e-6` thick. Its file is unstructured, but the bricks follow grid
+lines, so the block around the station is also an ORDERED zone and the
+structured differences are the reference: the values themselves do not
+change.
+
+```{figure} ../_static/gradients/gradients-ogive-febrick.png
+:alt: Ogive, bricks: every method agrees with the structured differences.
+
+On the solver's own bricks, every method agrees with the structured
+differences through the boundary layer, up to the shock.
+```
+
+```{figure} ../_static/gradients/gradients-ogive-fetetrahedron.png
+:alt: Ogive, tetrahedra: cell Green-Gauss gradients scatter widely in the boundary layer.
+
+The same nodes and values as tetrahedra: the nodal methods and cell least
+squares hold, the cell-centered Green-Gauss gradients do not.
+```
+
+So, across the thin cells of a boundary layer, prefer the nodal methods or
+`"least-squares"`, and do not trust cell-centered `"green-gauss"` or
+`"green-gauss-corrected"` on layers of tetrahedra. A solver's own gradient
+near the wall can differ from all of them: compare methods on your mesh before
+relying on one.
+
+To check a method on your own data, difference the values along a profile
+that runs through the nodes of a layer, as the grid lines of a prism or brick
+layer extruded from the wall, and compare with the gradient dotted with that
+line. A line through the cells instead, as from
+{meth}`Dataset.slice_lines <tecio.Dataset.slice_lines>` from the centers of
+wall cells, has values interpolated linearly in the cells: their differences
+are the `"element"` gradient again, not a check of it, and on a curved wall
+they carry the error of the straight edges between its nodes, which does not
+shrink with the thickness of the cells.
+
 ## Zones, boundaries and missing values
 
 Each zone is differentiated on its own: a face between two zones is a boundary

@@ -11,6 +11,7 @@ ordered-field
 mesh-types
 transient-blocks
 split-solution
+gradient-profiles
 ```
 
 See also {doc}`../api/writer-examples` for direct file access and

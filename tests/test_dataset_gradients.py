@@ -1622,3 +1622,53 @@ class TestIndependentCentroids:
             for cell in _hexes(p.shape[:3])
         ])
         np.testing.assert_allclose(_centroids(zone), expected, atol=1e-13)
+
+
+class TestCurvedBoundaryLayer:
+    """Mavriplis (NASA/CR-2003-212683): cells 1e-6 thick on a wall of radius 1.
+
+    Below a normal spacing of ``s²/2R``, about 2e-3 here, least squares that
+    weights its neighbors alike loses the wall-normal derivative; weighted by
+    inverse distance it keeps it.
+    """
+
+    @staticmethod
+    def _layer() -> np.ndarray:
+        s = 2 * np.pi / 100
+        t = np.arange(0, np.pi / 2 + 1e-12, s)
+        y = np.r_[0, np.cumsum(1e-6 * 1.25 ** np.arange(30))]
+        z = np.arange(4) * s
+        tt, yy, zz = np.meshgrid(t, y, z, indexing="ij")
+        r = 1 + yy
+        return np.stack([r * np.cos(tt), r * np.sin(tt), zz], -1)
+
+    @staticmethod
+    def _ratio(g: np.ndarray, p: np.ndarray) -> np.ndarray:
+        """Computed over exact wall-normal derivative of ``(1 + 200 D)²``."""
+        r = np.linalg.norm(p[:, :2], axis=1)
+        normal = np.einsum("ij,ij->i", g[:, :2], p[:, :2] / r[:, None])
+        return normal / (400 * (1 + 200 * (r - 1)))
+
+    @pytest.mark.parametrize("kind", ["FEBRICK", "prisms", "FETETRAHEDRON"])
+    def test_least_squares_keeps_the_normal_derivative(self, kind: str) -> None:
+        p = self._layer()
+        _ds, zone = _volume(kind, p)
+        flat = p.reshape(-1, 3)
+        field = (1 + 200 * (np.linalg.norm(flat[:, :2], axis=1) - 1)) ** 2
+        # The first nodes off the wall, away from the ends of the sector and z
+        first = np.zeros(p.shape[:3], dtype=bool)
+        first[6:-6, 1, 1:-1] = True
+        first = first.ravel()
+        grad = _flat(zone.gradient(field, method="least-squares"))
+        np.testing.assert_allclose(
+            self._ratio(grad[first], flat[first]), 1.0, atol=0.02
+        )
+        c = _centroids(zone)
+        d = np.linalg.norm(c[:, :2], axis=1) - 1
+        values = (1 + 200 * d) ** 2
+        theta = np.arctan2(c[:, 1], c[:, 0])
+        inner = (d < 1e-6) & (theta > 0.4) & (theta < 1.2)
+        inner &= (c[:, 2] > 0.06) & (c[:, 2] < 0.13)
+        assert inner.any()
+        grad = _flat(zone.gradient(values, method="least-squares"))
+        np.testing.assert_allclose(self._ratio(grad[inner], c[inner]), 1.0, atol=0.02)
