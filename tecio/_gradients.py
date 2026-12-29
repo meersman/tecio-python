@@ -234,10 +234,8 @@ def gradient(
     if method == "differences":
         if cell:
             cells = tuple(max(n - 1, 1) for n in zone.dimensions)
-            centers = _ordered_centroids(zone.dimensions, coords)
-            out, lost = _ordered_gradient(
-                cells, [centers[:, d] for d in range(dimension)], flat
-            )
+            ref, local = _ordered_centroids(zone.dimensions, coords)
+            out, lost = _ordered_gradient(cells, coords, flat, ref=ref, local=local)
         else:
             out, lost = _ordered_gradient(zone.dimensions, coords, flat)
     elif method == "element":
@@ -374,16 +372,24 @@ def _node_frames(zone: Zone, space: _Space) -> Array | None:
 
 
 def _ordered_gradient(
-    dims: tuple[int, ...], coords: list[Array], values: list[Array]
+    dims: tuple[int, ...],
+    coords: list[Array],
+    values: list[Array],
+    *,
+    ref: IntArray | None = None,
+    local: Array | None = None,
 ) -> tuple[list[list[Array]], int]:
     """Return the gradients of *values* on the IJK grid *dims* of points *coords*.
 
+    The points are the nodes, or with *ref* the node *ref* of each point plus its
+    offset *local*: the cell centroids, kept so until neighbors are subtracted.
     The grid is taken in slabs across its first axis of more than one point, with
     a point more on each side, which bounds the memory and gives the differences of
     the whole grid.
 
     Returns:
-        The gradients, and the number of points whose metrics are singular.
+        The gradients, and the number of points whose metrics are singular or
+        that are next to a point on top of them.
     """
     axes = [axis for axis, n in enumerate(dims) if n > 1]
     count = math.prod(dims)
@@ -406,22 +412,24 @@ def _ordered_gradient(
         sub[lead] = last - first
         take = slice(first * plane, last * plane)
         keep = slice((lo - first) * plane, (hi - first) * plane)
-        blocks_c = [c[take].reshape(sub) for c in coords]
+        blocks_c: list[tuple[Array, Array | None]]
+        if ref is None:
+            blocks_c = [(c[take].reshape(sub), None) for c in coords]
+        else:
+            assert local is not None
+            at = ref[take]
+            blocks_c = [
+                (c[at].reshape(sub), local[take, d].reshape(sub))
+                for d, c in enumerate(coords)
+            ]
         blocks_v = [v[take].reshape(sub) for v in values]
         # [a][d] and [a][m]: the derivatives along each axis
         jac: list[list[Array]] = []
         dval: list[list[Array]] = []
+        apart = np.zeros(sub, dtype=bool)
         for a in axes:
-            order = 2 if dims[a] > 2 else 1
-            gc = [
-                np.asarray(np.gradient(b, axis=a, edge_order=order)) for b in blocks_c
-            ]
-            gv = [
-                np.asarray(np.gradient(b, axis=a, edge_order=order)) for b in blocks_v
-            ]
-            if order == 2:
-                ends = (a != lead or first == 0, a != lead or last == rows)
-                _first_order_ends(blocks_c, blocks_v, gc, gv, a, ends)
+            gc, gv, together = _along(blocks_c, blocks_v, a)
+            apart |= together
             jac.append([g.reshape(-1)[keep] for g in gc])
             dval.append([g.reshape(-1)[keep] for g in gv])
         # j: (n, d, a); the gradient g solves Jᵀ g = df in the span of J
@@ -431,6 +439,9 @@ def _ordered_gradient(
             for m in range(len(values))
         ]
         solved, ok = _metric_solve(j, dfs)
+        ok &= ~apart.reshape(-1)[keep]
+        for g in solved:
+            g[~ok] = np.nan
         part = slice(lo * plane, hi * plane)
         lost += int((~ok).sum())
         for m, g in enumerate(solved):
@@ -484,60 +495,91 @@ def _metric_solve(
     return out, ok
 
 
-def _first_order_ends(
-    coords: list[Array],
-    values: list[Array],
-    gc: list[Array],
-    gv: list[Array],
-    axis: int,
-    ends: tuple[bool, bool],
-) -> None:
-    """Difference the ends of *axis* to first order where second order fails.
+def _along(
+    coords: list[tuple[Array, Array | None]], values: list[Array], axis: int
+) -> tuple[list[Array], list[Array], npt.NDArray[np.bool_]]:
+    """Return the derivatives along grid *axis* of the coordinates and the values.
 
-    At an end where the second-order derivative of the coordinates along the axis
-    is less than half the first-order step, along it, the grid is clustered toward
-    the end so much that the one-sided quadratic turns back; there the coordinates
-    and the values are both differenced to first order.
+    Second order inside, ``(d[i-1] + d[i]) / 2``, and at the ends,
+    ``1.5 d[0] - 0.5 d[1]``, the differences ``d`` taken between neighbors first so
+    that no rounding of large coordinates or values enters (:func:`numpy.gradient`
+    applies its end formula to the values themselves). A coordinate is a base plus
+    an offset, differenced apart.
+
+    At an end where the second-order derivative of the coordinates is less than
+    half the first step along it (a grid clustered toward the end, ``x = i²``), or
+    where the second step has no length, coordinates and values are differenced to
+    first order.
+
+    Returns:
+        The derivatives of the coordinates and of the values, and where a point
+        is next to one on top of it (a step of no length beside one that has
+        length), whose values may differ: no derivative there.
     """
-    for at, end in enumerate(ends):
-        if not end:
-            continue
-        near, next_ = (0, 1) if at == 0 else (-1, -2)
-        sign = 1.0 if at == 0 else -1.0
-        step = [
-            sign * (np.moveaxis(c, axis, 0)[next_] - np.moveaxis(c, axis, 0)[near])
-            for c in coords
-        ]
-        second = [np.moveaxis(g, axis, 0)[near] for g in gc]
-        along = sum(s * t for s, t in zip(second, step, strict=True))
-        length = sum(t * t for t in step)
-        bad = along < 0.5 * length
-        if not np.any(bad):
-            continue
-        for g, t in zip(gc, step, strict=True):
-            np.moveaxis(g, axis, 0)[near][bad] = t[bad]
-        for g, v in zip(gv, values, strict=True):
-            moved = np.moveaxis(v, axis, 0)
-            first = sign * (moved[next_] - moved[near])
-            np.moveaxis(g, axis, 0)[near][bad] = first[bad]
+    steps = []
+    for base, offset in coords:
+        d = np.diff(base, axis=axis)
+        if offset is not None:
+            d = d + np.diff(offset, axis=axis)
+        steps.append(np.moveaxis(d, axis, 0))
+    jumps = [np.moveaxis(np.diff(v, axis=axis), axis, 0) for v in values]
+    count = steps[0].shape[0] + 1
+    length = np.sqrt(sum(d * d for d in steps))
+    together = np.zeros((count, *length.shape[1:]), dtype=bool)
+
+    def tiny(a: Array, b: Array) -> npt.NDArray[np.bool_]:
+        # On top of each other: a step of no length beside one that has length;
+        # two of no length leave the metric singular, which the solve finds
+        return (a == 0) & (b > 0)
+
+    def combine(d: Array) -> Array:
+        g = np.empty((count, *d.shape[1:]))
+        if count == 2:
+            g[:] = d[0]
+            return g
+        g[1:-1] = 0.5 * (d[:-1] + d[1:])
+        g[0] = 1.5 * d[0] - 0.5 * d[1]
+        g[-1] = 1.5 * d[-1] - 0.5 * d[-2]
+        return g
+
+    gc = [combine(d) for d in steps]
+    gv = [combine(d) for d in jumps]
+    if count > 2:
+        together[1:-1] = tiny(length[:-1], length[1:]) | tiny(length[1:], length[:-1])
+        for near, step, second in ((0, 0, 1), (-1, -1, -2)):
+            together[near] = tiny(length[step], length[second])
+            along = sum(g[near] * d[step] for g, d in zip(gc, steps, strict=True))
+            first = (along < 0.5 * length[step] ** 2) | tiny(
+                length[second], length[step]
+            )
+            for g, d in zip(gc + gv, steps + jumps, strict=True):
+                g[near][first] = d[step][first]
+    back = [np.moveaxis(g, 0, axis) for g in gc], [np.moveaxis(g, 0, axis) for g in gv]
+    return back[0], back[1], np.moveaxis(together, 0, axis)
 
 
-def _ordered_centroids(dims: tuple[int, ...], coords: list[Array]) -> Array:
-    """Return the cell centroids of an ORDERED zone from its first node, in slabs."""
+def _ordered_centroids(
+    dims: tuple[int, ...], coords: list[Array]
+) -> tuple[IntArray, Array]:
+    """Return the cell centroids of an ORDERED zone, in slabs.
+
+    Returns:
+        The first corner node of each cell, and the centroid from it, ``(n, 3)``.
+    """
     from ._convert import _ordered_block
     from ._integrals import _ORDERED_ORDER
 
     cells = tuple(max(n - 1, 1) for n in dims)
     count = math.prod(cells)
-    origin = np.array([c[0] for c in coords[:3]] + [0.0] * (3 - len(coords[:3])))
     axes = [axis for axis, n in enumerate(dims) if n > 1]
     if not axes:
-        return np.zeros((count, 3))
+        return np.zeros(count, dtype=np.int64), np.zeros((count, 3))
     lead = axes[0]
     rows = cells[lead]
     node_plane = math.prod(dims) // dims[lead]
     cell_plane = count // rows
     step = max(1, _CHUNK // (8 * cell_plane))
+    refs = np.empty(count, dtype=np.int64)
     out = np.empty((count, 3))
     order = _ORDERED_ORDER[len(axes)]
     for lo in range(0, rows, step):
@@ -553,8 +595,10 @@ def _ordered_centroids(dims: tuple[int, ...], coords: list[Array]) -> Array:
         ref = listed[0].astype(np.int64)
         mean = np.mean([q[c] - q[ref] for c in listed], axis=0)
         geometry = _assemble([_corner_sides(0, listed)], q, ref, mean, ref.size)
-        out[lo * cell_plane : hi * cell_plane] = (q[ref] - origin) + geometry.local
-    return out
+        part = slice(lo * cell_plane, hi * cell_plane)
+        refs[part] = ref + nodes.start
+        out[part] = geometry.local
+    return refs, out
 
 
 # --------------------------------------------------------------------------------------
@@ -989,11 +1033,20 @@ def _means(zone: Zone, p: Array) -> tuple[IntArray, Array]:
 
 
 def _add(total: Array, cells: IntArray, weights: Array) -> None:
-    """Add *weights* into *total* at *cells*, over the range of cells touched."""
+    """Add *weights* into *total* at *cells*.
+
+    Over the range of cells touched when it is short, as for cells in order; else
+    over the distinct cells touched, as for the faces of a poly zone in any order,
+    so a chunk costs its own size, not the zone's.
+    """
     if not cells.size:
         return
     lo, hi = int(cells.min()), int(cells.max()) + 1
-    total[lo:hi] += np.bincount(cells - lo, weights=weights, minlength=hi - lo)
+    if hi - lo <= 4 * cells.size:
+        total[lo:hi] += np.bincount(cells - lo, weights=weights, minlength=hi - lo)
+        return
+    touched, at = np.unique(cells, return_inverse=True)
+    total[touched] += np.bincount(at, weights=weights, minlength=touched.size)
 
 
 def _assemble(
@@ -1250,12 +1303,27 @@ def _green_gauss(
     unit = np.divide(
         area, size[:, None], out=np.zeros_like(area), where=size[:, None] > 0
     )
+    # Each cell's distance from the face, along its own outward normal: on a curved
+    # surface the two cells of an edge do not share a plane, and the distance of
+    # the one across is taken from its own side, so both sides of a face give it
+    # one value
     near = np.abs(np.einsum("ij,ij->i", to_face, unit))
-    far = np.abs(np.einsum("ij,ij->i", to_next - to_face, unit))
+    far = np.where(inner, near[np.where(inner, other, 0)], 0.0)
     # The fraction of the way to the cell across at which the line meets the face
     t = np.divide(near, near + far, out=np.full(near.size, 0.5), where=near + far > 0)
     # From that point to the face's centroid
-    skew = (to_face - t[:, None] * to_next)[:, :d]
+    if space.intrinsic == 2 and geometry.normal is not None:
+        # The cell across unfolded about the edge into this cell's plane: the line
+        # meets the edge where the parts along it of the two centroids, mixed by
+        # t, put it; the rotation leaves that offset, along the edge, alike from
+        # both sides
+        edge = np.cross(geometry.normal[cell], unit)
+        mine = np.einsum("ij,ij->i", -to_face, edge)
+        theirs = np.einsum("ij,ij->i", to_next - to_face, edge)
+        skew = (-((1 - t) * mine + t * theirs))[:, None] * edge
+    else:
+        skew = to_face - t[:, None] * to_next
+    skew = skew[:, :d]
     to_face = to_face[:, :d]
     # A face needs the fit of its cell at a boundary, and of both its cells to
     # correct for skewness

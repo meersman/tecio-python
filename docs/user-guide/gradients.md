@@ -125,6 +125,11 @@ the cells around it, weighted by their areas or lengths, so on a curved surface
 the result has no component along the normal at any point. A grid of two
 coordinates gives 2-D gradients, along them.
 
+Green-Gauss on a curved surface interpolates each edge value by the distances
+of the two cells from the edge, each within its own plane, and corrects for
+skewness with the neighbor unfolded about the edge into the cell's plane, so
+the two cells of an edge agree on its value even where the surface folds.
+
 ## Stretched cells and missing directions
 
 Every fit is solved by singular value decomposition of its weighted
@@ -134,6 +139,13 @@ neighbors span fewer directions than its cells (a volume one cell thick, a
 cell with no neighbor) cannot have its gradient found: it is NaN, with a
 warning that counts such points, never a zero derivative in the missing
 direction.
+
+On an ORDERED grid, two nodes on top of each other along a grid line (a step of
+no length beside one that has length) have values that need not agree, so the
+points next to the step get NaN with the same warning; the ends of the grid
+line, where a first-order difference does not cross the step, keep theirs.
+Differences along the grid lines are taken between neighbors first, so neither
+large coordinates nor large values lose precision at the ends.
 
 ## Zones, boundaries and missing values
 
@@ -153,3 +165,26 @@ The result is always `float64`. The geometry of each cell is taken relative to
 one of its nodes, and the distance between two cells as the difference of
 those nodes plus the cells' own offsets, so grids far from the origin keep
 their spacing and the numbering of the nodes does not change the result.
+
+## Compared with Tecplot 360
+
+Tecplot 360 differentiates finite-element zones by moving least squares by
+default, or by Green-Gauss on request, and its CFD Analyzer has gradients of
+its own. On meshes of thin, stretched cells these give noticeably different
+gradients of the same field, as the methods here do: where the cells resolve
+the field poorly the method, not the data, sets the gradient, so no one of
+them is "the" gradient to match. Compare methods on a field whose gradient is
+known before choosing one.
+
+On a surface in 3-D, Tecplot returns a full 3-D gradient, fitted through the
+curvature of the surface or taken from the volume zone beside it; this module
+returns the part along the surface, see above.
+
+Tecplot's *Cell Volume* and *Jacobian* of a finite-element zone, the mean of
+the volumes and of their inverses over the cells around each node, are:
+
+```python
+volume = zone.cell_measures()
+zone["Cell Volume"] = volume.as_nodal()
+zone["Jacobian"] = (1 / volume).as_nodal()
+```

@@ -733,17 +733,15 @@ class TestProperties:
             whole.append(_flat(zone.gradient(cell)))
         monkeypatch.setattr(gradients, "_CHUNK", 1)
         sliced = [_flat(zone.gradient(nodal))]
-        sliced.append(
-            gradients._ordered_centroids(
-                zone.dimensions,
-                [np.asarray(zone[n], dtype=float).reshape(-1) for n in "xyz"],
-            )
+        ref, local = gradients._ordered_centroids(
+            zone.dimensions,
+            [np.asarray(zone[n], dtype=float).reshape(-1) for n in "xyz"],
         )
+        sliced.append(_points(zone)[ref] + local)
         if cell_ok:
             sliced.append(_flat(zone.gradient(cell)))
         np.testing.assert_array_equal(sliced[0], whole[0])
-        origin = _points(zone)[0]  # the slabs give centroids from the first node
-        np.testing.assert_allclose(sliced[1] + origin, whole[1], rtol=1e-14, atol=1e-13)
+        np.testing.assert_allclose(sliced[1], whole[1], rtol=1e-14, atol=1e-13)
         if cell_ok:
             np.testing.assert_allclose(sliced[2], whole[2], rtol=1e-12, atol=1e-12)
 
@@ -1097,8 +1095,13 @@ class TestDistinctCorners:
             ds.set_grid(x="x", y="y", z="z")
             zone["f"] = points[:, 2] ** 2
             results.append(_flat(zone.gradient("f", method="element")))
-        np.testing.assert_allclose(results[1], results[0], atol=1e-15)
-        np.testing.assert_allclose(results[0][:3, 2], 0.0, atol=1e-15)
+        # Each tetrahedron interpolates z², which is z on the first and -z on the
+        # second: the shared nodes average to 0, the apexes keep their own
+        expected = np.zeros((5, 3))
+        expected[3, 2], expected[4, 2] = 1.0, -1.0
+        for result in results:
+            np.testing.assert_allclose(result, expected, atol=1e-13)
+        np.testing.assert_allclose(results[1], results[0], atol=1e-13)
 
 
 class TestOffsets:
@@ -1225,6 +1228,20 @@ class TestDatasetNames:
         with pytest.raises(ValueError, match="'other'"):
             ds.gradient("p", overwrite=True)
 
+    def test_new_result_passive_where_the_variable_is(self) -> None:
+        """Components replaced with overwrite are passive where p is."""
+        ds = Dataset()
+        x = np.arange(5.0)
+        ds.create_ordered_zone(title="a", data={"x": x, "p": x})
+        b = ds.create_ordered_zone(
+            title="b",
+            data={"x": x, "grad_p_X": np.full(5, 43.0), "grad_p_Y": np.full(5, 44.0)},
+        )
+        ds.set_grid(x="x")
+        ds.gradient("p", overwrite=True)
+        assert all(b.variables[n].is_passive() for n in ("grad_p_X", "grad_p_Y"))
+        np.testing.assert_array_equal(ds.zones[0]["grad_p_X"], 1.0)
+
     def test_recompute_clears_passive_zones(self) -> None:
         ds = self._dataset()
         ds.add_zone(ds.zones[0].copy())
@@ -1250,3 +1267,149 @@ class TestDatasetNames:
             np.broadcast_to(G, (zone.num_nodes, 3)),
             atol=1e-12,
         )
+
+
+# --------------------------------------------------------------------------------------
+# Review, round 2
+# --------------------------------------------------------------------------------------
+
+
+def _fold(kind: str) -> tuple[Dataset, Zone, np.ndarray, np.ndarray]:
+    """Unit quadrilaterals folded 60° along x = 0, the field the unfolded distance.
+
+    Returns:
+        The dataset, the zone, its cell centroids, and the exact tangential
+        gradient of each cell.
+    """
+    s, y = np.meshgrid(np.arange(-2.0, 3), np.arange(4.0), indexing="ij")
+    x = np.where(s <= 0, s, s / 2)
+    z = np.maximum(s, 0) * np.sqrt(3) / 2
+    ds, zone = _surface(kind, np.stack([x, y, z], -1))
+    c = _centroids(zone)
+    zone["f"] = (c[:, 0] + c[:, 2] / np.sqrt(3)).reshape(zone.cell_shape)
+    exact = np.where(c[:, [2]] > 0, [0.5, 0.0, np.sqrt(3) / 2], [1.0, 0.0, 0.0])
+    return ds, zone, c, exact
+
+
+class TestFold:
+    """Green-Gauss on a surface folded along a shared edge."""
+
+    @pytest.mark.parametrize("kind", ["ORDERED", "FEQUADRILATERAL", "FEPOLYGON"])
+    @pytest.mark.parametrize("method", ["green-gauss", "green-gauss-corrected"])
+    def test_one_value_at_the_fold(self, kind: str, method: str) -> None:
+        """Both cells of the fold reconstruct the exact 0 there, inside exact."""
+        _ds, zone, c, exact = _fold(kind)
+        f = np.asarray(zone["f"]).reshape(-1)
+        grad = _flat(zone.gradient("f", method=method))
+        fold = np.column_stack([np.zeros(len(c)), c[:, 1], np.zeros(len(c))])
+        beside = np.abs(np.abs(c[:, 0]) - np.r_[0.5, 0.25][(c[:, 2] > 0) * 1]) < 1e-9
+        value = f + np.einsum("ij,ij->i", grad, fold - c)
+        np.testing.assert_allclose(value[beside], 0.0, atol=1e-14)
+        # Away from the boundary rows, where the least-squares extrapolation of a
+        # field not linear across the fold enters, the gradient is exact
+        middle = np.abs(c[:, 1] - 1.5) < 1e-9
+        np.testing.assert_allclose(grad[middle], exact[middle], atol=1e-14)
+
+
+class TestOrderedOffsets:
+    """Structured differences of large coordinates and values lose no precision."""
+
+    @staticmethod
+    def _line(x: np.ndarray, f: np.ndarray) -> np.ndarray:
+        ds = Dataset()
+        zone = ds.create_ordered_zone(title="l", data={"x": x})
+        ds.set_grid(x="x")
+        return np.asarray(zone.gradient(f)["X"])
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize("steps", [65, 1])
+    def test_offset_coordinates(self, steps: int, reverse: bool) -> None:
+        d = 2.0**-32
+        f = steps * d * np.arange(5)
+        x = 2.0**20 + d + f
+        if reverse:
+            x, f = x[::-1], f[::-1]
+        np.testing.assert_array_equal(self._line(x, f), 1.0)
+
+    def test_offset_values(self) -> None:
+        x = np.arange(5.0) * 2.0**-20
+        np.testing.assert_array_equal(self._line(x, 2.0**20 + x), 1.0)
+
+    def test_cell_centroids_far_apart(self) -> None:
+        """A huge first cell: the small ones keep their local resolution."""
+        d = 65 * 2.0**-32
+        x = np.r_[-(2.0**20), 0, np.arange(1, 6) * d]
+        np.testing.assert_allclose(self._line(x, (x[1:] + x[:-1]) / 2), 1.0, rtol=1e-12)
+
+
+class TestCoincidentPoints:
+    def test_line(self) -> None:
+        """Two nodes on top of each other with different values: no derivative."""
+        ds = Dataset()
+        zone = ds.create_ordered_zone(title="l", data={"x": np.array([0.0, 1, 1, 2])})
+        ds.set_grid(x="x")
+        with pytest.warns(UserWarning, match="2 nodes"):
+            grad = np.asarray(zone.gradient(np.arange(4.0))["X"])
+        np.testing.assert_array_equal(np.isnan(grad), [False, True, True, False])
+        np.testing.assert_array_equal(grad[[0, 3]], 1.0)
+
+    def test_volume(self) -> None:
+        """Two coincident planes inside a grid: NaN on them, exact elsewhere."""
+        axis = np.array([0.0, 1.0, 2.0, 2.0, 3.0, 4.0])
+        p = np.stack(
+            np.meshgrid(axis, np.arange(4.0), np.arange(4.0), indexing="ij"), -1
+        )
+        _, zone = _volume("ORDERED", p)
+        zone["f"] = _dot(_points(zone), G).reshape(zone.shape)
+        with pytest.warns(UserWarning, match="32 nodes"):
+            grad = _flat(zone.gradient("f"))
+        on = np.isin(_points(zone)[:, 0], [2.0])
+        assert np.isnan(grad[on]).all()
+        np.testing.assert_allclose(grad[~on], np.broadcast_to(G, grad[~on].shape))
+
+
+class TestCylinderConvergence:
+    def test_edges_converge(self) -> None:
+        """With the axial edge rows, the error falls about fourfold per doubling."""
+        errors = []
+        for count in (8, 16, 32, 64):
+            _, zone = _cylinder("FEQUADRILATERAL", count)
+            p = _points(zone)
+            zone["f"] = p[:, 0]
+            grad = _flat(zone.gradient("f", method="least-squares"))
+            # x has no derivative along the axis: what there is, is truncation
+            radial = np.einsum("ij,ij->i", grad, _radial(p))
+            inside = np.abs(np.arctan2(p[:, 1], p[:, 0])) < 0.5
+            np.testing.assert_allclose(radial[inside], 0.0, atol=1e-12)
+            errors.append(np.abs(grad[:, 2]).max())
+        ratios = np.array(errors[:-1]) / np.array(errors[1:])
+        assert (ratios > 3.5).all(), errors
+
+
+class TestScatteredFaces:
+    def test_shuffled_poly_faces(self) -> None:
+        """Faces of a poly zone in any order give the same geometry."""
+        from tecio._gradients import centroids
+
+        ds, zone = _volume("FEPOLYHEDRON", _grid(n=5, jitter=0.3))
+        conn = zone._conn
+        order = np.random.default_rng(3).permutation(len(conn.face_left_elements))
+        counts = np.asarray(conn.face_node_counts)
+        starts = np.r_[0, np.cumsum(counts)[:-1]]
+        nodes = np.asarray(conn.face_nodes)
+        shuffled = Dataset()
+        other = shuffled.create_poly_zone(
+            title="s",
+            zone_type="FEPOLYHEDRON",
+            data=_xyz(_points(zone)),
+            face_node_counts=counts[order],
+            face_nodes=np.concatenate([
+                nodes[starts[k] : starts[k] + counts[k]] for k in order
+            ]),
+            face_left_elements=np.asarray(conn.face_left_elements)[order],
+            face_right_elements=np.asarray(conn.face_right_elements)[order],
+        )
+        shuffled.set_grid(x="x", y="y", z="z")
+        a, b = centroids(zone)[1], centroids(other)[1]
+        np.testing.assert_allclose(b.measure, a.measure, rtol=1e-13)
+        np.testing.assert_allclose(centroids(other)[0], centroids(zone)[0], atol=1e-13)

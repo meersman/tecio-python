@@ -5571,8 +5571,9 @@ class Dataset:
                 zone.set_tensor(result, value)
             else:
                 zone.set_vector(result, value)
-        # A result from before stays in no zone where the variable is passive now
-        stale = [n for n in (same.get(result) or ()) if n in self._var_pos]
+        # A result from before, or a variable of a component's name that overwrite
+        # replaced, stays in no zone where the variable is passive now
+        stale = [n for n in (same.get(result) or outputs) if n in self._var_pos]
         if skipped and stale:
             self.set_passive(stale, zones=skipped)
         return result

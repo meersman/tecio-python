@@ -25,3 +25,6 @@
   stretched a million to one; a point whose neighbors miss a direction is NaN,
   with a warning. `Dataset.gradient` replaces a result only with
   `overwrite=True`, and never the grid or another vector's components.
+  ORDERED differences are taken between neighbors, exact for coordinates
+  and values far from 0; nodes on top of each other get NaN. Green-Gauss
+  gives the two cells of a folded surface edge one value there.
