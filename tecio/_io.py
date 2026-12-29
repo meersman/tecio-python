@@ -27,7 +27,8 @@ Note:
     for the caller to add further zones. On close the temporary file is atomically
     renamed over the original path (POSIX) or replaced (Windows). This is the only safe
     approach because PLT and SZL are sequential binary formats with no in-place editing
-    capability.
+    capability. If the session fails, including an error raised inside its ``with``
+    block, the temporary file is removed and the original is not changed.
 
 Note:
     Legacy PLT files (v75, v107, v111) are read-only, so ``"a"`` and ``"a+"`` raise
@@ -38,6 +39,7 @@ Note:
 
 from __future__ import annotations
 
+import contextlib
 import os
 import tempfile
 from pathlib import Path
@@ -179,6 +181,11 @@ class AppendWrite:
     context-manager exit) the temporary file is atomically renamed over the original
     path — a POSIX rename on Unix, :func:`Path.replace` on Windows.
 
+    The original file changes only when the session succeeds. If the ``with`` block
+    raises, or opening, finalising or replacing fails, the appended zones are discarded:
+    the temporary file is removed, every handle is closed and the original is left as it
+    was.
+
     The copy step preserves the original title, variable list, file type, all zone data,
     all zone metadata (strand, solution time, aux data), and variable sharing.
     Connectivity is copied for FE and poly zones.
@@ -215,11 +222,11 @@ class AppendWrite:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        try:
-            self.close()
-        except Exception:
-            if exc_type is None:
-                raise
+        if exc_type is not None:
+            # The block failed: keep the original file and drop the partial copy.
+            self._abort()
+            return
+        self.close()
 
     # -- Write delegation --------------------------------------------------------------
 
@@ -423,15 +430,43 @@ class AppendWrite:
     def close(self) -> None:
         """Finalise the temporary file and replace the original.
 
-        Safe to call more than once.
+        If finalising or replacing fails, the original file is left as it was, the
+        temporary file is removed and the error is raised. Safe to call more than once.
         """
         if self._closed:
             return
         self._closed = True
-        self._writer.close()
-        # Atomic replace: on POSIX this is a rename; on Windows replace() also works
-        # across drives by falling back to copy+delete.
-        self._tmp.replace(self._original)
+        try:
+            try:
+                self._writer.close()
+            finally:
+                # Release the source before replacing it: an open handle blocks the
+                # replace on Windows and keeps the old file's data alive on POSIX.
+                self._release_source()
+            # Atomic replace: on POSIX this is a rename; on Windows replace() also
+            # works across drives by falling back to copy+delete.
+            self._tmp.replace(self._original)
+        except BaseException:
+            self._tmp.unlink(missing_ok=True)
+            raise
+
+    def _abort(self) -> None:
+        """Discard the appended zones: close all handles and remove the temporary file.
+
+        The original file is not touched. Errors while closing are suppressed. Safe to
+        call more than once, and a no-op after :meth:`close`.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(Exception):
+            self._writer.close()
+        with contextlib.suppress(Exception):
+            self._release_source()
+        self._tmp.unlink(missing_ok=True)
+
+    def _release_source(self) -> None:
+        """Close the reader of the original file, if this handle owns one."""
 
 
 # --------------------------------------------------------------------------------------
@@ -485,6 +520,10 @@ class AppendReadWrite(AppendWrite):
     ) -> None:
         super().__init__(original_path, tmp_path, writer)
         self._reader = reader
+
+    def _release_source(self) -> None:
+        """Close the reader of the original file."""
+        self._reader.close()
 
     # -- Read delegation ---------------------------------------------------------------
 
@@ -577,25 +616,30 @@ def _open_append(
     ReadCls = _reader_for_ext(ext)
     WriteCls = _writer_for_ext(ext)
 
-    # Open the original file for reading.
-    reader: TecplotReader = ReadCls(str(src))
-
-    # Resolve writer kwargs from the source file when not explicitly supplied.
-    title: str = writer_kwargs.pop("title", reader.title)
-    file_type: FileType = writer_kwargs.pop("file_type", reader.file_type)
-    variables: list[str] = writer_kwargs.pop("variables", reader.variable_names)
-
-    # Create a sibling temporary file so the rename at close stays on the same
-    # filesystem (required for an atomic os.rename on most OSes).
-    tmp_fd, tmp_path_str = tempfile.mkstemp(
-        dir=src.parent,
-        prefix=f".{src.stem}_append_",
-        suffix=src.suffix,
-    )
-    os.close(tmp_fd)  # WriteCls will open it independently
-    tmp_path = Path(tmp_path_str)
-
+    # Each resource is released on failure from the moment it is acquired, and is handed
+    # to the returned object only once that object exists. Cleanup never touches the
+    # original file and never replaces the error that caused it.
+    reader: TecplotReader | None = None
+    writer: TecplotWriter | None = None
+    tmp_path: Path | None = None
     try:
+        reader = ReadCls(str(src))
+
+        # Resolve writer kwargs from the source file when not explicitly supplied.
+        title: str = writer_kwargs.pop("title", reader.title)
+        file_type: FileType = writer_kwargs.pop("file_type", reader.file_type)
+        variables: list[str] = writer_kwargs.pop("variables", reader.variable_names)
+
+        # Create a sibling temporary file so the rename at close stays on the same
+        # filesystem (required for an atomic os.rename on most OSes).
+        tmp_fd, tmp_path_str = tempfile.mkstemp(
+            dir=src.parent,
+            prefix=f".{src.stem}_append_",
+            suffix=src.suffix,
+        )
+        tmp_path = Path(tmp_path_str)
+        os.close(tmp_fd)  # WriteCls will open it independently
+
         writer = WriteCls(
             str(tmp_path),
             title=title,
@@ -605,29 +649,28 @@ def _open_append(
         )
         # Replay all existing zones into the new file.
         _copy_zones(reader, writer)
-    except Exception:
-        # Close writer and clean up the temp file if anything goes wrong during the
-        # copy.
-        if writer is not None:
-            try:
-                writer.close()
-            except Exception:
-                pass
-        tmp_path.unlink(missing_ok=True)
-        raise
 
-    if read_write:
-        return AppendReadWrite(
-            original_path=src,
-            tmp_path=tmp_path,
-            writer=writer,
-            reader=reader,
-        )
-    return AppendWrite(
-        original_path=src,
-        tmp_path=tmp_path,
-        writer=writer,
-    )
+        handle: AppendWrite
+        if read_write:
+            handle = AppendReadWrite(
+                original_path=src, tmp_path=tmp_path, writer=writer, reader=reader
+            )
+        else:
+            # Mode "a" never reads the original again.
+            reader.close()
+            handle = AppendWrite(original_path=src, tmp_path=tmp_path, writer=writer)
+    except BaseException:
+        if writer is not None:
+            with contextlib.suppress(Exception):
+                writer.close()
+        if reader is not None:
+            with contextlib.suppress(Exception):
+                reader.close()
+        if tmp_path is not None:
+            with contextlib.suppress(Exception):
+                tmp_path.unlink(missing_ok=True)
+        raise
+    return handle
 
 
 # --------------------------------------------------------------------------------------
@@ -721,8 +764,9 @@ def open(
               already exists.
             - ``'a'`` -- Append new zones to an existing file. The file is
               stream-copied to a temporary file; on close the temporary atomically
-              replaces the original. Raises :exc:`FileNotFoundError` if the file does
-              not exist (use ``'w'`` to create a new file).
+              replaces the original. An error inside the ``with`` block discards the
+              new zones and keeps the original. Raises :exc:`FileNotFoundError` if the
+              file does not exist (use ``'w'`` to create a new file).
             - ``'a+'`` -- Same as ``'a'`` but the returned handle also exposes the full
               read API populated from the original file.
 

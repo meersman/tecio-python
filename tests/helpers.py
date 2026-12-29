@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -63,3 +66,44 @@ def scramble_zone(
         cell_perm.append(order + offset)
         offset += len(node_map)
     return [c[perm] for c in coords], scrambled, perm, np.concatenate(cell_perm)
+
+
+def open_descriptors(directory: str | os.PathLike) -> list[str] | None:
+    """List the paths of this process's open file descriptors inside *directory*.
+
+    Descriptors of files that have since been deleted or replaced are included: they
+    are what a leaked handle to a replaced file looks like. Reads ``/proc/self/fd`` on
+    Linux and uses ``fcntl(F_GETPATH)`` on macOS.
+
+    Returns:
+        The sorted paths, or ``None`` on a platform where descriptors cannot be listed.
+    """
+    root = os.path.realpath(directory)
+    paths: list[str] = []
+    if sys.platform.startswith("linux"):
+        for name in os.listdir("/proc/self/fd"):
+            try:
+                target = os.readlink(f"/proc/self/fd/{name}")
+            except OSError:
+                continue
+            paths.append(target.removesuffix(" (deleted)"))
+    elif sys.platform == "darwin":
+        import fcntl
+
+        f_getpath = getattr(fcntl, "F_GETPATH", 50)
+        for name in os.listdir("/dev/fd"):
+            try:
+                buf = fcntl.fcntl(int(name), f_getpath, bytes(1024))
+            except OSError:
+                continue
+            paths.append(buf.split(b"\0", 1)[0].decode(errors="replace"))
+    else:
+        return None
+    return sorted(p for p in paths if p == root or p.startswith(root + os.sep))
+
+
+def directory_state(directory: str | os.PathLike) -> dict[str, bytes]:
+    """Return the bytes of every file in *directory*, hidden files included."""
+    return {
+        f.name: f.read_bytes() for f in sorted(Path(directory).iterdir()) if f.is_file()
+    }

@@ -306,9 +306,13 @@ class TecplotPltWriter(TecplotWriter):
         written), then calls ``tecend142`` if the file was opened.
         """
         if self._opened:
-            self.flush_aux()
-            libtecio.tecend142()
-            self._opened = False
+            try:
+                self.flush_aux()
+            finally:
+                # tecend142 ends TecIO's one global PLT file; always call it, so a
+                # failed aux flush cannot block every later PLT write.
+                self._opened = False
+                libtecio.tecend142()
 
     # -- Aux data: only the per-item write differs from the shared base ----------------
 

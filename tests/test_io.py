@@ -19,10 +19,13 @@ use ``.szplt`` unless the test specifically targets PLT/DAT behaviour.
 from __future__ import annotations
 
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
+from helpers import directory_state, open_descriptors
 
 import tecio
 from tecio import FileType, ZoneType
@@ -563,6 +566,219 @@ class TestAppendReadWrite:
         with tecio.open(str(src), "r") as r:
             assert r.num_zones == 3
             assert r.zones[2].title == "dummy"
+
+
+# ===========================================================================
+# Append: ownership of handles and cleanup after failures
+# ===========================================================================
+
+
+class _InjectedError(Exception):
+    """The fault injected by a test; nothing in tecio raises it."""
+
+
+def _boom(*args: object, **kwargs: object) -> None:
+    raise _InjectedError
+
+
+_SIMPLE_WRITERS = {
+    ".szplt": _write_simple_szplt,
+    ".plt": _write_simple_plt,
+    ".dat": _write_simple_dat,
+}
+
+
+def _fault_metadata(monkeypatch: pytest.MonkeyPatch, ext: str) -> None:
+    """Fail reading the variable names of the original file."""
+    reader_cls = tecio._io._reader_for_ext(ext)
+    monkeypatch.setattr(reader_cls, "variable_names", property(_boom))
+
+
+def _fault_mkstemp(monkeypatch: pytest.MonkeyPatch, ext: str) -> None:
+    """Fail creating the temporary sibling."""
+    monkeypatch.setattr(tecio._io.tempfile, "mkstemp", _boom)
+
+
+def _fault_replay(monkeypatch: pytest.MonkeyPatch, ext: str) -> None:
+    """Fail copying the second original zone, after the first was written."""
+    calls = []
+    copy_zone = tecio._io.copy_zone
+
+    def second_fails(*args: object, **kwargs: object) -> object:
+        calls.append(None)
+        if len(calls) == 2:
+            raise _InjectedError
+        return copy_zone(*args, **kwargs)
+
+    monkeypatch.setattr(tecio._io, "copy_zone", second_fails)
+
+
+def _fault_flush(monkeypatch: pytest.MonkeyPatch, ext: str) -> None:
+    """Fail flushing the aux data buffered in the session, at close."""
+    writer_cls = tecio._io._writer_for_ext(ext)
+    monkeypatch.setattr(writer_cls, "_write_dataset_aux_item", _boom)
+
+
+def _fault_replace(monkeypatch: pytest.MonkeyPatch, ext: str) -> None:
+    """Fail replacing the original file, once."""
+    replace = Path.replace
+    failed = []
+
+    def fails_once(self: Path, target: object) -> Path:
+        if not failed:
+            failed.append(None)
+            raise _InjectedError
+        return replace(self, target)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "replace", fails_once)
+
+
+#: Faults raised while opening, then those raised while closing.
+_OPEN_FAULTS = {
+    "metadata": _fault_metadata,
+    "mkstemp": _fault_mkstemp,
+    "replay": _fault_replay,
+}
+_CLOSE_FAULTS = {"flush": _fault_flush, "replace": _fault_replace}
+
+
+@pytest.fixture(params=[".szplt", ".plt", ".dat"])
+def source(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
+    """A two-zone file, alone in its own directory."""
+    directory = tmp_path / "files"
+    directory.mkdir()
+    path = directory / f"src{request.param}"
+    _SIMPLE_WRITERS[request.param](path, n_zones=2)
+    return path
+
+
+def _append_one(path: Path, mode: str) -> None:
+    """Append one zone titled ``retry`` and check the file now has three zones."""
+    x = np.linspace(0.0, 1.0, 4, dtype=np.float32)
+    with tecio.open(str(path), mode) as tec:
+        tec.write_ordered_zone(data=[x, x], title="retry")
+    with tecio.open(str(path)) as r:
+        assert [z.title for z in r.zones] == ["zone_1", "zone_2", "retry"]
+
+
+@pytest.mark.parametrize("mode", ["a", "a+"])
+class TestAppendCleanup:
+    """Append releases what it opens and leaves the original intact when it fails.
+
+    Each check compares the whole directory, hidden files included, byte for byte, and
+    the descriptors this process holds on it, including those of deleted files.
+    """
+
+    def test_no_descriptor_left_after_success(self, source: Path, mode: str) -> None:
+        """Empty append sessions return the descriptors to the baseline."""
+        before = open_descriptors(source.parent)
+        for _ in range(4):
+            with tecio.open(str(source), mode):
+                pass
+        assert open_descriptors(source.parent) == before
+
+    def test_no_descriptor_left_after_explicit_close(
+        self, source: Path, mode: str
+    ) -> None:
+        """``close`` releases everything, and closing twice is harmless."""
+        before = open_descriptors(source.parent)
+        tec = tecio.open(str(source), mode)
+        tec.close()
+        tec.close()
+        assert open_descriptors(source.parent) == before
+        with tecio.open(str(source)) as r:
+            assert r.num_zones == 2
+
+    def test_writer_constructor_error_is_raised(self, source: Path, mode: str) -> None:
+        """A bad writer option raises its own error and leaves no temporary file."""
+        before = directory_state(source.parent)
+        descriptors = open_descriptors(source.parent)
+        with pytest.raises(TypeError, match="not_a_writer_option"):
+            tecio.open(str(source), mode, not_a_writer_option=True)
+        assert directory_state(source.parent) == before
+        assert open_descriptors(source.parent) == descriptors
+        _append_one(source, mode)
+
+    @pytest.mark.parametrize("fault", list(_OPEN_FAULTS))
+    def test_failure_while_opening(
+        self, source: Path, mode: str, fault: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failure while opening keeps the original and releases what was opened."""
+        before = directory_state(source.parent)
+        descriptors = open_descriptors(source.parent)
+        with monkeypatch.context() as m:
+            _OPEN_FAULTS[fault](m, source.suffix)
+            with pytest.raises(_InjectedError):
+                tecio.open(str(source), mode)
+        assert directory_state(source.parent) == before
+        assert open_descriptors(source.parent) == descriptors
+        _append_one(source, mode)
+
+    @pytest.mark.parametrize("fault", list(_CLOSE_FAULTS))
+    def test_failure_while_closing(
+        self, source: Path, mode: str, fault: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failure while closing keeps the original and releases every handle."""
+        before = directory_state(source.parent)
+        descriptors = open_descriptors(source.parent)
+        x = np.linspace(0.0, 1.0, 4, dtype=np.float32)
+        _CLOSE_FAULTS[fault](monkeypatch, source.suffix)
+        with (
+            pytest.raises(_InjectedError),  # noqa: PT012
+            tecio.open(str(source), mode) as tec,
+        ):
+            tec.write_ordered_zone(data=[x, x], title="lost")
+            tec.add_auxdataset_dict({"note": "flushed at close"})
+        monkeypatch.undo()
+        assert directory_state(source.parent) == before
+        assert open_descriptors(source.parent) == descriptors
+        _append_one(source, mode)
+
+    def test_error_in_block_aborts(self, source: Path, mode: str) -> None:
+        """An error inside the ``with`` block discards the session's zones."""
+        before = directory_state(source.parent)
+        descriptors = open_descriptors(source.parent)
+        x = np.linspace(0.0, 1.0, 4, dtype=np.float32)
+        with (
+            pytest.raises(_InjectedError),  # noqa: PT012
+            tecio.open(str(source), mode) as tec,
+        ):
+            tec.write_ordered_zone(data=[x, x], title="lost")
+            raise _InjectedError
+        assert directory_state(source.parent) == before
+        assert open_descriptors(source.parent) == descriptors
+        _append_one(source, mode)
+
+
+def test_szplt_append_releases_reader_in_fresh_process(tmp_path: Path) -> None:
+    """Empty SZPLT append sessions in a new interpreter leave no descriptor behind.
+
+    A clean process has no handles from earlier tests, so any descriptor on the
+    directory after the sessions, including one on a replaced file, is a leak.
+    """
+    path = tmp_path / "fresh.szplt"
+    _write_simple_szplt(path)
+    script = (
+        "import sys; sys.path.insert(0, sys.argv[1])\n"
+        "import tecio\n"
+        "from helpers import open_descriptors\n"
+        "for mode in ('a', 'a+'):\n"
+        "    for _ in range(4):\n"
+        "        with tecio.open(sys.argv[2], mode):\n"
+        "            pass\n"
+        "print(open_descriptors(sys.argv[3]))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(_TESTS_DIR), str(path), str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    last = result.stdout.strip().splitlines()[-1]
+    if last == "None":
+        pytest.skip("cannot list open descriptors on this platform")
+    assert last == "[]"
+    assert sorted(f.name for f in tmp_path.iterdir()) == ["fresh.szplt"]
 
 
 # ===========================================================================
