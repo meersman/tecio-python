@@ -269,10 +269,15 @@ structured differences are the reference. Cell values are the means of the
 corners, the only ones the nodal solution gives.
 
 ```{figure} ../_static/gradients/gradients-ogive-febrick.png
-:alt: Ogive, bricks: every method agrees with the structured differences.
+:alt: Ogive, bricks: the methods agree with the structured differences above the wall; at the wall node the nodal estimates are about 15% lower.
 
-On the solver's own bricks, every method agrees with the structured
-differences through the boundary layer, up to the shock.
+On the solver's own bricks, the methods agree closely with the structured
+differences through the boundary layer, up to the shock, from the first node
+off the wall. At the wall node itself the nodal estimates are about 15% lower:
+the structured differences there are one-sided and second order, through the
+first two layers of nodes, while a nodal estimate at a wall node has only the
+first layer of cells, and the profile curves across it. Neither is the exact
+derivative; the structured differences are a reference, not a solution.
 ```
 
 ```{figure} ../_static/gradients/gradients-ogive-fetetrahedron.png
@@ -282,6 +287,9 @@ The same nodes and values as tetrahedra: the nodal methods and cell least
 squares hold, the cell-centered Green-Gauss gradients do not, by several
 times the derivative in the first layer.
 ```
+
+A wall derivative, for skin friction or heat flux, is where the estimates
+differ most, so compare methods there before relying on one.
 
 So, across the thin cells of a boundary layer, prefer the nodal methods or
 `"least-squares"`, and do not trust cell-centered `"green-gauss"` or
