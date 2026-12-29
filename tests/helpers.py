@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Sequence
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -100,10 +99,3 @@ def open_descriptors(directory: str | os.PathLike) -> list[str] | None:
     else:
         return None
     return sorted(p for p in paths if p == root or p.startswith(root + os.sep))
-
-
-def directory_state(directory: str | os.PathLike) -> dict[str, bytes]:
-    """Return the bytes of every file in *directory*, hidden files included."""
-    return {
-        f.name: f.read_bytes() for f in sorted(Path(directory).iterdir()) if f.is_file()
-    }

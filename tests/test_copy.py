@@ -6,7 +6,6 @@ Input files are made with :class:`tecio.Dataset`, copied zone by zone through
 
 from __future__ import annotations
 
-import shutil
 from collections.abc import Callable
 from pathlib import Path
 
@@ -336,11 +335,3 @@ class TestCopyFaceNeighbors:
         dst = Path(output_path("fn_copy.szplt"))
         _copy(self.SOURCE, dst, [0, 1], remap=False)
         assert self._modes(dst) == [None, None]
-
-    def test_append_keeps_face_neighbors(self, tmp_path: Path) -> None:
-        """Appending to a file copies its face neighbors with its zones."""
-        path = tmp_path / "append.plt"
-        shutil.copy(self.SOURCE, path)
-        with tecio.open(str(path), "a") as tec:
-            assert tec.current_zone == 1
-        assert self._modes(path) == self._modes(self.SOURCE)

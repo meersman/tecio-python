@@ -48,8 +48,6 @@ from ._elements import (
     split_cells_by_shape,
 )
 from ._io import (
-    AppendReadWrite,
-    AppendWrite,
     FileSummary,
     ZoneSummary,
     get_file_type,
@@ -127,8 +125,6 @@ for _cls in (
     Zone,
     Variable,
     AuxData,
-    AppendWrite,
-    AppendReadWrite,
     ZoneList,
     VariableList,
     TecplotReader,
@@ -188,8 +184,6 @@ __all__ = [
     "Zone",
     "Variable",
     "AuxData",
-    "AppendWrite",
-    "AppendReadWrite",
     "ZoneList",
     "VariableList",
     "TecplotReader",

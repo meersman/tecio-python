@@ -1,7 +1,7 @@
 """Copy one zone of an open file reader to an open file writer.
 
-The console scripts and :class:`~tecio.AppendWrite` stream a file zone by zone, so that
-only one zone is held in memory at a time. They all write a zone the same way: the
+The console scripts stream a file zone by zone, so that only one zone is held in memory
+at a time. They all write a zone the same way: the
 active variables as data, the passive variables and the variables shared from another
 zone sparsely, and the connectivity of a finite-element zone, or a share of it. That is
 done here once, for every kind of zone, with the changes each tool makes passed in.
