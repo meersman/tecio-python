@@ -186,11 +186,13 @@ and tetrahedra, whose neighbors are none of them close across the layer.
 The figures compare the methods along one wall-normal profile: a structured
 block of nodes is written as an ORDERED zone, as bricks and as tetrahedra (six
 to a brick), each method's gradient of the same values is dotted with the wall
-normal at a station, and plotted against the distance from the wall. Nodal
-methods are on the grid line from the wall node, cell-centered methods (the
-values are the means of the cells' corners) in the cells beside it. Each figure
-shows (a) the cells around the station and the profile, (b) the values, and
-(c) the derivatives. {doc}`../examples/gradient-profiles` makes them.
+normal at a station, and plotted against the wall-normal coordinate η, the
+distance from the wall along that normal. Nodal methods are on the grid line
+from the wall node, cell-centered methods (the values are the means of the
+cells' corners) in the cells beside it. Each figure shows (a) the body, the
+grid at the station and the profile in red, with a window close to the wall,
+(b) the profile of the values, and (c) the estimated wall-normal gradients.
+{doc}`../examples/gradient-profiles` makes them.
 
 The first case has an exact gradient: a wall of radius 0.05 with grid lines
 that lean away from its normal, first cells `1e-5` thick and 250 times as
