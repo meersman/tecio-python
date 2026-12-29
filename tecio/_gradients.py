@@ -393,7 +393,7 @@ def _ordered_gradient(
     lead = axes[0]
     rows = dims[lead]
     plane = count // rows  # contiguous: the axes before *lead* have one point
-    step = max(1, _CHUNK // (4 * plane))
+    step = max(1, _CHUNK // (16 * plane))
     out = [[np.empty(count) for _ in coords] for _ in values]
     lost = 0
     for lo in range(0, rows, step):
@@ -426,19 +426,62 @@ def _ordered_gradient(
             dval.append([g.reshape(-1)[keep] for g in gv])
         # j: (n, d, a); the gradient g solves Jᵀ g = df in the span of J
         j = np.stack([np.stack(column, -1) for column in jac], -1)
-        u, s, vt = np.linalg.svd(j, full_matrices=False)
-        top = s[:, :1]
-        ok = s[:, -1] > _RANK * top[:, 0]
-        inverse = np.divide(1.0, s, out=np.zeros_like(s), where=s > _RANK * top)
+        dfs = [
+            np.stack([dval[k][m] for k in range(len(axes))], -1)
+            for m in range(len(values))
+        ]
+        solved, ok = _metric_solve(j, dfs)
         part = slice(lo * plane, hi * plane)
         lost += int((~ok).sum())
-        for m in range(len(values)):
-            df = np.stack([dval[k][m] for k in range(len(axes))], -1)
-            g = np.einsum("ndj,nj->nd", u, inverse * np.einsum("nja,na->nj", vt, df))
-            g[~ok] = np.nan
+        for m, g in enumerate(solved):
             for d in range(len(coords)):
                 out[m][d][part] = g[:, d]
     return out, lost
+
+
+def _metric_solve(
+    j: Array, dfs: list[Array]
+) -> tuple[list[Array], npt.NDArray[np.bool_]]:
+    """Return the gradients ``g`` with ``Jᵀ g = df`` in the span of each ``J``.
+
+    A square ``J`` of a 1-norm condition number below ``1e7`` is inverted, which
+    is many times faster; the others are solved by singular value decomposition,
+    NaN where their singular values are more than :data:`_RANK` apart.
+
+    Returns:
+        ``(n, d)`` gradients for each of *dfs*, and where every direction is
+        resolved.
+    """
+    n, d, a = j.shape
+    out = [np.empty((n, d)) for _ in dfs]
+    hard = np.ones(n, dtype=bool)
+    if a == d:
+        with np.errstate(all="ignore"):
+            try:
+                inverse = np.linalg.inv(j)
+            except np.linalg.LinAlgError:
+                inverse = None
+        if inverse is not None:
+            norm = np.abs(j).sum(axis=1).max(axis=1)
+            norm_inv = np.abs(inverse).sum(axis=1).max(axis=1)
+            with np.errstate(all="ignore"):
+                hard = ~(norm * norm_inv < 1e7)
+            for g, df in zip(out, dfs, strict=True):
+                g[:] = np.einsum("nad,na->nd", inverse, df)
+    ok = np.ones(n, dtype=bool)
+    if hard.any():
+        u, s, vt = np.linalg.svd(j[hard], full_matrices=False)
+        top = s[:, :1]
+        resolved = s[:, -1] > _RANK * top[:, 0]
+        scale = np.divide(1.0, s, out=np.zeros_like(s), where=s > _RANK * top)
+        ok[hard] = resolved
+        for g, df in zip(out, dfs, strict=True):
+            x = np.einsum(
+                "ndj,nj->nd", u, scale * np.einsum("nja,na->nj", vt, df[hard])
+            )
+            x[~resolved] = np.nan
+            g[hard] = x
+    return out, ok
 
 
 def _first_order_ends(

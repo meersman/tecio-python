@@ -910,23 +910,25 @@ class TestDatasetGradient:
 # --------------------------------------------------------------------------------------
 
 
-def _stretched(shear: float) -> np.ndarray:
-    """A 4 x 4 x 4 grid a million times thinner along y, ``x = i + shear * j``."""
+def _stretched(shear: float, power: int = 20) -> np.ndarray:
+    """A 4 x 4 x 4 grid ``2**power`` times thinner along y, ``x = i + shear * j``."""
     i, j, k = np.meshgrid(*[np.arange(4.0)] * 3, indexing="ij")
-    return np.stack([i + shear * j, j * 2.0**-20, k], -1)
+    return np.stack([i + shear * j, j * 2.0**-power, k], -1)
 
 
 class TestStretched:
     """Cells of aspect ratio 2**20 keep the derivative across them."""
 
+    # 2**25: an ordered grid's metrics too ill-conditioned to invert, solved by SVD
+    @pytest.mark.parametrize("power", [20, 25])
     @pytest.mark.parametrize("shear", [0.0, 0.25])
     @pytest.mark.parametrize(
         ("kind", "method"),
         [("ORDERED", "differences"), ("FEBRICK", "element")]
         + [("FEPOLYHEDRON", "element"), ("FETETRAHEDRON", "least-squares")],
     )
-    def test_nodal(self, shear: float, kind: str, method: str) -> None:
-        _, zone = _volume(kind, _stretched(shear))
+    def test_nodal(self, shear: float, power: int, kind: str, method: str) -> None:
+        _, zone = _volume(kind, _stretched(shear, power))
         zone["f"] = _points(zone)[:, 1].reshape(zone.shape)
         grad = _flat(zone.gradient("f", method=method))
         np.testing.assert_allclose(
@@ -945,6 +947,27 @@ class TestStretched:
         np.testing.assert_allclose(
             grad, np.broadcast_to([0, 1, 0], grad.shape), atol=1e-6
         )
+
+    @pytest.mark.parametrize(
+        ("kind", "method"), [("ORDERED", "differences"), ("FEBRICK", "element")]
+    )
+    def test_beyond_resolution(self, kind: str, method: str) -> None:
+        """Thinner than 1e-9 of their length: NaN and a warning, never a zero."""
+        _, zone = _volume(kind, _stretched(0.25, 31))
+        zone["f"] = _points(zone)[:, 1].reshape(zone.shape)
+        with pytest.warns(UserWarning, match="64 nodes"):
+            grad = _flat(zone.gradient("f", method=method))
+        assert np.isnan(grad).all()
+
+    def test_coincident_planes(self) -> None:
+        """Grid planes on top of each other: singular metrics, NaN and a warning."""
+        p = _grid(n=4)
+        p[..., 2] = 0.0
+        _, zone = _volume("ORDERED", p)
+        zone["f"] = _points(zone)[:, 0].reshape(zone.shape)
+        with pytest.warns(UserWarning, match="64 nodes"):
+            grad = _flat(zone.gradient("f"))
+        assert np.isnan(grad).all()
 
 
 def _cylinder(kind: str, count: int = 7) -> tuple[Dataset, Zone]:
