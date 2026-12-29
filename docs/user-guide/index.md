@@ -20,6 +20,7 @@ arrays
 vectors
 selection
 integrals
+gradients
 sharing
 metadata
 plotting

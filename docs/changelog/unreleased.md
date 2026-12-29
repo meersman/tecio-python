@@ -13,3 +13,11 @@
   `scipy.integrate.simpson` along lines and over rectilinear grids on the
   coordinate axes.
 - **`Zone.cell_measures`** gives the length, area or volume of each cell.
+- **Gradients.** `Zone.gradient` returns the gradient of a scalar as a vector
+  and of a vector as a tensor (`T["XY"] = ∂v_x/∂y`), and `Dataset.gradient`
+  stores it in every zone, like PyVista's `compute_derivative`. Methods:
+  `"differences"` along the grid lines of ordered zones, `"element"` (ParaView's
+  Gradient filter on simplices), `"least-squares"` over the neighbors, exact
+  for linear fields at nodes and cell centroids, and `"green-gauss"` from face
+  values, the gradient of a cell-centered finite-volume solver. Surfaces give
+  the tangential gradient.

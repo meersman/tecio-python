@@ -5464,6 +5464,74 @@ class Dataset:
             )
         return list(zip(axes, names, strict=True))
 
+    def gradient(
+        self,
+        variable: int | str,
+        *,
+        zones: ZoneKeys = None,
+        name: str | None = None,
+        method: str = "auto",
+    ) -> str:
+        """Add the gradient of a variable or a vector to zones, as a vector or tensor.
+
+        The gradient of a scalar variable is a vector of the dataset, of a vector of
+        :attr:`vectors` a tensor, ``T["XY"]`` the derivative of the X component
+        along y; each zone's is :meth:`Zone.gradient <tecio.Zone.gradient>`, at the
+        location of the values, see there for the methods. Zones where the variable
+        is passive are skipped, and the result is passive in them. Every zone is
+        computed before any is changed. Divergence, vorticity, the Q-criterion and
+        directional derivatives follow from the result, see the user guide.
+
+        Args:
+            variable: A vector of :attr:`vectors`, by name (a vector first), or a
+                variable, by name or 0-based index.
+            zones: The zones, 0-based indices or titles; all by default.
+            name: Name of the result, ``"grad_<variable>"`` by default; its
+                components are ``<name>_X``, ``<name>_Y`` (``<name>_XY`` for a
+                tensor), new variables unless the vector or tensor exists.
+            method: ``"auto"``, ``"differences"``, ``"element"``,
+                ``"least-squares"`` or ``"green-gauss"``, see :meth:`Zone.gradient
+                <tecio.Zone.gradient>`.
+
+        Returns:
+            The name of the vector or tensor.
+
+        Raises:
+            ValueError: If the variable is passive in every zone chosen, the dataset
+                has no grid, or *method* does not fit a zone or the values.
+            KeyError: If the variable is not in the dataset.
+
+        Example:
+            >>> ds.gradient("p")  # the vector "grad_p"
+            'grad_p'
+            >>> ds.gradient("Velocity", name="dU", method="least-squares")
+            'dU'
+            >>> div = ds.zones[0].tensor("dU").trace()
+        """
+        zones = self._zone_indices(zones)
+        if isinstance(variable, str) and variable in self.vectors:
+            source = variable
+            parts = self.vectors[variable]
+        else:
+            source = self._scalar_name(variable)
+            parts = (source,)
+        result = name if name is not None else f"grad_{source}"
+        found: dict[int, Vector | Tensor] = {}
+        for index in zones:
+            zone = self._zones[index]
+            if any(zone.variables[part]._values is None for part in parts):
+                continue
+            found[index] = zone.gradient(source, method=method)
+        if not found:
+            raise ValueError(f"{source!r} is passive in every zone chosen.")
+        for index, value in found.items():
+            zone = self._zones[index]
+            if isinstance(value, Tensor):
+                zone.set_tensor(result, value)
+            else:
+                zone.set_vector(result, value)
+        return result
+
     def _scalar_name(self, variable: int | str) -> str:
         return self._resolve_names([variable])[0]
 

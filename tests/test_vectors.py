@@ -1251,7 +1251,7 @@ def _tets() -> Dataset:
 class TestGradient:
     def test_ordered_nodal_exact(self) -> None:
         ds, _ = _curvilinear()
-        grad = ds.zones[0]._gradient("Velocity")
+        grad = ds.zones[0].gradient("Velocity")
         assert isinstance(grad, Tensor) and not grad.symmetric
         assert grad["XY"].location is ValueLocation.NODAL
         assert grad["XY"].shape == ds.zones[0].shape
@@ -1265,14 +1265,14 @@ class TestGradient:
         ds = Dataset()
         ds.create_ordered_zone(title="q", data={"x": x, "f": x**2})
         ds.set_grid(x="x")
-        grad = ds.zones[0]._gradient("f")
+        grad = ds.zones[0].gradient("f")
         np.testing.assert_allclose(grad["X"], 2 * x, atol=1e-12)
         np.testing.assert_allclose(grad["Y"], 0.0)
 
     def test_ordered_cell_centered_exact(self) -> None:
         ds, _ = _curvilinear()
         zone = ds.zones[0]
-        grad = zone._gradient(zone["v"].as_cell_centered())
+        grad = zone.gradient(zone["v"].as_cell_centered())
         assert isinstance(grad, Vector)
         assert grad["X"].location is ValueLocation.CELL_CENTERED
         assert grad["X"].shape == zone.cell_shape
@@ -1282,7 +1282,7 @@ class TestGradient:
 
     def test_fe_nodal_exact(self) -> None:
         ds = _tets()
-        grad = ds.zones[0]._gradient("Velocity")
+        grad = ds.zones[0].gradient("Velocity")
         np.testing.assert_allclose(
             grad.stack(), np.broadcast_to(A, (8, 3, 3)), atol=1e-10
         )
@@ -1290,7 +1290,7 @@ class TestGradient:
     def test_fe_cell_centered(self) -> None:
         ds = _tets()
         zone = ds.zones[0]
-        grad = zone._gradient(zone["u"].as_cell_centered())
+        grad = zone.gradient(zone["u"].as_cell_centered())
         assert grad["X"].location is ValueLocation.CELL_CENTERED
         assert grad["X"].shape == (6,)
 
@@ -1306,7 +1306,7 @@ class TestGradient:
             data={n: ds.zones[0].variables[n] for n in ds.variable_names},
         )
         np.testing.assert_allclose(
-            zone._gradient("Velocity").stack(),
+            zone.gradient("Velocity").stack(),
             np.broadcast_to(A, (8, 3, 3)),
             atol=1e-10,
         )
@@ -1328,7 +1328,7 @@ class TestGradient:
         )
         ds.set_grid(x="x", y="y", z="z")
         np.testing.assert_allclose(
-            ds.zones[0]._gradient("f").stack(), np.tile(A[2], (8, 1))
+            ds.zones[0].gradient("f").stack(), np.tile(A[2], (8, 1))
         )
 
     def test_surface_is_tangential(self) -> None:
@@ -1345,7 +1345,7 @@ class TestGradient:
         )
         ds.set_grid(x="x", y="y", z="z")
         tangential = A[0] - (A[0] @ normal) * normal
-        grad = ds.zones[0]._gradient("f").stack()
+        grad = ds.zones[0].gradient("f").stack()
         np.testing.assert_allclose(
             grad, np.broadcast_to(tangential, (4, 3, 3)), atol=1e-10
         )
@@ -1359,7 +1359,7 @@ class TestGradient:
         )
         ds.set_grid(x="x", y="y")
         ds.set_vector("V", ["u", "v", "w"])
-        grad = ds.zones[0]._gradient("V")
+        grad = ds.zones[0].gradient("V")
         assert grad.dimension == 3
         np.testing.assert_allclose(grad["XY"], 2.0)
         np.testing.assert_allclose(grad["ZY"], 1.0)
@@ -1368,11 +1368,11 @@ class TestGradient:
     def test_array_and_vector_sources(self) -> None:
         ds, p = _curvilinear()
         zone = ds.zones[0]
-        by_array = zone._gradient(p @ A[0])
+        by_array = zone.gradient(p @ A[0])
         np.testing.assert_allclose(
             by_array.stack(), np.broadcast_to(A[0], (5, 4, 3, 3)), atol=1e-10
         )
-        by_vector = zone._gradient(zone.vector("Velocity") * 2)
+        by_vector = zone.gradient(zone.vector("Velocity") * 2)
         np.testing.assert_allclose(by_vector["ZZ"], 20.0)
         # Results assign back with their location
         zone["div"] = by_vector.trace()
@@ -1385,13 +1385,13 @@ class TestGradient:
     def test_errors(self, source, match) -> None:
         ds, _ = _curvilinear()
         with pytest.raises((ValueError, KeyError), match=match):
-            ds.zones[0]._gradient(source)
+            ds.zones[0].gradient(source)
 
     def test_needs_grid(self) -> None:
         ds = Dataset()
         ds.create_ordered_zone(title="a", data={"f": np.ones(3)})
         with pytest.raises(ValueError, match="guess_grid"):
-            ds.zones[0]._gradient("f")
+            ds.zones[0].gradient("f")
 
 
 # --------------------------------------------------------------------------------------
