@@ -411,6 +411,27 @@ def _marked(params: list, marks: dict) -> list:
 _CONVERGENCE_MARKS = {"FETETRAHEDRON-cell-green-gauss": _GG_TETS}
 
 
+#: Plain Green–Gauss on tetrahedra (NV-43): maximum errors when recorded, by grid,
+#: at 7, 13 and 25 nodes a side. Measured on 0af35bc and reproduced in review.
+_NV43_RECORDED = {
+    "box": [0.7003, 0.7180, 0.7261],
+    "annulus": [0.7784, 0.7950, 0.8140],
+}
+
+
+def _bound_known(case_id: str, grid: str, errors: list[float]) -> None:
+    """Hold a known deficiency to 1.25 times its recorded errors, at every level.
+
+    An ordinary assertion, not :class:`AccuracyError`: the expected failure of the
+    accuracy check must not hide a deterioration of the known error.
+    """
+    if case_id != "FETETRAHEDRON-cell-green-gauss":
+        return
+    recorded = _NV43_RECORDED[grid][: len(errors)]
+    for err, known in zip(errors, recorded, strict=True):
+        assert err <= 1.25 * known, f"NV-43 errors {errors}, recorded {recorded}"
+
+
 def _require_order(errors: list[float], order: np.ndarray, method: str) -> None:
     low = order < _expected_order(method)
     _require(
@@ -431,6 +452,7 @@ def test_consistent(kind: str, location: str, method: str) -> None:
     fall at least at the order :func:`_expected_order` gives.
     """
     errors = _errors(kind, location, method, mc.box, (7, 13))
+    _bound_known(f"{kind}-{location}-{method}", "box", errors)
     _require_order(errors, nr.observed_order((1 / 6, 1 / 12), errors), method)
 
 
@@ -443,6 +465,7 @@ def test_order_of_accuracy(kind: str, location: str, method: str, grid: str) -> 
     """The observed order over three refinements, on a straight and a curved grid."""
     make = mc.box if grid == "box" else (lambda n: mc.annulus((n, n, n)))
     errors = _errors(kind, location, method, make, (7, 13, 25))
+    _bound_known(f"{kind}-{location}-{method}", grid, errors)
     _require_order(errors, nr.observed_order((1 / 6, 1 / 12, 1 / 24), errors), method)
 
 
@@ -577,7 +600,6 @@ def test_wall_layer(kind: str, location: str, method: str) -> None:
 #: The errors measured when each deficiency was recorded (0af35bc); a bound of
 #: 1.25 times these catches a substantial deterioration before the method is fixed.
 _KNOWN = {
-    "NV-43 convergence": [0.7003, 0.7180],
     "NV-44 FETETRAHEDRON-cell-green-gauss": {
         "wall-face cells": [2.093, 4.235],
         "first-layer cells": [3.414, 6.766],
@@ -592,10 +614,13 @@ _KNOWN = {
 
 
 def test_known_deficiency_nv43_bounded() -> None:
-    """Plain Green–Gauss on tetrahedra: no worse than recorded, at 7 and 13 nodes."""
+    """Plain Green–Gauss on tetrahedra: no worse than recorded, at 7 and 13 nodes.
+
+    Unmarked, so it runs without ``--run-sweeps``; the convergence tests apply the
+    same bound at every level they compute, 25 nodes and the annulus included.
+    """
     errors = _errors("FETETRAHEDRON", "cell", "green-gauss", mc.box, (7, 13))
-    for err, known in zip(errors, _KNOWN["NV-43 convergence"], strict=True):
-        assert err <= 1.25 * known, f"errors {errors}, recorded {_KNOWN}"
+    _bound_known("FETETRAHEDRON-cell-green-gauss", "box", errors)
 
 
 @pytest.mark.parametrize("method", ["green-gauss", "green-gauss-corrected"])

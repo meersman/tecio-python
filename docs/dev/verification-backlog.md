@@ -57,8 +57,10 @@ results, the revision it was seen on, the test node ID and the control.
 - **Seen on.** 0af35bc.
 - **Tests.** `tests/test_mms_gradients.py::test_consistent[FETETRAHEDRON-cell-green-gauss]`;
   the sweep `test_order_of_accuracy[...-FETETRAHEDRON-cell-green-gauss]` (expected
-  `AccuracyError`); `test_known_deficiency_nv43_bounded` keeps the error within
-  1.25 times the recorded one.
+  `AccuracyError`). The error is held within 1.25 times the recorded one, by an
+  ordinary assertion, at every level computed: 7, 13 and 25 nodes on the box
+  (0.7003, 0.7180, 0.7261) and the annulus (0.7784, 0.7950, 0.8140), and in the
+  unmarked `test_known_deficiency_nv43_bounded`.
 - **Control.** The same test for `green-gauss-corrected` and `least-squares`, and the
   discrete divergence theorem
   (`test_green_gauss_divergence_theorem[green-gauss-FETETRAHEDRON-box]`), which
