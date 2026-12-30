@@ -33,11 +33,9 @@ plotting backends.
 
 | Interface | Description |
 |---|---|
-| {func}`tecio.open` | Open a Tecplot file for reading, writing, or appending. |
+| {func}`tecio.open` | Open a Tecplot file for reading or writing. |
 | {doc}`readers` | Access data, metadata, and connectivity in an existing file. |
 | {doc}`writers` | Write ordered and finite-element zones to a new file. |
-| {class}`~tecio.AppendWrite` | Append new zones to an existing file. |
-| {class}`~tecio.AppendReadWrite` | Read an existing file and append new zones. |
 | {doc}`writer-examples` | Complete file-oriented writing examples. |
 
 ## Constants and low-level access
@@ -79,8 +77,6 @@ plotting
 open
 readers
 writers
-append_write
-append_read_write
 writer-examples
 constants
 indexing

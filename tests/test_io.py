@@ -2,13 +2,10 @@
 """pytest tests for :mod:`tecio._io` — the ``tecio.open()`` entry point.
 
 Covers:
-* All five open modes: ``'r'``, ``'w'``, ``'x'``, ``'a'``, ``'a+'``.
-* :class:`~tecio._io.AppendWrite` — append new zones to an existing file.
-* :class:`~tecio._io.AppendReadWrite` — append while reading the original
-  data in the same session.
-* Error paths (wrong extension, ``'x'`` on existing file, ``'a'`` on
-  missing file, FEPOLYGON in append source).
-* Cross-format round-trip via append (read SZL, write PLT, verify counts).
+* The open modes ``'r'``, ``'w'`` and ``'x'``; the removed append modes raise.
+* Writers releasing their file when ``close`` fails.
+* Error paths (wrong extension, unknown mode, ``'x'`` on an existing file).
+* Lightweight metadata queries.
 
 These tests are format-agnostic at the ``tecio.open()`` level. All writes
 use ``.szplt`` unless the test specifically targets PLT/DAT behaviour.
@@ -18,15 +15,15 @@ use ``.szplt`` unless the test specifically targets PLT/DAT behaviour.
 
 from __future__ import annotations
 
-import shutil
+import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
+from helpers import open_descriptors
 
 import tecio
-from tecio import FileType, ZoneType
-from tecio._io import AppendReadWrite, AppendWrite
+from tecio import ZoneType, libtecio
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -222,347 +219,138 @@ class TestOpenExclusive:
 
 
 # ===========================================================================
-# Mode 'a' — append (AppendWrite)
+# Writers release their file when close fails
 # ===========================================================================
 
 
-class TestAppendWrite:
-    """Tests for ``tecio.open(path, 'a')`` returning :class:`AppendWrite`."""
-
-    def test_returns_append_write_instance(self, tmp_path: Path) -> None:
-        """``open(..., 'a')`` returns an :class:`AppendWrite`."""
-        path = tmp_path / "aw.szplt"
-        _write_simple_szplt(path)
-        with tecio.open(str(path), "a") as w:
-            assert isinstance(w, AppendWrite)
-
-    def test_zone_count_after_append_szplt(self, tmp_path: Path) -> None:
-        """Appending one zone to a 1-zone SZL file produces 2 zones."""
-        path = tmp_path / "append_szplt.szplt"
-        arrays = _write_simple_szplt(path)
-
-        with tecio.open(str(path), "a") as w:
-            assert w.current_zone == 0  # one zone was copied from original
-            w.write_ordered_zone(
-                data=[arrays["x"], arrays["c"]],
-                title="appended_zone",
-                solution_time=99.0,
-                strand_id=1,
-            )
-
-        with tecio.open(str(path), "r") as r:
-            assert r.num_zones == 2
-            assert r.zones[1].title == "appended_zone"
-            assert r.zones[1].solution_time == pytest.approx(99.0)
-
-    def test_zone_count_after_append_plt(self, tmp_path: Path) -> None:
-        """Appending one zone to a 2-zone PLT file produces 3 zones."""
-        path = tmp_path / "append_plt.plt"
-        arrays = _write_simple_plt(path, n_zones=2)
-
-        with tecio.open(str(path), "a") as w:
-            assert w.current_zone == 1  # two zones copied
-            w.write_ordered_zone(
-                data=[arrays["x"], arrays["c"]],
-                title="new_zone",
-            )
-
-        with tecio.open(str(path), "r") as r:
-            assert r.num_zones == 3
-
-    def test_original_zones_preserved(self, tmp_path: Path) -> None:
-        """Zones from the original file survive the append operation intact."""
-        path = tmp_path / "preserve.szplt"
-        orig = _write_simple_szplt(path)
-
-        with tecio.open(str(path), "a") as w:
-            extra = np.ones(10, dtype=np.float32) * 9.9
-            w.write_ordered_zone(data=[extra, extra], title="extra")
-
-        with tecio.open(str(path), "r") as r:
-            # Original zone 1 values must be unchanged.
-            np.testing.assert_allclose(
-                r.zones[0].variables[0].values.ravel(),
-                orig["x"],
-                rtol=_RTOL_F32,
-            )
-
-    def test_variable_list_preserved(self, tmp_path: Path) -> None:
-        """Variable names from the original file are unchanged after append."""
-        path = tmp_path / "varnames.szplt"
-        _write_simple_szplt(path)
-
-        with tecio.open(str(path), "a") as w:
-            original_vars = w.variable_names
-            x = np.linspace(0.0, 1.0, 10, dtype=np.float32)
-            w.write_ordered_zone(data=[x, x], title="z2")
-
-        with tecio.open(str(path), "r") as r:
-            assert r.variable_names == original_vars
-
-    def test_title_preserved_by_default(self, tmp_path: Path) -> None:
-        """Original dataset title is preserved when not overridden."""
-        path = tmp_path / "title.szplt"
-        with tecio.open(str(path), "w", title="MyTitle") as w:
-            x = np.linspace(0.0, 1.0, 5, dtype=np.float32)
-            w.write_ordered_zone(data=[x], variables=["x"])
-
-        with tecio.open(str(path), "a") as w:
-            assert w.title == "MyTitle"
-
-    def test_append_multiple_new_zones(self, tmp_path: Path) -> None:
-        """Multiple zones can be appended in a single ``'a'`` session."""
-        path = tmp_path / "multi_append.szplt"
-        _write_simple_szplt(path, n_zones=1)
-        x = np.linspace(0.0, 1.0, 10, dtype=np.float32)
-
-        with tecio.open(str(path), "a") as w:
-            for i in range(3):
-                w.write_ordered_zone(data=[x, x], title=f"new_{i}")
-
-        with tecio.open(str(path), "r") as r:
-            assert r.num_zones == 4  # 1 original + 3 appended
-
-    def test_append_fe_zone(self, tmp_path: Path) -> None:
-        """An FE zone can be appended to a file containing an ordered zone."""
-        path = tmp_path / "append_fe.szplt"
-        _write_simple_szplt(path)
-
-        pts = np.array(
-            [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0], [1.0, 1.0]], dtype=np.float32
-        )
-        nodes = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.int32)
-        x, c = pts[:, 0], np.zeros(4, dtype=np.float32)
-
-        with tecio.open(str(path), "a") as w:
-            w.write_fe_zone(
-                zone_type=ZoneType.FETRIANGLE,
-                data=[x, c],
-                node_map=nodes,
-                title="tri_zone",
-            )
-
-        with tecio.open(str(path), "r") as r:
-            assert r.num_zones == 2
-            assert r.zones[1].zone_type == ZoneType.FETRIANGLE
-
-    def test_append_to_missing_file_raises(self, tmp_path: Path) -> None:
-        """Appending to a non-existent file raises :exc:`FileNotFoundError`."""
-        with pytest.raises(FileNotFoundError):
-            tecio.open(str(tmp_path / "ghost.szplt"), "a")
-
-    def test_close_replaces_original(self, tmp_path: Path) -> None:
-        """The temporary file replaces the original on close (not before)."""
-        path = tmp_path / "replace.szplt"
-        _write_simple_szplt(path)
-        mtime_before = path.stat().st_mtime
-
-        with tecio.open(str(path), "a") as w:
-            x = np.linspace(0.0, 1.0, 10, dtype=np.float32)
-            w.write_ordered_zone(data=[x, x], title="z2")
-
-        # mtime must have changed because the file was atomically replaced.
-        assert path.stat().st_mtime != mtime_before
-
-    def test_onera_append_increases_zones(self, tmp_path: Path) -> None:
-        """Appending one zone to the Onera SZL file produces 3 zones."""
-        src = tmp_path / "Onera.szplt"
-        shutil.copy(_ONERA["szplt"], src)
-
-        with tecio.open(str(src), "r") as r:
-            orig_vars = r.variable_names
-            # r.zones[0].num_nodes
-
-        np.zeros(10, dtype=np.float32)
-        with tecio.open(str(src), "a") as w:
-            assert w.current_zone == 1  # two Onera zones copied
-            # Append a new tiny zone (all non-Onera variables passive).
-            n_vars = len(w.variable_names)
-            passive_vars = set(range(3, n_vars))  # everything except x, y, z
-            pts = np.zeros((10, 3), dtype=np.float32)
-            nodes = np.array([[i, i + 1] for i in range(9)], dtype=np.int32)
-            w.write_fe_zone(
-                zone_type=ZoneType.FELINESEG,
-                data=[pts[:, 0], pts[:, 1], pts[:, 2]],
-                node_map=nodes,
-                passive_vars=passive_vars,
-                title="tiny_new",
-            )
-
-        with tecio.open(str(src), "r") as r:
-            assert r.num_zones == 3
-            assert r.variable_names == orig_vars
-
-    def test_append_preserves_zone_aux_data(self, tmp_path: Path) -> None:
-        """Zone-level aux data from the original file survives append."""
-        src = tmp_path / "Onera.szplt"
-        shutil.copy(_ONERA["szplt"], src)
-
-        with tecio.open(str(src), "a") as w:
-            x = np.zeros(5, dtype=np.float32)
-            n_vars = len(w.variable_names)
-            passive_vars = set(range(3, n_vars))  # everything except x, y, z
-            nodes = np.array([[0, 1], [1, 2], [2, 3], [3, 4]], dtype=np.int32)
-            w.write_fe_zone(
-                zone_type=ZoneType.FELINESEG,
-                data=[x, x, x],
-                node_map=nodes,
-                passive_vars=passive_vars,
-                title="filler",
-            )
-
-        with tecio.open(str(src), "r") as r:
-            # Zone 2 (WingSurface) has BoundaryCondition aux data.
-            aux = r.zones[1].auxdata
-            assert aux["Common.BoundaryCondition"] == "Wall"
+class _InjectedError(Exception):
+    """The fault injected by a test; nothing in tecio raises it."""
 
 
-# ===========================================================================
-# Mode 'a+' — append-read (AppendReadWrite)
-# ===========================================================================
+def _boom(*args: object, **kwargs: object) -> None:
+    raise _InjectedError
 
 
-class TestAppendReadWrite:
-    """Tests for ``tecio.open(path, 'a+')`` returning :class:`AppendReadWrite`."""
+@pytest.mark.parametrize("ext", [".szplt", ".plt", ".dat"])
+def test_writer_released_when_aux_flush_fails(
+    ext: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed aux flush in ``close`` still closes the file.
 
-    def test_returns_append_read_write_instance(self, tmp_path: Path) -> None:
-        """``open(..., 'a+')`` returns an :class:`AppendReadWrite`."""
-        path = tmp_path / "arw.szplt"
-        _write_simple_szplt(path)
-        with tecio.open(str(path), "a+") as rw:
-            assert isinstance(rw, AppendReadWrite)
+    For PLT the file is TecIO's one global output: left open, it would make every later
+    PLT write in the process fail.
+    """
+    directory = tmp_path / "files"
+    directory.mkdir()
+    before = open_descriptors(directory)
+    x = np.linspace(0.0, 1.0, 4, dtype=np.float32)
+    writer_cls = tecio._io._writer_for_ext(ext)
+    monkeypatch.setattr(writer_cls, "_write_dataset_aux_item", _boom)
+    with (
+        pytest.raises(_InjectedError),  # noqa: PT012
+        tecio.open(str(directory / f"failed{ext}"), "w", variables=["x", "c"]) as w,
+    ):
+        w.write_ordered_zone(data=[x, x], title="zone_1")
+        handle = getattr(w, "handle", None)
+        w.add_auxdataset_dict({"note": "flushed at close"})
+    monkeypatch.undo()
+    assert open_descriptors(directory) == before
+    # SZPLT holds a TecIO handle rather than a descriptor. TecIO sets the handle
+    # itself to NULL when it releases it: the writer dropping its reference is not
+    # enough.
+    if ext == ".szplt":
+        assert handle is not None
+        assert not handle.value
+    assert getattr(w, "handle", None) is None
+    assert getattr(w, "_fp", None) is None
+    assert not getattr(w, "_opened", False)
 
-    def test_can_read_original_zones(self, tmp_path: Path) -> None:
-        """Original zones are readable through the read interface."""
-        path = tmp_path / "arw_read.szplt"
-        orig = _write_simple_szplt(path)
+    path = directory / f"retry{ext}"
+    with tecio.open(str(path), "w", variables=["x", "c"]) as w:
+        w.write_ordered_zone(data=[x, x], title="retry")
+    with tecio.open(str(path)) as r:
+        assert [z.title for z in r.zones] == ["retry"]
 
-        with tecio.open(str(path), "a+") as rw:
-            assert rw.num_zones == 1
-            np.testing.assert_allclose(
-                rw.zones[0].variables[0].values.ravel(),
-                orig["x"],
-                rtol=_RTOL_F32,
-            )
 
-    def test_can_write_new_zone_while_reading(self, tmp_path: Path) -> None:
-        """New zones can be written while reading the original."""
-        path = tmp_path / "arw_write.szplt"
-        orig = _write_simple_szplt(path)
+_NATIVE_CLOSE = {".szplt": "tec_file_writer_close", ".plt": "tecend142"}
 
-        with tecio.open(str(path), "a+") as rw:
-            # Read original data.
-            x_orig = rw.zones[0].variables[0].values.ravel().copy()
-            # Write a derived zone.
-            x_new = (x_orig * 2.0).astype(np.float32)
-            c_new = orig["c"] * 0.5
-            rw.write_ordered_zone(data=[x_new, c_new], title="derived")
 
-        with tecio.open(str(path), "r") as r:
-            assert r.num_zones == 2
-            np.testing.assert_allclose(
-                r.zones[1].variables[0].values.ravel(), x_new, rtol=_RTOL_F32
-            )
+def _flaky_close(monkeypatch: pytest.MonkeyPatch, ext: str, ran: bool) -> list[object]:
+    """Make the first native close fail, before TecIO runs or after; count calls."""
+    name = _NATIVE_CLOSE[ext]
+    real = getattr(libtecio, name)
+    calls: list[object] = []
 
-    def test_read_interface_exposes_original_metadata(self, tmp_path: Path) -> None:
-        """``num_vars``, ``variables``, ``title``, ``file_type`` match the source."""
-        path = tmp_path / "arw_meta.szplt"
-        with tecio.open(str(path), "w", title="MyTitle", file_type=FileType.FULL) as w:
-            x = np.linspace(0.0, 1.0, 5, dtype=np.float32)
-            w.write_ordered_zone(data=[x, x], variables=["x", "c"])
+    def flaky(*args: object) -> None:
+        calls.append(args)
+        if len(calls) > 1:
+            return real(*args)
+        if ran:
+            real(*args)
+            raise libtecio.TecioError("injected after TecIO ran")
+        raise _InjectedError
 
-        with tecio.open(str(path), "a+") as rw:
-            assert rw.title == "MyTitle"
-            assert rw.file_type == FileType.FULL
-            assert rw.num_vars == 2
-            assert rw.variable_names == ["x", "c"]
+    monkeypatch.setattr(libtecio, name, flaky)
+    return calls
 
-    def test_num_zones_reports_original_count(self, tmp_path: Path) -> None:
-        """``num_zones`` reports the count before any new zones are appended."""
-        path = tmp_path / "arw_nz.szplt"
-        _write_simple_szplt(path, n_zones=3)
 
-        with tecio.open(str(path), "a+") as rw:
-            assert rw.num_zones == 3  # original count — new writes not included
-            x = np.linspace(0.0, 1.0, 10, dtype=np.float32)
-            rw.write_ordered_zone(data=[x, x], title="extra")
-            assert rw.num_zones == 3  # still original count during session
+@pytest.mark.parametrize("ran", [False, True], ids=["before-tecio", "after-tecio"])
+@pytest.mark.parametrize("ext", [".szplt", ".plt"])
+def test_writer_released_when_native_close_fails(
+    ext: str, ran: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed native close keeps the file owned until TecIO has released it.
 
-        with tecio.open(str(path), "r") as r:
-            assert r.num_zones == 4  # now includes the new zone
+    Failing before TecIO runs, the writer still holds a live resource, and a second
+    ``close`` must release it. Failing after TecIO ran, the resource is gone, and a
+    second ``close`` must not call TecIO again: for PLT that would end whichever file
+    is current.
+    """
+    directory = tmp_path / "files"
+    directory.mkdir()
+    before = open_descriptors(directory)
+    x = np.linspace(0.0, 1.0, 4, dtype=np.float32)
+    calls = _flaky_close(monkeypatch, ext, ran)
+    w = tecio.open(str(directory / f"failed{ext}"), "w", variables=["x"])
+    w.write_ordered_zone(data=[x], title="zone_1")
+    handle = getattr(w, "handle", None)
+    with pytest.raises(libtecio.TecioError if ran else _InjectedError):
+        w.close()
+    if ext == ".szplt":
+        assert handle is not None
+        assert bool(handle.value) is not ran  # live until TecIO released it
+    if ext == ".plt" and not ran:
+        assert open_descriptors(directory) != before  # the PLT file is still open
+    w.close()
+    assert len(calls) == (1 if ran else 2)
+    if handle is not None:
+        assert not handle.value
+    assert open_descriptors(directory) == before
+    monkeypatch.undo()
 
-    def test_compute_and_write_average(self, tmp_path: Path) -> None:
-        """A time-average computed from original zones is appended correctly."""
-        path = tmp_path / "avg.szplt"
-        n = 10
-        times = np.linspace(0.0, np.pi, 5)
-        x_base = np.linspace(0.0, 1.0, n, dtype=np.float32)
+    path = directory / f"retry{ext}"
+    with tecio.open(str(path), "w", variables=["x"]) as w:
+        w.write_ordered_zone(data=[x], title="retry")
+    with tecio.open(str(path)) as r:
+        assert [z.title for z in r.zones] == ["retry"]
 
-        with tecio.open(str(path), "w", variables=["x", "c"]) as w:
-            for i, t in enumerate(times):
-                c = np.sin(x_base + t).astype(np.float32)
-                data = [x_base, c] if i == 0 else [c]
-                sharing = None if i == 0 else {"x": 0}
-                w.write_ordered_zone(
-                    data=data,
-                    var_sharing=sharing,
-                    solution_time=t,
-                    strand_id=1,
-                )
 
-        with tecio.open(str(path), "a+") as rw:
-            assert rw.num_zones == len(times)
-            c_sum = sum(
-                rw.zones[i].variables[1].values.ravel().astype(np.float64)
-                for i in range(rw.num_zones)
-            )
-            c_avg = (c_sum / rw.num_zones).astype(np.float32)
-            rw.zones[0].variables[0].values.ravel()
-
-            rw.write_ordered_zone(
-                data=[c_avg],
-                var_sharing={"x": 0},
-                title="time_average",
-                solution_time=float(rw.num_zones),
-                strand_id=2,
-            )
-
-        with tecio.open(str(path), "r") as r:
-            assert r.num_zones == len(times) + 1
-            avg_zone = r.zones[-1]
-            assert avg_zone.title == "time_average"
-            assert avg_zone.strand_id == 2
-
-    def test_missing_file_raises(self, tmp_path: Path) -> None:
-        """``'a+'`` on a non-existent file raises :exc:`FileNotFoundError`."""
-        with pytest.raises(FileNotFoundError):
-            tecio.open(str(tmp_path / "ghost.szplt"), "a+")
-
-    def test_onera_read_and_append(self, tmp_path: Path) -> None:
-        """Onera file: read zone titles then append a small new zone."""
-        src = tmp_path / "Onera.szplt"
-        shutil.copy(_ONERA["szplt"], src)
-
-        with tecio.open(str(src), "a+") as rw:
-            assert rw.num_zones == 2
-            titles = [rw.zones[i].title for i in range(rw.num_zones)]
-            assert titles == ["FluidVolume", "WingSurface"]
-
-            n_vars = len(rw.variable_names)
-            passive_vars = set(range(3, n_vars))  # everything except x, y, z
-            nodes = np.array([[0, 1], [1, 2]], dtype=np.int32)
-            xyz = np.zeros(3, dtype=np.float32)
-            rw.write_fe_zone(
-                zone_type=ZoneType.FELINESEG,
-                data=[xyz, xyz, xyz],
-                node_map=nodes,
-                passive_vars=passive_vars,
-                title="dummy",
-            )
-
-        with tecio.open(str(src), "r") as r:
-            assert r.num_zones == 3
-            assert r.zones[2].title == "dummy"
+@pytest.mark.parametrize("ext", [".szplt", ".plt"])
+def test_dataset_write_releases_after_native_close_fails(
+    ext: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``Dataset.write`` closes again after a failed close, and leaves no file."""
+    directory = tmp_path / "files"
+    directory.mkdir()
+    before = open_descriptors(directory)
+    ds = tecio.Dataset()
+    ds.create_ordered_zone(title="a", data={"x": np.linspace(0.0, 1.0, 4)})
+    calls = _flaky_close(monkeypatch, ext, ran=False)
+    with pytest.raises(_InjectedError):
+        ds.write(directory / f"out{ext}")
+    assert len(calls) == 2
+    assert open_descriptors(directory) == before
+    assert list(directory.iterdir()) == []
 
 
 # ===========================================================================
@@ -628,6 +416,17 @@ class TestOpenErrors:
         _write_simple_szplt(path)
         with pytest.raises(ValueError, match="[Mm]ode"):
             tecio.open(str(path), "z")
+
+    @pytest.mark.parametrize("mode", ["a", "a+"])
+    def test_append_modes_removed(self, tmp_path: Path, mode: str) -> None:
+        """The append modes are gone; the error points to :class:`tecio.Dataset`."""
+        path = tmp_path / "test.szplt"
+        _write_simple_szplt(path)
+        before = path.read_bytes()
+        with pytest.raises(ValueError, match="Dataset"):
+            tecio.open(str(path), mode)
+        assert path.read_bytes() == before
+        assert [f.name for f in tmp_path.iterdir()] == ["test.szplt"]
 
     def test_unsupported_extension_raises(self, tmp_path: Path) -> None:
         """An unrecognised extension raises :exc:`ValueError`."""
