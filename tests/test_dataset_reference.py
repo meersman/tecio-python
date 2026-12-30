@@ -1094,6 +1094,78 @@ class TestWriteOptions:
         assert Path(grid).read_bytes() == before[grid]
         assert sorted(Path(solution).parent.iterdir()) == listing
 
+    @pytest.mark.parametrize("failing_move", [1, 2, 3, 4])
+    def test_failed_move_rolls_back(
+        self,
+        ext: str,
+        failing_move: int,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A move that fails once while a pair is put in place leaves both old files.
+
+        The moves are: the old grid aside, the new grid in, the old solution aside,
+        the new solution in. Each fails once in turn; the rollback, whose own moves
+        then work, must restore both files byte for byte and leave no temporary or
+        backup file. A retry then replaces both (NV-41).
+        """
+        directory = tmp_path / "out"
+        directory.mkdir()
+        solution, grid = directory / f"s.{ext}", directory / f"g.{ext}"
+        solution.write_bytes(b"old solution")
+        grid.write_bytes(b"old grid")
+        ds = Dataset()
+        for step in range(2):
+            ds.create_ordered_zone(
+                title=f"z{step}", data={"x": np.arange(3.0), "p": np.full(3, step)}
+            )
+        ds.set_grid("x")
+
+        replace = Path.replace
+        moves: list[tuple[str, str]] = []
+
+        def fails_once(self: Path, target: Path) -> Path:
+            moves.append((self.name, Path(target).name))
+            if len(moves) == failing_move:
+                raise OSError("injected")
+            return replace(self, target)
+
+        monkeypatch.setattr(Path, "replace", fails_once)
+        with pytest.raises(OSError, match="injected"):
+            ds.write(solution, grid=grid)
+        monkeypatch.undo()
+        assert len(moves) >= failing_move
+        assert solution.read_bytes() == b"old solution"
+        assert grid.read_bytes() == b"old grid"
+        assert sorted(f.name for f in directory.iterdir()) == [grid.name, solution.name]
+
+        ds.write(solution, grid=grid)
+        assert sorted(f.name for f in directory.iterdir()) == [grid.name, solution.name]
+        assert tecio.Dataset(grid).num_zones == 2
+        assert tecio.Dataset(solution).num_zones == 2
+
+    def test_failed_single_move_keeps_the_file(
+        self, ext: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failed move of a single file keeps the old one and no temporary file."""
+        directory = tmp_path / "out"
+        directory.mkdir()
+        path = directory / f"one.{ext}"
+        path.write_bytes(b"old")
+        ds = Dataset({"x": np.arange(3.0), "p": np.arange(3.0)})
+
+        def fails(self: Path, target: Path) -> Path:
+            raise OSError("injected")
+
+        monkeypatch.setattr(Path, "replace", fails)
+        with pytest.raises(OSError, match="injected"):
+            ds.write(path)
+        monkeypatch.undo()
+        assert path.read_bytes() == b"old"
+        assert [f.name for f in directory.iterdir()] == [path.name]
+        ds.write(path)
+        assert tecio.Dataset(path).num_zones == 1
+
     def test_select_and_load(self, ext: str, output_path: Callable) -> None:
         """A part of a dataset without copying, and the loading function.
 

@@ -536,6 +536,106 @@ class TestToOrdered:
         np.testing.assert_array_equal(alone["b"]["x"], [2.0, 1.0, 0.0])
         np.testing.assert_array_equal(alone["b"]["p"], [10.0, 20.0])
 
+    @pytest.mark.parametrize("order", [["a", "b"], ["b", "a"]])
+    def test_shared_cell_permutation(self, order: list[str]) -> None:
+        """A cell array shared by zones listing the cells differently is permuted.
+
+        Zone b lists the two cells of zone a in the other order, so the shared
+        ``p = [10, 20]`` must become ``[20, 10]`` in b while x stays as it is (NV-36).
+        The node-reversed case above leaves the cell order alone and cannot show this.
+        """
+        ds = Dataset()
+        a = ds.create_fe_zone(
+            title="a",
+            zone_type="FELINESEG",
+            node_map=[[0, 1], [1, 2]],
+            data={"x": np.arange(3.0), "p": np.array([10.0, 20.0])},
+            locations={"p": "cell"},
+        )
+        ds.create_fe_zone(
+            title="b",
+            zone_type="FELINESEG",
+            node_map=[[1, 2], [0, 1]],
+            data={"x": a.variables["x"], "p": a.variables["p"]},
+        )
+        assert a.variables["p"].is_shared()
+        result = ds.to_ordered(zones=order)
+        for name, pressure in (("a", [10.0, 20.0]), ("b", [20.0, 10.0])):
+            zone = result.zones[name]
+            np.testing.assert_array_equal(zone["x"], [0.0, 1.0, 2.0])
+            np.testing.assert_array_equal(zone["p"], pressure)
+            np.testing.assert_array_equal(zone["p"], ds.zones[name].to_ordered()["p"])
+        np.testing.assert_array_equal(a["p"], [10.0, 20.0])
+
+    @pytest.mark.parametrize("order", [["a", "b"], ["b", "a"]])
+    @pytest.mark.parametrize("kind", ["FEQUADRILATERAL", "FEBRICK"])
+    def test_shared_cell_permutation_by_position(
+        self, kind: str, order: list[str]
+    ) -> None:
+        """Each converted cell keeps the value of the cell at its position.
+
+        Two cells side by side in x. Zone a lists them left to right with the cell
+        array ``p = [10, 20]``; zone b lists them right to left and shares that array,
+        so in b the right cell has 10 and the left 20. Whatever corner the conversion
+        starts from, every ordered cell must carry the value of the cell whose
+        centroid it has, alone or converted together with the other zone.
+        """
+        dims = (3, 2) if kind == "FEQUADRILATERAL" else (3, 2, 2)
+        coords = [c.ravel(order="F") for c in np.indices(dims, dtype=float)]
+        strides = np.cumprod((1, *dims[:-1]))
+        corners = (
+            [(0, 0), (1, 0), (1, 1), (0, 1)]
+            if len(dims) == 2
+            else [
+                (i, j, k) for k in (0, 1) for i, j in ((0, 0), (1, 0), (1, 1), (0, 1))
+            ]
+        )
+        cells = np.array([
+            [first + np.dot(corner, strides) for corner in corners] for first in (0, 1)
+        ])
+        names = "xyz"[: len(dims)]
+        ds = Dataset()
+        a = ds.create_fe_zone(
+            title="a",
+            zone_type=kind,
+            node_map=cells,
+            data={**dict(zip(names, coords, strict=True)), "p": np.array([10.0, 20.0])},
+            locations={"p": "cell"},
+        )
+        ds.create_fe_zone(
+            title="b",
+            zone_type=kind,
+            node_map=cells[::-1],
+            data={n: a.variables[n] for n in (*names, "p")},
+        )
+        ds.set_grid(*names)
+        together = ds.to_ordered(zones=order)
+        # p of the cell at x index 0 and 1, by zone
+        expected = {"a": (10.0, 20.0), "b": (20.0, 10.0)}
+        for name in ("a", "b"):
+            alone = ds.zones[name].to_ordered()
+            zone = together.zones[name]
+            for variable in (*names, "p"):
+                np.testing.assert_array_equal(zone[variable], alone[variable])
+            x = np.asarray(zone["x"])
+            centroid = np.mean(
+                [
+                    x[
+                        tuple(
+                            slice(s, n - 1 + s)
+                            for s, n in zip(shift, x.shape, strict=True)
+                        )
+                    ]
+                    for shift in np.ndindex(*(2,) * x.ndim)
+                ],
+                axis=0,
+            )
+            left, right = expected[name]
+            np.testing.assert_array_equal(
+                zone["p"], np.where(centroid < 1.0, left, right)
+            )
+        np.testing.assert_array_equal(a["p"], [10.0, 20.0])
+
     @pytest.mark.parametrize("errors", ["raise", "keep"])
     @pytest.mark.parametrize("order", [["three", "four"], ["four", "three"]])
     def test_shared_node_map_other_node_count(
@@ -568,6 +668,49 @@ class TestToOrdered:
             types = {z.title: z.zone_type for z in kept.zones}
             assert types == {"three": ZoneType.ORDERED, "four": ZoneType.FELINESEG}
             assert kept.zones["four"].num_nodes == 4
+            # The node in no cell keeps its own value
+            np.testing.assert_array_equal(kept.zones["four"]["x"], np.arange(4.0))
+            np.testing.assert_array_equal(kept.zones["three"]["x"], np.arange(3.0))
+
+    def test_shared_map_is_walked_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Zones sharing one valid node map are ordered from one walk of it.
+
+        Demonstrates:
+        - Every zone is converted, the same way, and keeps its own values
+        """
+        from tecio import _subset
+
+        calls = []
+        real = _subset.structured_block
+
+        def counted(*args: object) -> object:
+            calls.append(1)
+            return real(*args)
+
+        monkeypatch.setattr(_subset, "structured_block", counted)
+        ds = Dataset()
+        first = ds.create_fe_zone(
+            title="t0",
+            zone_type="FELINESEG",
+            node_map=[[2, 1], [1, 0], [3, 2]],
+            data={"x": np.array([1.0, 2.0, 3.0, 4.0])},
+        )
+        for i in range(1, 5):
+            ds.create_fe_zone(
+                title=f"t{i}",
+                zone_type="FELINESEG",
+                node_map=first.node_map,
+                data={"x": np.array([1.0, 2.0, 3.0, 4.0]) * (i + 1)},
+            )
+        ds.share_connectivity("t0")
+        result = ds.to_ordered()
+        assert len(calls) == 1
+        assert all(z.zone_type is ZoneType.ORDERED for z in result.zones)
+        orders = {
+            tuple(np.asarray(z["x"]) / (i + 1)) for i, z in enumerate(result.zones)
+        }
+        assert len(orders) == 1
+        assert orders.pop() in {(1.0, 2.0, 3.0, 4.0), (4.0, 3.0, 2.0, 1.0)}
 
     def test_refusal_is_found_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Zones sharing a node map that is refused are refused from one attempt.

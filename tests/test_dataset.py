@@ -38,6 +38,7 @@ from create_test_data import (
     create_poly_bconn_coarse,
     create_poly_bconn_fine,
 )
+from helpers import assert_same_snapshot, snapshot_dataset
 
 import tecio
 from tecio import (
@@ -884,8 +885,11 @@ class TestSharing:
         zone = left.zones[0]
         right = Dataset({"x": x, "p": x})
         right.normalize("p", by=100.0)
+        before = snapshot_dataset(left)
         with pytest.raises(ValueError, match="normalized"):
             left.merge(right, join="inner")
+        assert_same_snapshot(before, snapshot_dataset(left))
+        left.validate()
         assert list(left.variable_names) == ["x", "p", "q"]
         assert left.zones[0] is zone and len(left.zones) == 1
         assert [v.name for v in zone.variables] == ["x", "p", "q"]
@@ -933,8 +937,10 @@ class TestSharing:
             return original(self, source, zone)
 
         monkeypatch.setattr(_GridMatcher, "__call__", failing)
+        snapshot = snapshot_dataset(ds)
         with pytest.raises(RuntimeError, match="matching"):
             ds.merge(added, merge_grids=True)
+        assert_same_snapshot(snapshot, snapshot_dataset(ds))
         assert ds.num_zones == 3 and calls == [1, 1, 1]
         assert all(
             zone.get_array("x") is array
@@ -946,6 +952,8 @@ class TestSharing:
         fail_at[0] = 2
         with pytest.raises(RuntimeError, match="matching"):
             ds.merge_grids()
+        assert_same_snapshot(snapshot, snapshot_dataset(ds))
+        ds.validate()
         assert [zone.get_array("x") for zone in ds.zones] == before
         assert not any(zone.variables["x"].is_shared() for zone in ds.zones)
         monkeypatch.undo()
