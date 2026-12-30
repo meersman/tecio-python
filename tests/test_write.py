@@ -63,7 +63,7 @@ Keep output files for Tecplot 360 inspection:
 
 import contextlib
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import numpy as np
@@ -107,6 +107,7 @@ from tecio import (
     ZoneType,
     libtecio,
 )
+from tecio._copy import copy_zone
 from tecio._szl_write import _infer_data_type
 
 _RTOL_F32 = 1e-5
@@ -140,6 +141,28 @@ def _path(output_path: Callable, fmt: str, name: str):
         Output path string.
     """
     return output_path(f"{name}.{_EXTENSIONS[fmt]}")
+
+
+@contextlib.contextmanager
+def _rewrite(source: Path, target: Path) -> Iterator[tecio.TecplotWriter]:
+    """Copy every zone of *source* into a new *target*, then leave it open for more.
+
+    Yields:
+        The writer of *target*, past the copied zones.
+    """
+    with (
+        tecio.open(str(source)) as r,
+        tecio.open(
+            str(target),
+            "w",
+            title=r.title,
+            variables=r.variable_names,
+            file_type=r.file_type,
+        ) as w,
+    ):
+        for zone in r.zones:
+            copy_zone(zone, w)
+        yield w
 
 
 #: Each format's default precision
@@ -1623,20 +1646,20 @@ class TestWriteFEMixedZone:
             )
             assert (second.solution_time, second.strand_id) == (1.0, 1)
 
-    def test_append_femixed_zone(self, output_path: Callable) -> None:
-        """FEMIXED -- append mode copies an existing zone, then adds a new one.
+    def test_copy_femixed_zone(self, output_path: Callable) -> None:
+        """FEMIXED -- copying a file re-emits its zone, then a new one is added.
 
         Demonstrates:
-        - Mode ``"a"`` re-emits every zone of the file, including a FEMIXED zone with
-          its metadata and aux data
-        - A zone added in append mode may share the connectivity of a copied zone
+        - ``copy_zone`` re-emits a FEMIXED zone with its metadata and aux data
+        - A zone added after the copy may share the connectivity of a copied zone
         """
         x, y, z, shapes, maps = create_femixed_volume()
         pressure = np.array([1.0, 2.0, 3.0, 4.0])
         cell_centered = [ValueLocation.CELL_CENTERED]
 
-        path = output_path("append_femixed_zone.szplt")
-        with tecio.open(str(path), "w") as w:
+        source = output_path("copy_femixed_source.szplt")
+        path = output_path("copy_femixed_zone.szplt")
+        with tecio.open(str(source), "w") as w:
             w.write_femixed_zone(
                 data=[x, y, z, pressure],
                 cell_shapes=shapes,
@@ -1647,7 +1670,7 @@ class TestWriteFEMixedZone:
                 solution_time=1.5,
                 aux={"Solver": "test"},
             )
-        with tecio.open(str(path), "a") as a:
+        with _rewrite(source, path) as a:
             a.write_femixed_zone(
                 data=[np.array([9.0, 9.0, 9.0, 9.0])],
                 con_sharing=0,
@@ -2398,18 +2421,19 @@ class TestWritePolySharing:
 
 
 @pytest.mark.parametrize("fmt", POLY_FORMATS)
-class TestWritePolyAppend:
-    """Poly zones survive the copy done by the append modes."""
+class TestWritePolyCopy:
+    """Poly zones survive a zone-by-zone copy into a new file."""
 
-    def test_append_keeps_and_adds_poly_zones(
+    def test_copy_keeps_and_adds_poly_zones(
         self, fmt: str, output_path: Callable
     ) -> None:
-        """Mode ``"a"`` keeps the zones already on disk and adds a new one."""
+        """A copy keeps the zones already on disk, and a new one can follow them."""
         ox, oy, ofaces, oleft, oright = create_poly_octagon()
         tx, ty, tfaces, tleft, tright = create_poly_two_cells()
 
-        path = _path(output_path, fmt, "write_poly_append")
-        with tecio.open(str(path), "w") as w:
+        source = _path(output_path, fmt, "write_poly_copy_source")
+        path = _path(output_path, fmt, "write_poly_copy")
+        with tecio.open(str(source), "w") as w:
             w.write_poly_zone(
                 zone_type=ZoneType.FEPOLYGON,
                 data=[ox, oy],
@@ -2418,7 +2442,7 @@ class TestWritePolyAppend:
                 face_left_elements=oleft,
                 face_right_elements=oright,
             )
-        with tecio.open(str(path), "a") as w:
+        with _rewrite(source, path) as w:
             w.write_poly_zone(
                 zone_type=ZoneType.FEPOLYGON,
                 data=[tx, ty],
@@ -2433,34 +2457,13 @@ class TestWritePolyAppend:
             np.testing.assert_array_equal(r.zones[1].face_nodes, tfaces.ravel())
             np.testing.assert_array_equal(r.zones[1].face_right_elements, tright)
 
-    def test_append_read_write_reads_existing_zone(
-        self, fmt: str, output_path: Callable
-    ) -> None:
-        """Mode ``"a+"`` reads the poly zones that are already in the file."""
-        x, y, z, nodes, counts, left, right = create_polyhedron_cube()
-
-        path = _path(output_path, fmt, "write_poly_append_rw")
-        with tecio.open(str(path), "w") as w:
-            w.write_poly_zone(
-                zone_type=ZoneType.FEPOLYHEDRON,
-                data=[x, y, z],
-                face_nodes=nodes,
-                face_node_counts=counts,
-                face_left_elements=left,
-                face_right_elements=right,
-            )
-        with tecio.open(str(path), "a+") as rw:
-            zone = rw.zones[0]
-            assert isinstance(zone, tecio.TecplotPolyZoneReader)
-            np.testing.assert_array_equal(zone.face_nodes, nodes)
-
-    def test_append_keeps_boundary_connections_and_sharing(
+    def test_copy_keeps_boundary_connections_and_sharing(
         self, fmt: str, output_path: Callable
     ) -> None:
         """Re-writing a file keeps boundary connections and shared connectivity."""
         fx, fy, ffaces, fleft, fright = create_poly_bconn_fine()
         cx, cy, cfaces, cleft, cright, counts, elems, zones = create_poly_bconn_coarse()
-        path = _path(output_path, fmt, "write_poly_append_bconn")
+        path = _path(output_path, fmt, "write_poly_copy_bconn")
         with tecio.open(str(path), "w", variables=["x", "y"]) as w:
             w.write_poly_zone(
                 zone_type=ZoneType.FEPOLYGON,
@@ -2479,7 +2482,7 @@ class TestWritePolyAppend:
                 boundary_connection_elements=elems,
                 boundary_connection_zones=zones,
             )
-        shared = _path(output_path, fmt, "write_poly_append_shared")
+        shared = _path(output_path, fmt, "write_poly_copy_shared")
         with tecio.open(str(shared), "w", variables=["x", "y"]) as w:
             w.write_poly_zone(
                 zone_type=ZoneType.FEPOLYGON,
@@ -2495,9 +2498,12 @@ class TestWritePolyAppend:
                 con_sharing=0,
             )
 
+        copies = []
         for p in (path, shared):
-            with tecio.open(str(p), "a"):
+            copies.append(_path(output_path, fmt, f"{p.stem}_copy"))
+            with _rewrite(p, copies[-1]):
                 pass
+        path, shared = copies
 
         with tecio.open(str(path), "r") as r:
             np.testing.assert_array_equal(r.zones[1].boundary_connection_counts, counts)
@@ -3132,8 +3138,6 @@ class TestWritePolyPlt:
         A reference file is written with ``libtecio`` directly, read back, and copied
         through ``write_poly_zone``. The two files must be identical.
         """
-        from tecio._io import _copy_zones
-
         zones = [create_poly_bconn_fine(), create_poly_bconn_coarse()]
         reference = output_path("write_poly_reference.plt")
         libtecio.tecini142(
@@ -3187,7 +3191,8 @@ class TestWritePolyPlt:
                 precision="double",
             ) as w,
         ):
-            _copy_zones(r, w)
+            for zone in r.zones:
+                copy_zone(zone, w)
         assert copy.read_bytes() == reference.read_bytes()
 
 

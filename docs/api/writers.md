@@ -2,9 +2,7 @@
 
 {func}`tecio.open` returns a {class}`~tecio.TecplotSzlWriter`,
 {class}`~tecio.TecplotPltWriter`, or {class}`~tecio.TecplotDatWriter` for
-modes ``'w'``/``'x'``, based on the output file extension, or an
-{class}`~tecio.AppendWrite`/{class}`~tecio.AppendReadWrite` for modes
-``'a'``/``'a+'``. All three concrete writers follow the same pattern:
+modes ``'w'``/``'x'``, based on the output file extension. All three concrete writers follow the same pattern:
 
 ```python
 with tecio.open("out.szplt", "w", variables=["x", "y"]) as writer:
