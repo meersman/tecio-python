@@ -56,7 +56,9 @@ results, the revision it was seen on, the test node ID and the control.
   converge at first order, which rules out the reference.
 - **Seen on.** 0af35bc.
 - **Tests.** `tests/test_mms_gradients.py::test_consistent[FETETRAHEDRON-cell-green-gauss]`;
-  the sweep `test_order_of_accuracy[...-FETETRAHEDRON-cell-green-gauss]`.
+  the sweep `test_order_of_accuracy[...-FETETRAHEDRON-cell-green-gauss]` (expected
+  `AccuracyError`); `test_known_deficiency_nv43_bounded` keeps the error within
+  1.25 times the recorded one.
 - **Control.** The same test for `green-gauss-corrected` and `least-squares`, and the
   discrete divergence theorem
   (`test_green_gauss_divergence_theorem[green-gauss-FETETRAHEDRON-box]`), which
@@ -70,16 +72,27 @@ results, the revision it was seen on, the test node ID and the control.
 - **Smallest input.** `1 − exp(−z/δ)·cos(πx)·sin(πy)`, δ = 0.01, on 9×9 nodes
   tangentially and 30 wall-normal layers growing by 1.2 from the first spacing h0,
   bricks split into six tetrahedra; cell values at the exact centroids.
-- **Expected.** At h0 = δ/20, ∂f/∂z in the wall cells away from the side walls is
-  within 5 % of `cos(πx)·sin(πy)/δ`; halving h0, the tangential spacing fixed, does
-  not increase its error within the layer, z < 3δ.
-- **Observed.** At h0 = δ/20 the wall-cell error is about 215 % of the slope for
-  plain Green–Gauss and 51 % for Green–Gauss-corrected, so the test stops at the
-  wall check. Off the wall the relative error grows as h0 shrinks: from about 1.6
-  to 12 (plain) and 0.18 to 0.75 (corrected) between h0 = δ/10 and δ/80.
-  `least-squares` on the same tetrahedra stays near 0.002.
-- **Seen on.** 0af35bc.
+- **Expected.** Relative to the wall slope, the error of ∂f/∂z is at most 5 % in
+  the cells with a face on the wall and in the whole first layer (picked by
+  connectivity: a layer of tetrahedra has centroids at h0/4, h0/2 and 3h0/4), and
+  at most 1 % beyond it, at h0 = δ/20 and δ/40. Halving h0 reduces the first-layer
+  error to at most 0.65 times and does not increase it beyond.
+- **Observed.** Maximum errors over the wall slope at h0 = δ/20 → δ/40:
+
+  | Method | Wall-face cells | First layer | Beyond, z < 3δ |
+  |---|---|---|---|
+  | least-squares (control) | 2.5 % → 1.3 % | 2.7 % → 1.4 % | 0.21 % → 0.19 % |
+  | green-gauss | 209 % → 424 % | 341 % → 677 % | 291 % → 591 % |
+  | green-gauss-corrected | 50 % → 102 % | 50 % → 102 % | 22 % → 38 % |
+
+  Both Green–Gauss variants roughly double their error each time h0 halves.
+- **Seen on.** 0af35bc; reproduced independently in review.
 - **Tests.** `tests/test_mms_gradients.py::test_wall_layer[FETETRAHEDRON-cell-green-gauss]`
-  and `[FETETRAHEDRON-cell-green-gauss-corrected]`.
-- **Control.** The same test on bricks, polyhedra and with `least-squares` on the
+  and `[FETETRAHEDRON-cell-green-gauss-corrected]` (expected `AccuracyError`);
+  `test_known_deficiency_nv44_bounded` keeps the errors within 1.25 times the
+  recorded ones.
+- **Control.** The same test on bricks, polyhedra, and with `least-squares` on the
   tetrahedra, which pass.
+- **Note.** Plain Green–Gauss being inconsistent on skewed tetrahedra may be a
+  limitation of the method to document rather than a defect of the
+  implementation; `auto` already chooses least-squares for cell values here.

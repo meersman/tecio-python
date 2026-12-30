@@ -375,10 +375,23 @@ def rotation(axis: Sequence[float], angle: float) -> Array:
 
 
 def max_error(got: npt.ArrayLike, want: npt.ArrayLike) -> tuple[float, int]:
-    """Largest absolute error over all components and its flat row index."""
-    diff = np.abs(np.asarray(got, dtype=float) - np.asarray(want, dtype=float))
+    """Largest absolute error over all components and its flat row index.
+
+    The shapes must match and every value must be finite: a NaN is never skipped,
+    since one invalid component would otherwise hide its whole point.
+
+    Raises:
+        AssertionError: If the shapes differ or a value is not finite.
+    """
+    got_arr = np.asarray(got, dtype=float)
+    want_arr = np.asarray(want, dtype=float)
+    assert got_arr.shape == want_arr.shape, f"shape {got_arr.shape} != {want_arr.shape}"
+    bad = ~np.isfinite(got_arr)
+    assert not bad.any(), f"{int(bad.sum())} non-finite values"
+    assert np.isfinite(want_arr).all(), "non-finite reference"
+    diff = np.abs(got_arr - want_arr)
     diff = diff.reshape(len(diff), -1).max(axis=1) if diff.ndim > 1 else diff
-    row = int(np.nanargmax(diff))
+    row = int(np.argmax(diff))
     return float(diff[row]), row
 
 
