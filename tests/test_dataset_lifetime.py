@@ -11,6 +11,7 @@ Sharing is checked with :func:`numpy.shares_memory`, never by comparing values.
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import weakref
 from collections.abc import Callable
@@ -61,13 +62,31 @@ def _transient(steps: int = 3) -> Dataset:
     return ds
 
 
+def _arrays_in(value: object, seen: dict[int, np.ndarray]) -> None:
+    """Add every array held by *value*: itself, its items, or its dataclass fields."""
+    if isinstance(value, np.ndarray):
+        seen.setdefault(id(value), value)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _arrays_in(item, seen)
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        for field in dataclasses.fields(value):
+            _arrays_in(getattr(value, field.name), seen)
+
+
 def _stored(ds: Dataset) -> list[np.ndarray]:
-    """Return every array the variables of *ds* store, each once."""
+    """Return every array *ds* stores, each once.
+
+    The values of the variables, and the connectivity: node maps of classic and
+    mixed zones, polyhedral face arrays, boundary connections, face neighbors and
+    any cached frames, whatever the zone holds in its connectivity record.
+    """
     seen: dict[int, np.ndarray] = {}
     for zone in ds.zones:
         for var in zone._vars:
             if var._values is not None:
                 seen.setdefault(id(var._values), var._values)
+        _arrays_in(zone._conn, seen)
     return list(seen.values())
 
 
@@ -127,21 +146,56 @@ def _merged(ds: Dataset) -> Dataset:
     return out
 
 
-#: Operations that return a dataset, by name.
-_RESULTS: dict[str, Callable[[Dataset], Dataset]] = {
-    "select": lambda ds: ds.select(),
-    "copy": lambda ds: ds.copy(),
-    "deep copy": lambda ds: ds.select().copy(deep=True),
-    "isel": lambda ds: ds.isel(i=slice(1, 3)),
-    "deep isel": lambda ds: ds.isel(i=slice(1, 3), deep=True),
-    "where": lambda ds: ds.where(lambda zone: zone["x"] > 1, drop=True),
-    "merge": _merged,
-    "to_fe": lambda ds: ds.to_fe(),
-    "to_fe to_ordered": lambda ds: ds.to_fe().to_ordered(),
-    "slice": lambda ds: ds.slice(x=1.125),
-    "isosurface": lambda ds: ds.isosurface("q", 4.125),
-    "probe": lambda ds: ds.probe([[0.1, 0.2, 0.3]]),
-    "gradient overwrite": _overwrite_gradient,
+def _to_fe_to_ordered(ds: Dataset, refs: list[weakref.ref]) -> Dataset:
+    """The intermediate FE dataset's node map is in neither source nor result."""
+    fe = ds.to_fe()
+    refs.extend(_refs(fe))
+    return fe.to_ordered()
+
+
+def _poly(ds: Dataset) -> Dataset:
+    """A polyhedral copy, for face arrays: one brick per cell of a small block."""
+    out = Dataset()
+    fe = ds.isel(i=slice(0, 2), j=slice(0, 2), k=slice(0, 2)).to_fe()
+    out.merge(fe)
+    zone = out.zones[0]
+    nodes = np.asarray(zone.node_map)[0]
+    faces = [
+        [0, 3, 2, 1],
+        [4, 5, 6, 7],
+        [0, 1, 5, 4],
+        [1, 2, 6, 5],
+        [2, 3, 7, 6],
+        [3, 0, 4, 7],
+    ]
+    poly = Dataset()
+    poly.create_poly_zone(
+        zone_type="FEPOLYHEDRON",
+        face_nodes=np.concatenate([nodes[f] for f in faces]),
+        face_node_counts=np.full(6, 4),
+        face_left_elements=np.ones(6, dtype=np.int32),
+        face_right_elements=np.zeros(6, dtype=np.int32),
+        data={name: np.asarray(zone[name]).copy() for name in ("x", "y", "z", "q")},
+    )
+    return poly
+
+
+#: Operations that return a dataset, by name; each may add references of its own.
+_RESULTS: dict[str, Callable[[Dataset, list[weakref.ref]], Dataset]] = {
+    "select": lambda ds, _: ds.select(),
+    "copy": lambda ds, _: ds.copy(),
+    "deep copy": lambda ds, _: ds.select().copy(deep=True),
+    "isel": lambda ds, _: ds.isel(i=slice(1, 3)),
+    "deep isel": lambda ds, _: ds.isel(i=slice(1, 3), deep=True),
+    "where": lambda ds, _: ds.where(lambda zone: zone["x"] > 1, drop=True),
+    "merge": lambda ds, _: _merged(ds),
+    "to_fe": lambda ds, _: ds.to_fe(),
+    "to_fe to_ordered": _to_fe_to_ordered,
+    "slice": lambda ds, _: ds.slice(x=1.125),
+    "isosurface": lambda ds, _: ds.isosurface("q", 4.125),
+    "probe": lambda ds, _: ds.probe([[0.1, 0.2, 0.3]]),
+    "gradient overwrite": lambda ds, _: _overwrite_gradient(ds),
+    "polyhedra": lambda ds, _: _poly(ds),
 }
 
 #: Operations whose result is not a dataset; they must leave nothing behind.
@@ -161,7 +215,7 @@ def _run_and_drop(operation: str) -> list[weakref.ref]:
     if operation in _SIDE:
         _SIDE[operation](ds)
         return refs
-    out = _RESULTS[operation](ds)
+    out = _RESULTS[operation](ds, refs)
     assert out.zones
     refs.extend(_refs(out))
     return refs

@@ -132,6 +132,7 @@ def snapshot_dataset(ds: Any) -> dict[str, Any]:
             "solution_time": zone.solution_time,
             "strand_id": zone.strand_id,
             "shared_connectivity": zone.shared_connectivity,
+            "reference": dict(zone.reference.property.items()),
             "aux": dict(zone.auxdata.items()),
             "variables": variables,
             "connectivity": connectivity,
@@ -144,11 +145,15 @@ def snapshot_dataset(ds: Any) -> dict[str, Any]:
     )
     return {
         "title": ds.title,
+        "file_type": ds.file_type,
         "variable_names": tuple(ds.variable_names),
         "grid": tuple(ds.grid),
         "vectors": {k: tuple(v) for k, v in ds.vectors.items()},
         "tensors": {k: tuple(v) for k, v in ds.tensors.items()},
         "reference": str(ds.reference),
+        "reference_variable": dict(ds.reference.variable.items()),
+        "reference_constant": dict(ds.reference.constant.items()),
+        "reference_property": dict(ds.reference.property.items()),
         "units": str(ds.units),
         "labels": str(ds.labels),
         "aux": dict(ds.auxdata.items()),
