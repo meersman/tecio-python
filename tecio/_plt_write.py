@@ -311,8 +311,25 @@ class TecplotPltWriter(TecplotWriter):
             finally:
                 # tecend142 ends TecIO's one global PLT file; always call it, so a
                 # failed aux flush cannot block every later PLT write.
-                self._opened = False
-                libtecio.tecend142()
+                self._end()
+
+    def _end(self) -> None:
+        """Call ``tecend142``, keeping the file until TecIO has run it.
+
+        Once TecIO has run, also when it reports an error, the file is no longer
+        this writer's: calling again would end whichever PLT file is current. A
+        failure before TecIO ran leaves the file open and owned, and a later
+        ``close`` retries it.
+
+        Raises:
+            TecioError: If TecIO reports an error ending the file.
+        """
+        try:
+            libtecio.tecend142()
+        except libtecio.TecioError:
+            self._opened = False
+            raise
+        self._opened = False
 
     # -- Aux data: only the per-item write differs from the shared base ----------------
 

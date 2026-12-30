@@ -23,7 +23,7 @@ import pytest
 from helpers import open_descriptors
 
 import tecio
-from tecio import ZoneType
+from tecio import ZoneType, libtecio
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -251,10 +251,16 @@ def test_writer_released_when_aux_flush_fails(
         tecio.open(str(directory / f"failed{ext}"), "w", variables=["x", "c"]) as w,
     ):
         w.write_ordered_zone(data=[x, x], title="zone_1")
+        handle = getattr(w, "handle", None)
         w.add_auxdataset_dict({"note": "flushed at close"})
     monkeypatch.undo()
     assert open_descriptors(directory) == before
-    # SZPLT holds a TecIO handle rather than a descriptor: it must be released too.
+    # SZPLT holds a TecIO handle rather than a descriptor. TecIO sets the handle
+    # itself to NULL when it releases it: the writer dropping its reference is not
+    # enough.
+    if ext == ".szplt":
+        assert handle is not None
+        assert not handle.value
     assert getattr(w, "handle", None) is None
     assert getattr(w, "_fp", None) is None
     assert not getattr(w, "_opened", False)
@@ -264,6 +270,87 @@ def test_writer_released_when_aux_flush_fails(
         w.write_ordered_zone(data=[x, x], title="retry")
     with tecio.open(str(path)) as r:
         assert [z.title for z in r.zones] == ["retry"]
+
+
+_NATIVE_CLOSE = {".szplt": "tec_file_writer_close", ".plt": "tecend142"}
+
+
+def _flaky_close(monkeypatch: pytest.MonkeyPatch, ext: str, ran: bool) -> list[object]:
+    """Make the first native close fail, before TecIO runs or after; count calls."""
+    name = _NATIVE_CLOSE[ext]
+    real = getattr(libtecio, name)
+    calls: list[object] = []
+
+    def flaky(*args: object) -> None:
+        calls.append(args)
+        if len(calls) > 1:
+            return real(*args)
+        if ran:
+            real(*args)
+            raise libtecio.TecioError("injected after TecIO ran")
+        raise _InjectedError
+
+    monkeypatch.setattr(libtecio, name, flaky)
+    return calls
+
+
+@pytest.mark.parametrize("ran", [False, True], ids=["before-tecio", "after-tecio"])
+@pytest.mark.parametrize("ext", [".szplt", ".plt"])
+def test_writer_released_when_native_close_fails(
+    ext: str, ran: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed native close keeps the file owned until TecIO has released it.
+
+    Failing before TecIO runs, the writer still holds a live resource, and a second
+    ``close`` must release it. Failing after TecIO ran, the resource is gone, and a
+    second ``close`` must not call TecIO again: for PLT that would end whichever file
+    is current.
+    """
+    directory = tmp_path / "files"
+    directory.mkdir()
+    before = open_descriptors(directory)
+    x = np.linspace(0.0, 1.0, 4, dtype=np.float32)
+    calls = _flaky_close(monkeypatch, ext, ran)
+    w = tecio.open(str(directory / f"failed{ext}"), "w", variables=["x"])
+    w.write_ordered_zone(data=[x], title="zone_1")
+    handle = getattr(w, "handle", None)
+    with pytest.raises(libtecio.TecioError if ran else _InjectedError):
+        w.close()
+    if ext == ".szplt":
+        assert handle is not None
+        assert bool(handle.value) is not ran  # live until TecIO released it
+    if ext == ".plt" and not ran:
+        assert open_descriptors(directory) != before  # the PLT file is still open
+    w.close()
+    assert len(calls) == (1 if ran else 2)
+    if handle is not None:
+        assert not handle.value
+    assert open_descriptors(directory) == before
+    monkeypatch.undo()
+
+    path = directory / f"retry{ext}"
+    with tecio.open(str(path), "w", variables=["x"]) as w:
+        w.write_ordered_zone(data=[x], title="retry")
+    with tecio.open(str(path)) as r:
+        assert [z.title for z in r.zones] == ["retry"]
+
+
+@pytest.mark.parametrize("ext", [".szplt", ".plt"])
+def test_dataset_write_releases_after_native_close_fails(
+    ext: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``Dataset.write`` closes again after a failed close, and leaves no file."""
+    directory = tmp_path / "files"
+    directory.mkdir()
+    before = open_descriptors(directory)
+    ds = tecio.Dataset()
+    ds.create_ordered_zone(title="a", data={"x": np.linspace(0.0, 1.0, 4)})
+    calls = _flaky_close(monkeypatch, ext, ran=False)
+    with pytest.raises(_InjectedError):
+        ds.write(directory / f"out{ext}")
+    assert len(calls) == 2
+    assert open_descriptors(directory) == before
+    assert list(directory.iterdir()) == []
 
 
 # ===========================================================================

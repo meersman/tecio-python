@@ -430,9 +430,13 @@ class TecplotDatWriter(TecplotWriter):
             try:
                 self.flush_aux()
             finally:
-                self._fp = None
-                self._opened = False
-                fp.close()
+                try:
+                    fp.close()
+                finally:
+                    # A Python file is closed once close() returns or raises
+                    if fp.closed:
+                        self._fp = None
+                        self._opened = False
 
     # -- Aux data: only the per-item write differs from the shared base ----------------
 

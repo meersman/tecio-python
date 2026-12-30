@@ -498,13 +498,26 @@ class TecplotSzlWriter(TecplotWriter):
     def close(self) -> None:
         """Finalise and flush the file (safe to call more than once)."""
         if self.handle is not None:
-            handle = self.handle
             try:
                 self.flush_aux()
             finally:
                 # Release the handle even if the aux flush failed.
+                self._release()
+
+    def _release(self) -> None:
+        """Close the TecIO handle, keeping it until TecIO has released it.
+
+        TecIO sets the handle to NULL once it has released it, also when it then
+        reports an error, so a NULL handle is never closed twice; one left live by a
+        failure before TecIO took it stays owned, and a later ``close`` retries it.
+        """
+        handle = self.handle
+        assert handle is not None
+        try:
+            libtecio.tec_file_writer_close(handle)
+        finally:
+            if not handle.value:
                 self.handle = None
-                libtecio.tec_file_writer_close(handle)
 
     # -- Aux data: only the per-item write differs from the shared base ----------------
 
