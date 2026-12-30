@@ -37,6 +37,25 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             "be opened in Tecplot 360 for visual verification."
         ),
     )
+    parser.addoption(
+        "--run-sweeps",
+        action="store_true",
+        default=False,
+        help="Also run the tests marked sweep: refinement studies and the full "
+        "cross product of meshes, cells and methods.",
+    )
+
+
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
+    """Skip the tests marked ``sweep`` unless ``--run-sweeps`` is given."""
+    if config.getoption("--run-sweeps"):
+        return
+    skip = pytest.mark.skip(reason="a sweep: run with --run-sweeps")
+    for item in items:
+        if "sweep" in item.keywords:
+            item.add_marker(skip)
 
 
 @pytest.fixture

@@ -161,3 +161,6 @@ import-not-found = "ignore"
 [tool.pytest.ini_options]
 pythonpath = ["tecio"]
 testpaths = ["tests"]
+markers = [
+    "sweep: extended numerical parameter studies, run with --run-sweeps",
+]
