@@ -426,11 +426,17 @@ class TecplotDatWriter(TecplotWriter):
         always a legal position to write them.
         """
         if self._fp is not None:
-            self.flush_aux()
-            self._fp.flush()
-            self._fp.close()
-            self._fp = None
-            self._opened = False
+            fp = self._fp
+            try:
+                self.flush_aux()
+            finally:
+                try:
+                    fp.close()
+                finally:
+                    # A Python file is closed once close() returns or raises
+                    if fp.closed:
+                        self._fp = None
+                        self._opened = False
 
     # -- Aux data: only the per-item write differs from the shared base ----------------
 

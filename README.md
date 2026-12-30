@@ -99,8 +99,6 @@ format handler from the file extension and returns a context manager:
 | `"r"` | Read an existing file |
 | `"w"` | Write a new file |
 | `"x"` | Write, failing if the file already exists |
-| `"a"` | Append new zones to an existing file |
-| `"a+"` | Append and read in the same session |
 
 Supported formats:
 
