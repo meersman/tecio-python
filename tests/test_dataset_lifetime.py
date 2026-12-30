@@ -173,10 +173,14 @@ def _poly(ds: Dataset) -> Dataset:
         zone_type="FEPOLYHEDRON",
         face_nodes=np.concatenate([nodes[f] for f in faces]),
         face_node_counts=np.full(6, 4),
-        face_left_elements=np.ones(6, dtype=np.int32),
-        face_right_elements=np.zeros(6, dtype=np.int32),
+        face_left_elements=np.zeros(6, dtype=np.int32),
+        face_right_elements=np.full(6, -1, dtype=np.int32),
         data={name: np.asarray(zone[name]).copy() for name in ("x", "y", "z", "q")},
     )
+    poly.set_grid("x", "y", "z")
+    # Zero-based cells, -1 where no cell is behind a face: one closed unit brick
+    assert poly.zones[0].num_elements == 1
+    np.testing.assert_allclose(np.asarray(poly.zones[0].cell_measures()), [1.0])
     return poly
 
 
